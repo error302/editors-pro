@@ -62,6 +62,31 @@ master fader; the master fader is applied by the playback layer. True-peak
 inter-sample metering is not implemented for the meters (LUFS true-peak remains
 in the loudness analyzer).
 
+## Session entry — playback smoothness, edit safety, effects library
+
+- **Preview playback** `preview_viewport.dart` used a fixed 66 ms decode timer,
+  hard-capping preview at ~15 fps regardless of engine speed. It now ticks at
+  16 ms and relies on in-flight suppression, so 30 fps footage can display at
+  its own rate when decode keeps up. Host-verified by the widget suite; device
+  smoothness check pending.
+- **Edits pause playback** `EditorNotifier._editableClip` (the entry point of
+  every timeline mutation) stops playback first, so splitting/trimming/moving
+  no longer runs while audio/preview read the timeline.
+- **Effects not visible** Verified on the S22 that applying a look while the
+  playhead sat outside the selected clip changed no preview pixel. Preview
+  pixels *do* change (190k pixels) once the playhead is over the clip. Every
+  effect mutation now seeks the playhead into the selected clip.
+- **Distinctive effects** Ten new native filters with real DSP: Film Grain,
+  Halation, Chromatic Aberration, VHS, Light Leak, Duotone, Bleach Bypass,
+  Tilt Shift, Glitch, Posterize (21 filters total), plus eight new looks
+  (Neon Nights, VHS '89, Dreamscape, Bleach, Miniature, Datamosh, Film Stock).
+  New tests assert every filter changes pixels deterministically and preserves
+  alpha.
+- **Phone layout** The transport row overflowed by 35 px after adding the
+  meter toggle; tap targets are now shrink-wrapped.
+
+Rust library tests: **1027 passed**. Flutter tests: **475 passed**.
+
 ## Historical evidence carried forward (not re-run this session)
 
 From `docs/ANDROID_EDITOR_AUDIT_2026-11-21.md`; treat as historical until

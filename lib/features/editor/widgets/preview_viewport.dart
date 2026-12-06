@@ -137,11 +137,13 @@ class _PreviewViewportState extends ConsumerState<PreviewViewport> {
 
   /// Start continuous frame decode during playback.
   ///
-  /// Uses a Timer to continuously request frames from the engine
-  /// at ~15fps (a balance between smoothness and CPU usage on mobile).
+  /// Ticks at ~60 Hz and lets [_requestFrame]'s in-flight suppression decide
+  /// the real rate: a fast decode shows every frame, a slow one simply skips
+  /// requests. The old fixed 66 ms timer capped preview at ~15 fps no matter
+  /// how fast the engine was, which made 30 fps footage look choppy.
   void _startContinuousDecode() {
     _playbackDecodeTimer?.cancel();
-    _playbackDecodeTimer = Timer.periodic(const Duration(milliseconds: 66), (
+    _playbackDecodeTimer = Timer.periodic(const Duration(milliseconds: 16), (
       _,
     ) {
       if (!mounted) return;

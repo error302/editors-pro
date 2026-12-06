@@ -58,6 +58,13 @@ Unverified device claims are marked as such.
 - **Next** On a connected device, run the Phase 1 walkthrough and record build
   hash, fixture, and decoded output. No device is currently attached.
 
+### K-06b · Preview playback smoothness not yet device-measured
+
+- **Impact** The fixed ~15 fps preview cap has been removed, but real frame
+  pacing on the S22 has not been measured with a repeatable fixture.
+- **Next** Run a 30 fps clip with `dumpsys gfxinfo` and count decoded frames in
+  `logcat`; compare against the 66 ms-cap baseline.
+
 ### K-06 · Audio meters are new and not device-checked
 
 - **Impact** Real native meters now drive the bridge, but visual behavior during

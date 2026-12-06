@@ -25,6 +25,16 @@ pub enum FilterType {
     Invert,
     Vignette,
     Temperature,
+    FilmGrain,
+    Halation,
+    ChromaticAberration,
+    Vhs,
+    LightLeak,
+    Duotone,
+    BleachBypass,
+    TiltShift,
+    Glitch,
+    Posterize,
 }
 
 impl FilterType {
@@ -42,6 +52,66 @@ impl FilterType {
             FilterType::Invert => "Invert",
             FilterType::Vignette => "Vignette",
             FilterType::Temperature => "Temperature",
+            FilterType::FilmGrain => "Film Grain",
+            FilterType::Halation => "Halation",
+            FilterType::ChromaticAberration => "Chromatic Aberration",
+            FilterType::Vhs => "VHS",
+            FilterType::LightLeak => "Light Leak",
+            FilterType::Duotone => "Duotone",
+            FilterType::BleachBypass => "Bleach Bypass",
+            FilterType::TiltShift => "Tilt Shift",
+            FilterType::Glitch => "Glitch",
+            FilterType::Posterize => "Posterize",
+        }
+    }
+
+    /// Grouping shown in the Effect Studio. Kept small and stable so the UI
+    /// can build sections and search from one source of truth.
+    pub fn category(&self) -> &'static str {
+        match self {
+            FilterType::Brightness
+            | FilterType::Contrast
+            | FilterType::Saturation
+            | FilterType::Hue
+            | FilterType::Temperature => "Color",
+            FilterType::Grayscale
+            | FilterType::Sepia
+            | FilterType::Invert
+            | FilterType::Vignette
+            | FilterType::Posterize => "Stylize",
+            FilterType::Blur | FilterType::Sharpen => "Detail",
+            FilterType::Halation | FilterType::ChromaticAberration | FilterType::TiltShift => "Optics",
+            FilterType::FilmGrain => "Analog",
+            FilterType::Vhs | FilterType::Glitch => "Digital",
+            FilterType::LightLeak => "Light",
+            FilterType::Duotone | FilterType::BleachBypass => "Creative",
+        }
+    }
+
+    /// One-line user-facing description of the effect.
+    pub fn description(&self) -> &'static str {
+        match self {
+            FilterType::Brightness => "Lift or lower overall exposure.",
+            FilterType::Contrast => "Expand or flatten tonal range.",
+            FilterType::Saturation => "Boost or mute color intensity.",
+            FilterType::Hue => "Rotate all colors around the wheel.",
+            FilterType::Blur => "Soften detail with a separable blur.",
+            FilterType::Sharpen => "Accentuate edges and micro-detail.",
+            FilterType::Grayscale => "Convert to black and white.",
+            FilterType::Sepia => "Warm, faded brown tone.",
+            FilterType::Invert => "Flip every color to its negative.",
+            FilterType::Vignette => "Darken the frame edges.",
+            FilterType::Temperature => "Shift between cool and warm.",
+            FilterType::FilmGrain => "Add film-like luminance grain.",
+            FilterType::Halation => "Warm bloom around highlights.",
+            FilterType::ChromaticAberration => "Split red and blue toward the edges.",
+            FilterType::Vhs => "Tape bleed, scanlines and noise.",
+            FilterType::LightLeak => "Warm light bleeding in from a corner.",
+            FilterType::Duotone => "Map luminance onto a two-color palette.",
+            FilterType::BleachBypass => "Desaturated, punchy contrast.",
+            FilterType::TiltShift => "Miniature-fake banded focus blur.",
+            FilterType::Glitch => "Banded displacement and RGB split.",
+            FilterType::Posterize => "Quantize color into flat levels.",
         }
     }
 
@@ -59,6 +129,16 @@ impl FilterType {
             FilterType::Invert => "invert",
             FilterType::Vignette => "vignette",
             FilterType::Temperature => "temperature",
+            FilterType::FilmGrain => "film_grain",
+            FilterType::Halation => "halation",
+            FilterType::ChromaticAberration => "chromatic_aberration",
+            FilterType::Vhs => "vhs",
+            FilterType::LightLeak => "light_leak",
+            FilterType::Duotone => "duotone",
+            FilterType::BleachBypass => "bleach_bypass",
+            FilterType::TiltShift => "tilt_shift",
+            FilterType::Glitch => "glitch",
+            FilterType::Posterize => "posterize",
         }
     }
 
@@ -110,6 +190,42 @@ impl FilterType {
             FilterType::Temperature => vec![
                 EffectParameter::new("temperature", "Temperature", 0.0, -1.0, 1.0, 0.01),
             ],
+            FilterType::FilmGrain => vec![
+                EffectParameter::new("grain", "Grain", 0.35, 0.0, 1.0, 0.01),
+                EffectParameter::new("grain_size", "Grain Size", 1.5, 1.0, 6.0, 0.5),
+            ],
+            FilterType::Halation => vec![
+                EffectParameter::new("halation_threshold", "Threshold", 0.65, 0.0, 1.0, 0.01),
+                EffectParameter::new("halation_radius", "Radius", 8.0, 1.0, 20.0, 0.5),
+                EffectParameter::new("halation_intensity", "Intensity", 0.5, 0.0, 1.0, 0.01),
+            ],
+            FilterType::ChromaticAberration => vec![
+                EffectParameter::new("aberration", "Aberration", 0.4, 0.0, 2.0, 0.01),
+            ],
+            FilterType::Vhs => vec![
+                EffectParameter::new("vhs", "VHS", 0.5, 0.0, 1.0, 0.01),
+            ],
+            FilterType::LightLeak => vec![
+                EffectParameter::new("leak", "Intensity", 0.5, 0.0, 1.0, 0.01),
+                EffectParameter::new("leak_hue", "Color", 0.2, 0.0, 1.0, 0.01),
+            ],
+            FilterType::Duotone => vec![
+                EffectParameter::new("duotone", "Amount", 1.0, 0.0, 1.0, 0.01),
+                EffectParameter::new("duotone_hue", "Palette", 0.25, 0.0, 1.0, 0.01),
+            ],
+            FilterType::BleachBypass => vec![
+                EffectParameter::new("bleach", "Amount", 0.6, 0.0, 1.0, 0.01),
+            ],
+            FilterType::TiltShift => vec![
+                EffectParameter::new("tilt", "Blur", 0.5, 0.0, 1.0, 0.01),
+                EffectParameter::new("tilt_focus", "Focus", 0.5, 0.0, 1.0, 0.01),
+            ],
+            FilterType::Glitch => vec![
+                EffectParameter::new("glitch", "Glitch", 0.4, 0.0, 1.0, 0.01),
+            ],
+            FilterType::Posterize => vec![
+                EffectParameter::new("posterize_levels", "Levels", 6.0, 2.0, 16.0, 1.0),
+            ],
         }
     }
 
@@ -127,6 +243,16 @@ impl FilterType {
             FilterType::Invert,
             FilterType::Vignette,
             FilterType::Temperature,
+            FilterType::FilmGrain,
+            FilterType::Halation,
+            FilterType::ChromaticAberration,
+            FilterType::Vhs,
+            FilterType::LightLeak,
+            FilterType::Duotone,
+            FilterType::BleachBypass,
+            FilterType::TiltShift,
+            FilterType::Glitch,
+            FilterType::Posterize,
         ]
     }
 
@@ -184,8 +310,323 @@ impl FilterType {
                 let temperature = param_value(params, "temperature", 0.0);
                 apply_temperature(data, temperature);
             }
+            FilterType::FilmGrain => {
+                let amount = param_value(params, "grain", 0.35);
+                let size = param_value(params, "grain_size", 1.5);
+                apply_film_grain(data, width, amount, size);
+            }
+            FilterType::Halation => {
+                let threshold = param_value(params, "halation_threshold", 0.65);
+                let radius = param_value(params, "halation_radius", 8.0);
+                let intensity = param_value(params, "halation_intensity", 0.5);
+                apply_halation(data, width, height, threshold, radius, intensity);
+            }
+            FilterType::ChromaticAberration => {
+                let amount = param_value(params, "aberration", 0.4);
+                apply_chromatic_aberration(data, width, height, amount);
+            }
+            FilterType::Vhs => {
+                let amount = param_value(params, "vhs", 0.5);
+                apply_vhs(data, width, height, amount);
+            }
+            FilterType::LightLeak => {
+                let amount = param_value(params, "leak", 0.5);
+                let hue = param_value(params, "leak_hue", 0.2);
+                apply_light_leak(data, width, height, amount, hue);
+            }
+            FilterType::Duotone => {
+                let amount = param_value(params, "duotone", 1.0);
+                let hue = param_value(params, "duotone_hue", 0.25);
+                apply_duotone(data, amount, hue);
+            }
+            FilterType::BleachBypass => {
+                let amount = param_value(params, "bleach", 0.6);
+                apply_bleach_bypass(data, amount);
+            }
+            FilterType::TiltShift => {
+                let amount = param_value(params, "tilt", 0.5);
+                let focus = param_value(params, "tilt_focus", 0.5);
+                apply_tilt_shift(data, width, height, amount, focus);
+            }
+            FilterType::Glitch => {
+                let amount = param_value(params, "glitch", 0.4);
+                apply_glitch(data, width, height, amount);
+            }
+            FilterType::Posterize => {
+                let levels = param_value(params, "posterize_levels", 6.0);
+                apply_posterize(data, levels);
+            }
         }
     }
+}
+
+/// Small integer hash used for deterministic, allocation-free noise.
+fn hash_noise(mut x: u32) -> u32 {
+    x ^= x >> 16;
+    x = x.wrapping_mul(0x7feb_352d);
+    x ^= x >> 15;
+    x = x.wrapping_mul(0x846c_a68b);
+    x ^= x >> 16;
+    x
+}
+
+/// Deterministic 0..1 noise for a 2D coordinate pair.
+fn noise01(x: u32, y: u32) -> f32 {
+    let h = hash_noise(x.wrapping_mul(73_856_093) ^ y.wrapping_mul(19_349_663));
+    (h & 0xFFFF) as f32 / 65_535.0
+}
+
+fn lerp(a: f32, b: f32, t: f32) -> f32 {
+    a + (b - a) * t.clamp(0.0, 1.0)
+}
+
+/// Animated-looking but deterministic film grain. `size` groups pixels into
+/// blocks so the grain reads as film rather than per-pixel static.
+fn apply_film_grain(data: &mut [u8], width: u32, amount: f32, size: f32) {
+    if amount <= 0.0 {
+        return;
+    }
+    let block = size.max(1.0) as u32;
+    let w = width.max(1);
+    let strength = amount * 42.0;
+    data.par_chunks_exact_mut(4).enumerate().for_each(|(i, pixel)| {
+        let x = i as u32 % w;
+        let y = i as u32 / w;
+        let n = (noise01(x / block, y / block) - 0.5) * 2.0;
+        let delta = n * strength;
+        for channel in 0..3 {
+            pixel[channel] = (pixel[channel] as f32 + delta).clamp(0.0, 255.0) as u8;
+        }
+    });
+}
+
+/// Warm bloom around highlights, the way film halates bright areas.
+fn apply_halation(
+    data: &mut [u8],
+    width: u32,
+    height: u32,
+    threshold: f32,
+    radius: f32,
+    intensity: f32,
+) {
+    if intensity <= 0.0 || data.is_empty() {
+        return;
+    }
+    let threshold = (threshold.clamp(0.0, 1.0) * 255.0).max(1.0);
+    let mut glow = vec![0u8; data.len()];
+    for (src, dst) in data.chunks_exact(4).zip(glow.chunks_exact_mut(4)) {
+        let lum = 0.2126 * src[0] as f32 + 0.7152 * src[1] as f32 + 0.0722 * src[2] as f32;
+        if lum > threshold {
+            let energy = ((lum - threshold) / (255.0 - threshold)).min(1.0);
+            dst[0] = (energy * 255.0) as u8;
+            dst[1] = (energy * 96.0) as u8;
+            dst[2] = (energy * 36.0) as u8;
+            dst[3] = 255;
+        }
+    }
+    apply_box_blur(&mut glow, width, height, radius);
+    data.par_chunks_exact_mut(4)
+        .zip(glow.par_chunks_exact(4))
+        .for_each(|(pixel, halo)| {
+            for channel in 0..3 {
+                let base = pixel[channel] as f32 / 255.0;
+                let add = halo[channel] as f32 / 255.0 * intensity;
+                let screened = 1.0 - (1.0 - base) * (1.0 - add);
+                pixel[channel] = (screened * 255.0).clamp(0.0, 255.0) as u8;
+            }
+        });
+}
+
+/// Lens-style radial RGB separation, strongest at the frame edges.
+fn apply_chromatic_aberration(data: &mut [u8], width: u32, height: u32, amount: f32) {
+    if amount <= 0.0 || width == 0 || height == 0 {
+        return;
+    }
+    let source = data.to_vec();
+    let w = width as i32;
+    let h = height as i32;
+    let cx = w as f32 / 2.0;
+    let cy = h as f32 / 2.0;
+    let max_radius = w.min(h) as f32 * 0.5;
+    data.par_chunks_exact_mut(4).enumerate().for_each(|(i, pixel)| {
+        let x = (i as i32) % w;
+        let y = (i as i32) / w;
+        let dx = (x as f32 - cx) / max_radius;
+        let dy = (y as f32 - cy) / max_radius;
+        let distance = (dx * dx + dy * dy).sqrt().min(1.0);
+        let offset = (distance * amount * 6.0) as i32;
+        let red_x = (x + offset).clamp(0, w - 1);
+        let blue_x = (x - offset).clamp(0, w - 1);
+        pixel[0] = source[((y * w + red_x) as usize) * 4];
+        pixel[2] = source[((y * w + blue_x) as usize) * 4];
+    });
+}
+
+/// Analog tape look: chroma bleed, scanlines, noise and a rolling bright band.
+fn apply_vhs(data: &mut [u8], width: u32, height: u32, amount: f32) {
+    if amount <= 0.0 || width == 0 || height == 0 {
+        return;
+    }
+    let source = data.to_vec();
+    let w = width as i32;
+    let h = height.max(1) as f32;
+    let shift = (1.0 + amount * 3.0) as i32;
+    data.par_chunks_exact_mut(4).enumerate().for_each(|(i, pixel)| {
+        let x = (i as i32) % w;
+        let y = (i as i32) / w;
+        let row = (y * w) as usize;
+        let red_x = (x + shift).clamp(0, w - 1) as usize;
+        let blue_x = (x - shift).clamp(0, w - 1) as usize;
+        pixel[0] = source[(row + red_x) * 4];
+        pixel[2] = source[(row + blue_x) * 4];
+        let scan = if y % 2 == 0 { 1.0 - 0.12 * amount } else { 1.0 };
+        let grain = (noise01(x as u32, y as u32) - 0.5) * 18.0 * amount;
+        for channel in 0..3 {
+            pixel[channel] =
+                (pixel[channel] as f32 * scan + grain).clamp(0.0, 255.0) as u8;
+        }
+        let band = ((y as f32 / h) * std::f32::consts::TAU).sin().max(0.0) * 22.0 * amount;
+        pixel[0] = (pixel[0] as f32 + band).clamp(0.0, 255.0) as u8;
+        pixel[1] = (pixel[1] as f32 + band * 0.5).clamp(0.0, 255.0) as u8;
+    });
+}
+
+fn leak_color(hue: f32) -> (f32, f32, f32) {
+    let h = hue.clamp(0.0, 1.0);
+    let (a, b, t) = if h < 0.5 {
+        ((255.0, 140.0, 40.0), (255.0, 60.0, 140.0), h * 2.0)
+    } else {
+        ((255.0, 60.0, 140.0), (255.0, 200.0, 80.0), (h - 0.5) * 2.0)
+    };
+    (lerp(a.0, b.0, t), lerp(a.1, b.1, t), lerp(a.2, b.2, t))
+}
+
+/// Warm light bleeding in from the top-right corner.
+fn apply_light_leak(data: &mut [u8], width: u32, height: u32, amount: f32, hue: f32) {
+    if amount <= 0.0 || width == 0 || height == 0 {
+        return;
+    }
+    let (cr, cg, cb) = leak_color(hue);
+    let w = width as f32;
+    let h = height as f32;
+    data.par_chunks_exact_mut(4).enumerate().for_each(|(i, pixel)| {
+        let x = (i as u32 % width) as f32 / w;
+        let y = (i as u32 / width) as f32 / h;
+        let dx = 1.0 - x;
+        let dy = y;
+        let distance = (dx * dx * 0.6 + dy * dy * 0.4).sqrt().min(1.0);
+        let falloff = (1.0 - distance).max(0.0).powf(2.2) * amount;
+        pixel[0] = (pixel[0] as f32 + cr * falloff).clamp(0.0, 255.0) as u8;
+        pixel[1] = (pixel[1] as f32 + cg * falloff).clamp(0.0, 255.0) as u8;
+        pixel[2] = (pixel[2] as f32 + cb * falloff).clamp(0.0, 255.0) as u8;
+    });
+}
+
+/// Map luminance onto a two-color gradient (a cinematic duotone).
+fn apply_duotone(data: &mut [u8], amount: f32, hue: f32) {
+    if amount <= 0.0 {
+        return;
+    }
+    let (sr, sg, sb, hr, hg, hb) = if hue < 0.5 {
+        (18.0, 30.0, 72.0, 255.0, 172.0, 92.0)
+    } else {
+        (46.0, 8.0, 64.0, 120.0, 224.0, 200.0)
+    };
+    let amount = amount.clamp(0.0, 1.0);
+    data.par_chunks_exact_mut(4).for_each(|pixel| {
+        let lum = (0.2126 * pixel[0] as f32
+            + 0.7152 * pixel[1] as f32
+            + 0.0722 * pixel[2] as f32)
+            / 255.0;
+        let target = [sr + (hr - sr) * lum, sg + (hg - sg) * lum, sb + (hb - sb) * lum];
+        for channel in 0..3 {
+            pixel[channel] = (pixel[channel] as f32 * (1.0 - amount)
+                + target[channel] * amount)
+                .clamp(0.0, 255.0) as u8;
+        }
+    });
+}
+
+/// Desaturate plus a punchy S-curve contrast, the classic bleach-bypass look.
+fn apply_bleach_bypass(data: &mut [u8], amount: f32) {
+    if amount <= 0.0 {
+        return;
+    }
+    let amount = amount.clamp(0.0, 1.0);
+    data.par_chunks_exact_mut(4).for_each(|pixel| {
+        let r = pixel[0] as f32;
+        let g = pixel[1] as f32;
+        let b = pixel[2] as f32;
+        let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+        for (channel, original) in [r, g, b].iter().enumerate() {
+            let desaturated = *original * 0.4 + lum * 0.6;
+            let contrasted = (desaturated - 128.0) * 1.35 + 128.0;
+            pixel[channel] = (*original * (1.0 - amount) + contrasted * amount)
+                .clamp(0.0, 255.0) as u8;
+        }
+    });
+}
+
+/// Miniature-fake look: sharp band around `focus`, blur increasing away from it.
+fn apply_tilt_shift(data: &mut [u8], width: u32, height: u32, amount: f32, focus: f32) {
+    if amount <= 0.0 || width == 0 || height == 0 {
+        return;
+    }
+    let mut blurred = data.to_vec();
+    apply_box_blur(&mut blurred, width, height, 2.0 + amount * 10.0);
+    let h = height as f32;
+    let focus_y = focus.clamp(0.0, 1.0) * h;
+    let band = h * 0.18;
+    data.par_chunks_exact_mut(4).enumerate().for_each(|(i, pixel)| {
+        let y = (i as u32 / width.max(1)) as f32;
+        let distance = ((y - focus_y).abs() - band).max(0.0);
+        let t = (distance / (h * 0.45)).min(1.0);
+        for channel in 0..3 {
+            pixel[channel] = (pixel[channel] as f32 * (1.0 - t)
+                + blurred[i * 4 + channel] as f32 * t)
+                .clamp(0.0, 255.0) as u8;
+        }
+    });
+}
+
+/// Digital glitch: banded horizontal displacement plus RGB split.
+fn apply_glitch(data: &mut [u8], width: u32, height: u32, amount: f32) {
+    if amount <= 0.0 || width == 0 || height == 0 {
+        return;
+    }
+    let source = data.to_vec();
+    let w = width as i32;
+    let band = (height / 12).max(1);
+    let split = (amount * 4.0) as i32;
+    data.par_chunks_exact_mut(4).enumerate().for_each(|(i, pixel)| {
+        let x = (i as i32) % w;
+        let y = (i as i32) / w;
+        let band_id = y as u32 / band;
+        let roll = noise01(band_id, 7);
+        if roll > 1.0 - amount * 0.6 {
+            let shift = ((roll - 0.5) * 2.0 * amount * 40.0) as i32;
+            let sx = (x + shift).clamp(0, w - 1) as usize;
+            let si = (y as usize * w as usize + sx) * 4;
+            pixel[1] = source[si + 1];
+        }
+        let red_x = (x + split).clamp(0, w - 1) as usize;
+        let blue_x = (x - split).clamp(0, w - 1) as usize;
+        let row = y as usize * w as usize;
+        pixel[0] = source[(row + red_x) * 4];
+        pixel[2] = source[(row + blue_x) * 4];
+    });
+}
+
+/// Quantize each channel to a small number of levels.
+fn apply_posterize(data: &mut [u8], levels: f32) {
+    let count = levels.round().clamp(2.0, 32.0);
+    let step = 255.0 / (count - 1.0);
+    data.par_chunks_exact_mut(4).for_each(|pixel| {
+        for channel in 0..3 {
+            pixel[channel] =
+                ((pixel[channel] as f32 / step).round() * step).clamp(0.0, 255.0) as u8;
+        }
+    });
 }
 
 /// Helper to extract a parameter value from the params slice
@@ -562,6 +1003,20 @@ impl FilterPreset {
                 vec![("grayscale", 1.0), ("contrast", 0.16), ("vignette", 0.14), ("vignette_radius", 0.65)]),
             recipe("soft_film", "Soft Film", "Lifted shadows, softer contrast and muted color", vec![Contrast, Brightness, Saturation],
                 vec![("contrast", -0.12), ("brightness", 0.015), ("saturation", 0.92)]),
+            recipe("neon_nights", "Neon Nights", "Teal-and-amber duotone with a soft lens bloom", vec![Duotone, Halation],
+                vec![("duotone", 0.85), ("duotone_hue", 0.2), ("halation_intensity", 0.45)]),
+            recipe("vhs_89", "VHS '89", "Tape chroma bleed, scanlines and film grain", vec![Vhs, FilmGrain, ChromaticAberration],
+                vec![("vhs", 0.6), ("grain", 0.28), ("aberration", 0.3)]),
+            recipe("dreamscape", "Dreamscape", "Warm halation and a corner light leak", vec![Halation, LightLeak, Saturation],
+                vec![("halation_intensity", 0.6), ("leak", 0.35), ("saturation", 1.05)]),
+            recipe("bleach", "Bleach", "Desaturated, high-contrast bleach bypass", vec![BleachBypass, Contrast],
+                vec![("bleach", 0.75), ("contrast", 0.12)]),
+            recipe("miniature", "Miniature", "Tilt-shift blur with richer color", vec![TiltShift, Saturation, Contrast],
+                vec![("tilt", 0.6), ("saturation", 1.1), ("contrast", 0.08)]),
+            recipe("datamosh", "Datamosh", "Digital glitch bands with RGB split", vec![Glitch, ChromaticAberration],
+                vec![("glitch", 0.55), ("aberration", 0.6)]),
+            recipe("film_stock", "Film Stock", "Halation, grain and a soft vignette", vec![Halation, FilmGrain, Vignette],
+                vec![("halation_intensity", 0.4), ("grain", 0.3), ("vignette", 0.2)]),
         ]
     }
 
@@ -738,7 +1193,46 @@ mod tests {
 
     #[test]
     fn test_filter_type_all_filters_count() {
-        assert_eq!(FilterType::all_filters().len(), 11);
+        assert_eq!(FilterType::all_filters().len(), 21);
+    }
+
+    #[test]
+    fn test_new_effects_change_pixels_deterministically() {
+        let w = 32u32;
+        let h = 24u32;
+        for filter in [
+            FilterType::FilmGrain,
+            FilterType::Halation,
+            FilterType::ChromaticAberration,
+            FilterType::Vhs,
+            FilterType::LightLeak,
+            FilterType::Duotone,
+            FilterType::BleachBypass,
+            FilterType::TiltShift,
+            FilterType::Glitch,
+            FilterType::Posterize,
+        ] {
+            let mut frame = make_test_frame(w, h);
+            let before = frame.clone();
+            let params = filter.default_parameters();
+            filter.apply_to_frame(&mut frame, w, h, &params);
+            assert_ne!(frame, before, "{} should change pixels", filter.display_name());
+            // Alpha must survive every color effect.
+            for pixel in frame.chunks_exact(4) {
+                assert_eq!(pixel[3], 255, "{} altered alpha", filter.display_name());
+            }
+            // Deterministic: the same input and parameters produce the same output.
+            let mut again = before.clone();
+            filter.apply_to_frame(&mut again, w, h, &params);
+            assert_eq!(frame, again, "{} must be deterministic", filter.display_name());
+        }
+    }
+
+    #[test]
+    fn test_posterize_quantizes_levels() {
+        let mut data = vec![0u8, 100, 200, 255];
+        apply_posterize(&mut data, 2.0);
+        assert_eq!(data, vec![0u8, 0, 255, 255]);
     }
 
     #[test]

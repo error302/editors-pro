@@ -1372,6 +1372,8 @@ impl EditorsProEngine {
             .map(|ft| FilterTypeInfo {
                 name: ft.display_name().to_string(),
                 icon: ft.icon().to_string(),
+                category: ft.category().to_string(),
+                description: ft.description().to_string(),
                 parameters: ft
                     .default_parameters()
                     .iter()
@@ -1395,6 +1397,9 @@ impl EditorsProEngine {
         catalog.push(FilterTypeInfo {
             name: "Chroma Key".to_string(),
             icon: "chroma_key".to_string(),
+            category: "Keying".to_string(),
+            description: "Remove a background color and keep the subject."
+                .to_string(),
             parameters: chroma_key_effect
                 .parameters
                 .iter()
@@ -2997,6 +3002,12 @@ pub struct EffectParameterInfo {
 pub struct FilterTypeInfo {
     pub name: String,
     pub icon: String,
+    /// Grouping used by the Effect Studio (Optics, Analog, Digital, ...).
+    #[serde(default)]
+    pub category: String,
+    /// Short user-facing description of what the adjustment does.
+    #[serde(default)]
+    pub description: String,
     pub parameters: Vec<EffectParameterInfo>,
 }
 

@@ -466,6 +466,11 @@ class EditorNotifier extends StateNotifier<EditorState> {
       state = state.copyWith(lastError: 'The editing engine is not ready. Reopen the project.');
       return null;
     }
+    // Every caller of this helper is a timeline mutation. Stop playback first
+    // so the preview/audio loop is not reading the timeline while a split,
+    // trim, move or delete rewrites it (that caused stutter and edits applied
+    // mid-playback).
+    if (state.isPlaying) _stopPlayback();
     final project = _ref.read(currentProjectProvider);
     for (final track in project?.tracks ?? <TrackModel>[]) {
       for (final clip in track.clips) {
@@ -1017,6 +1022,10 @@ class EditorNotifier extends StateNotifier<EditorState> {
   }
 
   Future<void> _effectsChanged() async {
+    // Make sure the preview shows the clip that was just edited. Applying an
+    // effect while the playhead sits on another clip looked like "nothing
+    // happened".
+    _focusSelectedVisualClip();
     state = state.copyWith(
         clearError: true,
         selectedClipId: state.selectedClipId,

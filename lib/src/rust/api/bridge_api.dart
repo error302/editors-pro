@@ -518,6 +518,7 @@ class FilterTypeInfo {
   final String name;
   final String displayName;
   final String category;
+  final String description;
   final String icon;
   final List<EffectParameterInfo> parameters;
 
@@ -525,6 +526,7 @@ class FilterTypeInfo {
       {required this.name,
       required this.displayName,
       required this.category,
+      this.description = '',
       this.icon = 'filter',
       this.parameters = const []});
 
@@ -540,6 +542,7 @@ class FilterTypeInfo {
             'Chroma Key' => 'Keying',
             _ => 'Stylize',
           },
+      description: json['description'] as String? ?? '',
       icon: json['icon'] as String? ?? json['icon_key'] as String? ?? 'filter',
       parameters: (json['parameters'] as List?)
               ?.map((e) =>

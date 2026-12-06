@@ -48,7 +48,12 @@ class _CatalogNotifier extends EditorNotifier {
   Future<List<FilterTypeInfo>> getFilterCatalog() async {
     if (unavailable) throw StateError('Native catalog unavailable');
     return [
-      FilterTypeInfo.fromJson({'name': 'Hue', 'icon': 'hue', 'parameters': []})
+      FilterTypeInfo.fromJson({
+        'name': 'Hue',
+        'icon': 'hue',
+        'category': 'Color',
+        'parameters': []
+      })
     ];
   }
 
@@ -188,9 +193,10 @@ void main() {
                   matching: find.byType(TextButton)))
               .onPressed,
           isNull);
-      await tester.tap(find.text('Adjustments'));
-      await tester.pumpAndSettle();
-      final adjustment = tester.widget<ListTile>(find.byKey(const ValueKey('add-adjustment-Hue')));
+      await tester.tap(find.text('Visual FX'));
+    await tester.pumpAndSettle();
+    await tester.pumpAndSettle();
+      final adjustment = tester.widget<ListTile>(find.byKey(const ValueKey('fx-Hue')));
       expect(adjustment.onTap, isNull);
       expect(notifier.applied, isEmpty);
       expect(notifier.added, isEmpty);
@@ -201,23 +207,26 @@ void main() {
       'video-track clips support adjustments and unknown selections fail closed',
       (tester) async {
     final notifier = await pump(tester);
-    await tester.tap(find.text('Adjustments'));
+    await tester.tap(find.text('Visual FX'));
     await tester.pumpAndSettle();
-    await tester.tap(find.text('Hue'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.descendant(of: find.byKey(const ValueKey('fx-Hue')), matching: find.byTooltip('Add Hue')));
     await tester.pumpAndSettle();
     expect(notifier.added, ['Hue']);
     notifier.selectClip('missing-clip');
     await tester.pumpAndSettle();
-    final adjustment = tester.widget<ListTile>(find.byKey(const ValueKey('add-adjustment-Hue')));
+    final adjustment = tester.widget<ListTile>(find.byKey(const ValueKey('fx-Hue')));
     expect(adjustment.onTap, isNull);
     expect(find.textContaining('Select a photo or video clip'), findsOneWidget);
   });
 
   testWidgets('neutral adjustment opens real controls in the same dock and commits once', (tester) async {
     final notifier = await pump(tester);
-    await tester.tap(find.text('Adjustments'));
+    await tester.tap(find.text('Visual FX'));
     await tester.pumpAndSettle();
-    await tester.tap(find.byKey(const ValueKey('add-adjustment-Hue')));
+    await tester.pumpAndSettle();
+    await tester.ensureVisible(find.byKey(const ValueKey('fx-Hue')));
+    await tester.tap(find.descendant(of: find.byKey(const ValueKey('fx-Hue')), matching: find.byTooltip('Add Hue')));
     await tester.pumpAndSettle();
     final slider = tester.widget<Slider>(find.byKey(const ValueKey('adjustment-adjustment-degrees')));
     expect(find.text('Hue angle'), findsOneWidget);
@@ -233,9 +242,11 @@ void main() {
 
   testWidgets('an old slider gesture cannot edit a newly selected clip', (tester) async {
     final notifier = await pump(tester);
-    await tester.tap(find.text('Adjustments'));
+    await tester.tap(find.text('Visual FX'));
     await tester.pumpAndSettle();
-    await tester.tap(find.byKey(const ValueKey('add-adjustment-Hue')));
+    await tester.pumpAndSettle();
+    await tester.ensureVisible(find.byKey(const ValueKey('fx-Hue')));
+    await tester.tap(find.descendant(of: find.byKey(const ValueKey('fx-Hue')), matching: find.byTooltip('Add Hue')));
     await tester.pumpAndSettle();
     final slider = tester.widget<Slider>(find.byKey(const ValueKey('adjustment-adjustment-degrees')));
     notifier.selectClip('missing-clip');
@@ -247,11 +258,18 @@ void main() {
 
   testWidgets('a named current stack can be saved, applied and deleted locally', (tester) async {
     final notifier = await pump(tester);
-    await tester.tap(find.text('Adjustments'));
+    await tester.tap(find.text('Visual FX'));
     await tester.pumpAndSettle();
-    await tester.tap(find.byKey(const ValueKey('add-adjustment-Hue')));
+    await tester.pumpAndSettle();
+    await tester.ensureVisible(find.byKey(const ValueKey('fx-Hue')));
+    await tester.tap(find.descendant(of: find.byKey(const ValueKey('fx-Hue')), matching: find.byTooltip('Add Hue')));
+    await tester.pumpAndSettle();
+    // The tab bar scrolls; reveal the last tab before tapping it.
+    await tester.drag(find.byType(TabBar), const Offset(-240, 0));
     await tester.pumpAndSettle();
     await tester.tap(find.text('My looks'));
+    await tester.pumpAndSettle();
+    await tester.ensureVisible(find.text('Save current look'));
     await tester.pumpAndSettle();
     await tester.tap(find.text('Save current look'));
     await tester.pumpAndSettle();

@@ -55,6 +55,8 @@ device was attached during the 6 December 2026 session.
 | Feature | Status | Evidence / boundary |
 | --- | --- | --- |
 | Brightness/looks/manual grading | ✅ | S22 graded fixture |
+| Distinctive effects (grain, halation, chromatic aberration, VHS, light leak, duotone, bleach bypass, tilt-shift, glitch, posterize) | 🟢 | 21 native filters + 8 new looks; deterministic pixel-change tests; device preview check pending |
+| Preview playback rate | 🟡 | 66 ms cap removed (16 ms tick + in-flight suppression); device smoothness check pending |
 | Real scopes (waveform/vectorscope) | 🟢 | `engine/src/analysis/scopes.rs`, bridge `computeScopes`, wired in editor |
 | LUT import/apply | 🟡 | Native LUT path; device preview/export parity unqualified |
 | Per-clip color controls and recipes | 🟢 | Native effect recipe + tests |
