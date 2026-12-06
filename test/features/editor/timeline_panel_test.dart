@@ -281,6 +281,144 @@ void main() {
       expect(find.byTooltip('Unlock track'), findsOneWidget);
     });
 
+    testWidgets('dragging a clip requests a move', (tester) async {
+      const project = ProjectModel(
+        id: 'p1',
+        name: 'Test',
+        createdAt: 0,
+        updatedAt: 0,
+        width: 1920,
+        height: 1080,
+        fps: 30.0,
+        tracks: [
+          TrackModel(
+            id: 'v1',
+            name: 'Video 1',
+            trackType: TrackType.video,
+            orderIndex: 0,
+            clips: [
+              ClipModel(
+                id: 'clip1',
+                assetId: 'asset1',
+                startMs: 0,
+                durationMs: 5000,
+              ),
+            ],
+          ),
+        ],
+      );
+
+      late _RecordingEditorNotifier notifier;
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [
+            projectRepositoryProvider
+                .overrideWith((ref) => _FakeProjectRepository()),
+            editorProvider.overrideWith((ref) {
+              notifier = _RecordingEditorNotifier(
+                ref,
+                const EditorState(
+                  durationMs: 10000,
+                  zoomLevel: 1.0,
+                  selectedClipId: 'clip1',
+                ),
+              );
+              return notifier;
+            }),
+            currentProjectProvider.overrideWith((ref) => project),
+          ],
+          child: MaterialApp(
+            theme: ThemeData.dark(),
+            home: const Scaffold(
+              body: SizedBox(
+                width: 1200,
+                height: 400,
+                child: TimelinePanel(),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pump(const Duration(milliseconds: 100));
+
+      await tester.drag(find.text('Video'), const Offset(120, 0));
+      await tester.pumpAndSettle();
+
+      expect(notifier.moves, isNotEmpty,
+          reason: 'clip drag should reach moveClip');
+      expect(notifier.moves.single.$1, 'clip1');
+      expect(notifier.moves.single.$2, greaterThan(0));
+    });
+
+    testWidgets('compact: dragging a selected clip requests a move',
+        (tester) async {
+      const project = ProjectModel(
+        id: 'p1',
+        name: 'Test',
+        createdAt: 0,
+        updatedAt: 0,
+        width: 1920,
+        height: 1080,
+        fps: 30.0,
+        tracks: [
+          TrackModel(
+            id: 'v1',
+            name: 'Video 1',
+            trackType: TrackType.video,
+            orderIndex: 0,
+            clips: [
+              ClipModel(
+                id: 'clip1',
+                assetId: 'asset1',
+                startMs: 0,
+                durationMs: 5000,
+              ),
+            ],
+          ),
+        ],
+      );
+
+      late _RecordingEditorNotifier notifier;
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [
+            projectRepositoryProvider
+                .overrideWith((ref) => _FakeProjectRepository()),
+            editorProvider.overrideWith((ref) {
+              notifier = _RecordingEditorNotifier(
+                ref,
+                const EditorState(
+                  durationMs: 10000,
+                  zoomLevel: 1.0,
+                  selectedClipId: 'clip1',
+                ),
+              );
+              return notifier;
+            }),
+            currentProjectProvider.overrideWith((ref) => project),
+          ],
+          child: MaterialApp(
+            theme: ThemeData.dark(),
+            home: const Scaffold(
+              body: SizedBox(
+                width: 400,
+                height: 400,
+                child: TimelinePanel(compact: true),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pump(const Duration(milliseconds: 100));
+
+      await tester.drag(find.text('Video'), const Offset(80, 0));
+      await tester.pumpAndSettle();
+
+      expect(notifier.moves, isNotEmpty,
+          reason: 'selected clip drag should reach moveClip on compact');
+      expect(notifier.moves.single.$2, greaterThan(0));
+    });
+
     testWidgets('zoom in button tap works', (tester) async {
       await pumpTimeline(
         tester,
@@ -308,6 +446,23 @@ void main() {
       expect(find.textContaining('%'), findsOneWidget);
     });
   });
+}
+
+/// Records clip moves without touching the Rust engine.
+class _RecordingEditorNotifier extends _TestEditorNotifier {
+  _RecordingEditorNotifier(Ref ref, EditorState initialState)
+      : super(ref, initialState);
+
+  final List<(String, int)> moves = [];
+
+  @override
+  Future<void> moveClip({
+    required String clipId,
+    required int newStartMs,
+    String? newTrackId,
+  }) async {
+    moves.add((clipId, newStartMs));
+  }
 }
 
 /// A [EditorNotifier] that starts with a given state and does not access

@@ -1759,6 +1759,14 @@ impl EditorsProEngineApi {
         self.with_engine_recovery(|engine| Ok(engine.get_current_loudness()))
     }
 
+    /// Phase F.6: get the peak/RMS meters from the last rendered audio chunk.
+    /// Returns null until the mixer has produced audio for the open project.
+    pub fn get_current_meters(
+        &self,
+    ) -> Result<Option<crate::audio::mixer::AudioMetersResult>, String> {
+        self.with_engine_recovery(|engine| Ok(engine.get_current_meters()))
+    }
+
     // ─── Phase F.5: Active LUT (applied in get_frame) ──────────────────
 
     pub fn set_active_lut(

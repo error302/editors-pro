@@ -36,6 +36,7 @@ import '../providers/editor_provider.dart';
 import '../services/media_library_service.dart';
 import '../widgets/audio_loudness_meter.dart';
 // Phase F.2: pro videographer widgets
+import '../widgets/audio_meter_bridge.dart';
 import '../widgets/audio_mixer_panel.dart';
 import '../widgets/color_scopes_panel.dart';
 import '../widgets/editor_toolbar.dart';
@@ -621,59 +622,66 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
     );
   }
 
-  /// Phase F.2: Audio Meter Bridge — a compact horizontal loudness display
-  /// that sits between the main content area and the timeline. Shows
-  /// integrated LUFS, short-term LUFS, true-peak, and the active target.
+  /// Phase F.2: Audio Meter Bridge — the loudness strip plus real per-track
+  /// VU meters, shown between the main content area and the timeline.
   ///
-  /// Phase F.3: uses a _LiveLoudnessBuilder that polls the engine's
-  /// `analyzeLoudness` FFI every 1 second. The poll interval is intentionally
-  /// slow because loudness is an integrated measurement — 1-second updates
-  /// are sufficient for the bridge display.
+  /// Phase F.3: the loudness row uses a _LiveLoudnessBuilder that polls the
+  /// engine's `getCurrentLoudness` FFI every 1 second. The poll interval is
+  /// intentionally slow because loudness is an integrated measurement.
+  ///
+  /// Phase F.6: the VU row is the real `AudioMeterBridge`, which polls
+  /// `getCurrentMeters` (peak/RMS of the audio the engine last mixed).
   Widget _buildAudioMeterBridge(BuildContext context, EditorState state) {
-    return Container(
-      height: 56,
-      padding: const EdgeInsets.symmetric(horizontal: AppTheme.spacing12),
-      decoration: BoxDecoration(
-        color: AppTheme.surface,
-        border: Border(
-          top: BorderSide(color: AppTheme.border.withValues(alpha: 0.5)),
-          bottom: BorderSide(color: AppTheme.border.withValues(alpha: 0.5)),
-        ),
-      ),
-      child: Row(
-        children: [
-          // Label
-          const Text(
-            'LOUDNESS',
-            style: TextStyle(
-              fontSize: 9,
-              fontWeight: FontWeight.bold,
-              color: AppTheme.textSecondary,
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Container(
+          height: 56,
+          padding: const EdgeInsets.symmetric(horizontal: AppTheme.spacing12),
+          decoration: BoxDecoration(
+            color: AppTheme.surface,
+            border: Border(
+              top: BorderSide(color: AppTheme.border.withValues(alpha: 0.5)),
+              bottom: BorderSide(color: AppTheme.border.withValues(alpha: 0.5)),
             ),
           ),
-          const SizedBox(width: AppTheme.spacing12),
-          // Compact loudness display — single line, live-polled
-          Expanded(
-            child: _LiveLoudnessBuilder(
-              target: LoudnessTarget.ebuR128,
-              builder: (context, reading) => _CompactLoudnessBar(
-                reading: reading,
-                target: LoudnessTarget.ebuR128,
+          child: Row(
+            children: [
+              // Label
+              const Text(
+                'LOUDNESS',
+                style: TextStyle(
+                  fontSize: 9,
+                  fontWeight: FontWeight.bold,
+                  color: AppTheme.textSecondary,
+                ),
               ),
-            ),
+              const SizedBox(width: AppTheme.spacing12),
+              // Compact loudness display — single line, live-polled
+              Expanded(
+                child: _LiveLoudnessBuilder(
+                  target: LoudnessTarget.ebuR128,
+                  builder: (context, reading) => _CompactLoudnessBar(
+                    reading: reading,
+                    target: LoudnessTarget.ebuR128,
+                  ),
+                ),
+              ),
+              const SizedBox(width: AppTheme.spacing8),
+              // Open full meter button
+              IconButton(
+                icon: const Icon(Icons.open_in_full, size: 16),
+                tooltip: 'Open full loudness meter',
+                onPressed: () => _showLoudnessMeterDialog(context),
+                iconSize: 16,
+                padding: EdgeInsets.zero,
+                constraints: const BoxConstraints(minWidth: 32, minHeight: 32),
+              ),
+            ],
           ),
-          const SizedBox(width: AppTheme.spacing8),
-          // Open full meter button
-          IconButton(
-            icon: const Icon(Icons.open_in_full, size: 16),
-            tooltip: 'Open full loudness meter',
-            onPressed: () => _showLoudnessMeterDialog(context),
-            iconSize: 16,
-            padding: EdgeInsets.zero,
-            constraints: const BoxConstraints(minWidth: 32, minHeight: 32),
-          ),
-        ],
-      ),
+        ),
+        const AudioMeterBridge(),
+      ],
     );
   }
 

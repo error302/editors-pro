@@ -1,19 +1,30 @@
 import 'dart:async';
+import 'dart:developer' as developer;
 import 'dart:math' as math;
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import '../../../core/services/engine_service.dart';
 import '../../../core/theme/app_theme.dart';
 import '../../../data/models/project_model.dart';
+import '../../../src/rust/api/bridge_api.dart' show getCurrentMeters;
 import '../../projects/providers/project_provider.dart';
+
+/// Reads the current peak/RMS meters from the engine.
+///
+/// Overridable for tests so the meter can be exercised without a live
+/// native engine.
+typedef AudioMeterReader = Future<Map<String, dynamic>?> Function();
 
 /// Real-time audio level meter bridge — a horizontal bar displayed at
 /// the bottom of the editor showing per-track VU meters, a master stereo
 /// meter (L/R), peak hold indicators, dB scale markings, and clip
 /// indicators.
 ///
-/// The meter uses a 50ms Timer for smooth animation. Audio levels are
-/// simulated from the track volume levels (in a production app, these
-/// would come from the engine's audio analysis pipeline).
+/// Levels are real: every 100ms the bridge polls `get_current_meters`,
+/// which the Rust engine fills with the peak/RMS of the audio it last
+/// mixed (during playback or export). A 50ms animation timer smooths the
+/// changes, decays peak holds, and latches clip indicators. When playback
+/// stops the last reading ages out and the meters fall to silence.
 ///
 /// Color zones:
 /// - Green: -60 dB to -20 dB
@@ -22,17 +33,42 @@ import '../../projects/providers/project_provider.dart';
 ///
 /// Clip indicator stays lit (red dot) if the level exceeds 0 dB.
 class AudioMeterBridge extends ConsumerStatefulWidget {
-  const AudioMeterBridge({super.key});
+  const AudioMeterBridge({super.key, this.meterReader});
+
+  /// Optional meter source. Defaults to the native engine bridge; tests
+  /// inject a fake reader.
+  final AudioMeterReader? meterReader;
 
   @override
   ConsumerState<AudioMeterBridge> createState() => _AudioMeterBridgeState();
 }
 
 class _AudioMeterBridgeState extends ConsumerState<AudioMeterBridge> {
-  Timer? _updateTimer;
+  /// 50ms animation tick: smooths level changes, decays peak holds.
+  Timer? _animationTimer;
 
-  /// Current level for each track, keyed by track ID.
-  /// Value is in dB, typically -60 to +6.
+  /// 100ms poll of the engine's real peak/RMS meters.
+  Timer? _pollTimer;
+  bool _polling = false;
+
+  /// Latest engine meter targets, keyed by track ID.
+  final Map<String, _MeterTarget> _targets = {};
+  double _targetMasterLevelL = _dbFloor;
+  double _targetMasterLevelR = _dbFloor;
+  double _targetMasterPeakL = _dbFloor;
+  double _targetMasterPeakR = _dbFloor;
+
+  /// Animation ticks since the last *fresh* engine reading. Readings older
+  /// than [_staleTicks] decay to silence, which covers pause and stop.
+  int _ticksSinceReading = 0;
+
+  /// Last engine meter sequence observed. The engine stamps every mix with a
+  /// new number, so an unchanged sequence means no new audio was rendered
+  /// (playback paused or stopped) even though `get_current_meters` keeps
+  /// returning the previous snapshot.
+  int? _lastSequence;
+
+  /// Displayed (smoothed) level per track, in dB.
   final Map<String, double> _trackLevels = {};
 
   /// Peak hold for each track (the thin line that falls slowly).
@@ -56,135 +92,189 @@ class _AudioMeterBridgeState extends ConsumerState<AudioMeterBridge> {
   /// Peak hold decay rate in dB per tick (50ms).
   static const double _peakDecayRate = 1.5;
 
+  /// Level release rate in dB per tick (50ms). Attack is instant.
+  static const double _releaseRate = 2.0;
+
   /// The dB floor (silence).
   static const double _dbFloor = -60.0;
 
   /// The dB ceiling (max display).
   static const double _dbCeiling = 6.0;
 
+  /// How often the engine is polled for fresh meters.
+  static const Duration _pollInterval = Duration(milliseconds: 100);
+
+  /// Readings older than this many 50ms animation ticks (≈400ms) are
+  /// treated as silence because playback stopped.
+  static const int _staleTicks = 8;
+
   @override
   void initState() {
     super.initState();
-    _updateTimer = Timer.periodic(const Duration(milliseconds: 50), (_) {
-      if (!mounted) return;
-      _updateLevels();
-    });
+    _pollMeters();
+    _pollTimer = Timer.periodic(_pollInterval, (_) => _pollMeters());
+    _animationTimer =
+        Timer.periodic(const Duration(milliseconds: 50), (_) => _animate());
   }
 
   @override
   void dispose() {
-    _updateTimer?.cancel();
+    _pollTimer?.cancel();
+    _animationTimer?.cancel();
     super.dispose();
   }
 
-  /// Update audio levels from the project tracks.
+  bool get _hasFreshReading => _ticksSinceReading <= _staleTicks;
+
+  /// Poll the engine for the peak/RMS meters of the audio it last mixed.
   ///
-  /// In a real implementation, these levels would come from the Rust
-  /// engine's audio analysis pipeline via a stream. Here we simulate
-  /// levels based on track volume with some randomness to demonstrate
-  /// the meter UI.
-  void _updateLevels() {
-    final project = ref.read(currentProjectProvider);
-    if (project == null) return;
+  /// The engine refreshes these at ~30fps while audio plays (and during
+  /// export). When playback stops the reading simply ages out and the
+  /// meters fall to silence instead of freezing.
+  Future<void> _pollMeters() async {
+    if (_polling) return;
+    final reader = widget.meterReader;
+    if (reader == null && !EngineService.instance.isInitialized) return;
+    _polling = true;
+    try {
+      final result = await (reader ?? getCurrentMeters)();
+      if (!mounted || result == null) return;
 
-    final random = math.Random();
-    var anyChange = false;
-
-    for (final track in project.tracks) {
-      final trackId = track.id;
-
-      if (!track.visible) {
-        // Muted track — silence
-        if (_trackLevels[trackId] != _dbFloor) {
-          _trackLevels[trackId] = _dbFloor;
-          anyChange = true;
-        }
-        continue;
+      // The engine keeps the last snapshot available after playback stops.
+      // Only a changed sequence proves the mixer rendered new audio; a
+      // repeated one must age out so the meters fall instead of freezing.
+      final sequence = result['sequence'];
+      if (sequence is int) {
+        if (sequence == _lastSequence) return;
+        _lastSequence = sequence;
       }
 
-      // Simulate audio level based on track volume with some randomness.
-      // A track at volume 1.0 might produce levels around -12 to -3 dB.
-      // A track at volume 0.5 might produce levels around -24 to -12 dB.
-      final baseLevel =
-          20 * math.log(track.volume) / math.ln2; // dBFS approximation
-      final noise = (random.nextDouble() - 0.5) * 12; // ±6 dB jitter
-      final level = (baseLevel + noise).clamp(_dbFloor, _dbCeiling);
-
-      final oldLevel = _trackLevels[trackId] ?? _dbFloor;
-      // Smooth the level change (fast attack, slow release)
-      final smoothed = level > oldLevel
-          ? level // Fast attack
-          : oldLevel - (oldLevel - level).clamp(0.0, 4.0); // Slow release
-
-      _trackLevels[trackId] = smoothed.clamp(_dbFloor, _dbCeiling);
-
-      // Update peak hold
-      final oldPeak = _trackPeaks[trackId] ?? _dbFloor;
-      if (smoothed > oldPeak) {
-        _trackPeaks[trackId] = smoothed;
-      } else {
-        _trackPeaks[trackId] =
-            (oldPeak - _peakDecayRate).clamp(_dbFloor, _dbCeiling);
-      }
-
-      // Update clip indicator
-      if (smoothed >= 0.0) {
-        _trackClipped[trackId] = true;
-        anyChange = true;
-      }
-
-      anyChange = true;
-    }
-
-    // Update master levels (sum of all audio tracks)
-    final audioTracks = project.tracks.where(
-      (t) => t.trackType == TrackType.audio || t.trackType == TrackType.video,
-    );
-
-    if (audioTracks.isEmpty) {
-      _masterL = _dbFloor;
-      _masterR = _dbFloor;
-    } else {
-      // Sum of squares approximation for combined level
-      double sumSquares = 0;
-      for (final track in audioTracks) {
-        final level = _trackLevels[track.id] ?? _dbFloor;
-        if (level > _dbFloor) {
-          sumSquares += math.pow(10, level / 10); // Power domain
+      final targets = <String, _MeterTarget>{};
+      final rawTracks = result['tracks'];
+      if (rawTracks is List) {
+        for (final raw in rawTracks) {
+          if (raw is! Map) continue;
+          final id = raw['track_id'];
+          if (id is! String) continue;
+          targets[id] = _MeterTarget(
+            levelDb: _asDb(raw['rms_db']),
+            peakDb: _asDb(raw['peak_db']),
+          );
         }
       }
-      final masterLevel = sumSquares > 0
-          ? (10 * math.log(sumSquares) / math.ln2).clamp(_dbFloor, _dbCeiling)
-          : _dbFloor;
+      setState(() {
+        _targets
+          ..clear()
+          ..addAll(targets);
+        _targetMasterLevelL = _asDb(result['master_rms_l_db']);
+        _targetMasterLevelR = _asDb(result['master_rms_r_db']);
+        _targetMasterPeakL = _asDb(result['master_peak_l_db']);
+        _targetMasterPeakR = _asDb(result['master_peak_r_db']);
+        _ticksSinceReading = 0;
+      });
+    } catch (error) {
+      developer.log(
+        'Audio meter poll failed: $error',
+        name: 'AudioMeterBridge',
+      );
+    } finally {
+      _polling = false;
+    }
+  }
 
-      // Slight stereo separation for visual interest
-      final stereoSpread = (random.nextDouble() - 0.5) * 3;
-      _masterL = (masterLevel + stereoSpread).clamp(_dbFloor, _dbCeiling);
-      _masterR = (masterLevel - stereoSpread).clamp(_dbFloor, _dbCeiling);
+  double _asDb(dynamic value) {
+    final db = value is num ? value.toDouble() : _dbFloor;
+    if (!db.isFinite) return _dbFloor;
+    return db.clamp(_dbFloor, _dbCeiling);
+  }
+
+  /// Advance displayed levels one animation tick: instant attack, eased
+  /// release, peak-hold decay and clip latching.
+  void _animate() {
+    if (!mounted) return;
+    _ticksSinceReading++;
+    final fresh = _hasFreshReading;
+    final ids = <String>{
+      ..._trackLevels.keys,
+      ..._targets.keys,
+      ...?ref.read(currentProjectProvider)?.tracks.map((track) => track.id),
+    };
+    var changed = false;
+
+    for (final id in ids) {
+      final target = fresh ? (_targets[id]?.levelDb ?? _dbFloor) : _dbFloor;
+      final peakTarget = fresh ? (_targets[id]?.peakDb ?? _dbFloor) : _dbFloor;
+
+      final oldLevel = _trackLevels[id] ?? _dbFloor;
+      final level = _advance(oldLevel, target);
+      if (level != oldLevel) {
+        _trackLevels[id] = level;
+        changed = true;
+      }
+
+      final oldPeak = _trackPeaks[id] ?? _dbFloor;
+      final peak = _advancePeak(oldPeak, peakTarget);
+      if (peak != oldPeak) {
+        _trackPeaks[id] = peak;
+        changed = true;
+      }
+
+      if (peakTarget >= 0.0 && _trackClipped[id] != true) {
+        _trackClipped[id] = true;
+        changed = true;
+      }
     }
 
-    // Update master peak hold
-    if (_masterL > _masterPeakL) {
-      _masterPeakL = _masterL;
-    } else {
-      _masterPeakL =
-          (_masterPeakL - _peakDecayRate).clamp(_dbFloor, _dbCeiling);
+    final masterLevelL =
+        _advance(_masterL, fresh ? _targetMasterLevelL : _dbFloor);
+    final masterLevelR =
+        _advance(_masterR, fresh ? _targetMasterLevelR : _dbFloor);
+    if (masterLevelL != _masterL) {
+      _masterL = masterLevelL;
+      changed = true;
+    }
+    if (masterLevelR != _masterR) {
+      _masterR = masterLevelR;
+      changed = true;
     }
 
-    if (_masterR > _masterPeakR) {
-      _masterPeakR = _masterR;
-    } else {
-      _masterPeakR =
-          (_masterPeakR - _peakDecayRate).clamp(_dbFloor, _dbCeiling);
+    final masterPeakL =
+        _advancePeak(_masterPeakL, fresh ? _targetMasterPeakL : _dbFloor);
+    final masterPeakR =
+        _advancePeak(_masterPeakR, fresh ? _targetMasterPeakR : _dbFloor);
+    if (masterPeakL != _masterPeakL) {
+      _masterPeakL = masterPeakL;
+      changed = true;
+    }
+    if (masterPeakR != _masterPeakR) {
+      _masterPeakR = masterPeakR;
+      changed = true;
     }
 
-    // Update master clip indicators
-    if (_masterL >= 0.0) _masterClippedL = true;
-    if (_masterR >= 0.0) _masterClippedR = true;
+    if (fresh && _targetMasterPeakL >= 0.0 && !_masterClippedL) {
+      _masterClippedL = true;
+      changed = true;
+    }
+    if (fresh && _targetMasterPeakR >= 0.0 && !_masterClippedR) {
+      _masterClippedR = true;
+      changed = true;
+    }
 
-    if (anyChange) {
+    if (changed) {
       setState(() {});
     }
+  }
+
+  double _advance(double current, double target) {
+    final next =
+        target >= current ? target : math.max(target, current - _releaseRate);
+    return next.clamp(_dbFloor, _dbCeiling);
+  }
+
+  double _advancePeak(double current, double target) {
+    final next =
+        target >= current ? target : math.max(_dbFloor, current - _peakDecayRate);
+    return next.clamp(_dbFloor, _dbCeiling);
   }
 
   @override
@@ -270,7 +360,11 @@ class _AudioMeterBridgeState extends ConsumerState<AudioMeterBridge> {
 
   /// Build the master stereo meter (L/R channels).
   Widget _buildMasterMeter() {
-    return Container(
+    return Semantics(
+      container: true,
+      label: 'Master meter',
+      value: 'left ${_formatMeterDb(_masterL)}, right ${_formatMeterDb(_masterR)}',
+      child: Container(
       width: 80,
       padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 4),
       child: Row(
@@ -337,8 +431,16 @@ class _AudioMeterBridgeState extends ConsumerState<AudioMeterBridge> {
           ),
         ],
       ),
+      ),
     );
   }
+}
+
+/// Engine-provided meter target for one track.
+class _MeterTarget {
+  const _MeterTarget({required this.levelDb, required this.peakDb});
+  final double levelDb;
+  final double peakDb;
 }
 
 // ═══════════════════════════════════════════════════════════════════════
@@ -352,6 +454,13 @@ class _AudioMeterBridgeState extends ConsumerState<AudioMeterBridge> {
 /// - A thin peak hold line that falls slowly
 /// - A clip indicator (red dot) if the level exceeded 0 dB
 /// - The track name abbreviated below
+/// Formats a meter level for accessibility and tests.
+String _formatMeterDb(double db) {
+  if (db <= -59.5) return 'silent';
+  final sign = db > 0 ? '+' : '';
+  return '$sign${db.toStringAsFixed(1)} dB';
+}
+
 class _TrackMeter extends StatelessWidget {
   const _TrackMeter({
     required this.trackName,
@@ -372,9 +481,13 @@ class _TrackMeter extends StatelessWidget {
   Widget build(BuildContext context) {
     final trackColor = _trackTypeColor(trackType);
 
-    return GestureDetector(
-      onTap: clipped ? onClearClip : null,
-      child: Column(
+    return Semantics(
+      container: true,
+      label: '$trackName meter',
+      value: _formatMeterDb(level),
+      child: GestureDetector(
+        onTap: clipped ? onClearClip : null,
+        child: Column(
         children: [
           // Meter bar
           Expanded(
@@ -399,7 +512,8 @@ class _TrackMeter extends StatelessWidget {
               fontWeight: FontWeight.w600,
             ),
           ),
-        ],
+          ],
+        ),
       ),
     );
   }

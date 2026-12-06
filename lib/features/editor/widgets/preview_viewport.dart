@@ -347,7 +347,12 @@ class _PreviewViewportState extends ConsumerState<PreviewViewport> {
 
     return Material(
       color: AppTheme.surface,
-      child: Padding(
+      // Shrink-wrap the tap targets: the default 48 px padded targets make the
+      // transport row overflow on phone-landscape widths.
+      child: Theme(
+        data: Theme.of(context)
+            .copyWith(materialTapTargetSize: MaterialTapTargetSize.shrinkWrap),
+        child: Padding(
         padding: const EdgeInsets.symmetric(horizontal: 4),
         child: Row(
           children: [
@@ -366,18 +371,24 @@ class _PreviewViewportState extends ConsumerState<PreviewViewport> {
             ),
             IconButton(
               tooltip: 'Previous frame',
+              padding: EdgeInsets.zero,
+              constraints: const BoxConstraints(minWidth: 36, minHeight: 36),
               onPressed:
                   hasMedia && state.currentTimeMs > 0 ? () => step(-1) : null,
               icon: const Icon(Icons.skip_previous, size: 20),
             ),
             IconButton.filledTonal(
               tooltip: state.isPlaying ? 'Pause' : 'Play',
+              padding: EdgeInsets.zero,
+              constraints: const BoxConstraints(minWidth: 40, minHeight: 36),
               onPressed: hasMedia ? editor.togglePlayback : null,
               icon: Icon(state.isPlaying ? Icons.pause : Icons.play_arrow,
                   size: 22),
             ),
             IconButton(
               tooltip: 'Next frame',
+              padding: EdgeInsets.zero,
+              constraints: const BoxConstraints(minWidth: 36, minHeight: 36),
               onPressed: hasMedia && state.currentTimeMs < state.durationMs
                   ? () => step(1)
                   : null,
@@ -402,13 +413,29 @@ class _PreviewViewportState extends ConsumerState<PreviewViewport> {
               child: IconButton(
                 tooltip: 'Safe zones',
                 isSelected: _showSafeZones,
+                padding: EdgeInsets.zero,
+                constraints:
+                    const BoxConstraints(minWidth: 36, minHeight: 36),
                 onPressed: () =>
                     setState(() => _showSafeZones = !_showSafeZones),
                 icon: const Icon(Icons.crop_free, size: 17),
               ),
             ),
+            // Real per-track/master meters. The desktop layout exposes this
+            // in the viewer toolbar; phones need it here or the meters are
+            // unreachable on the primary target.
+            IconButton(
+              tooltip: 'Audio meters',
+              isSelected: state.showAudioMeterBridge,
+              padding: EdgeInsets.zero,
+              constraints: const BoxConstraints(minWidth: 36, minHeight: 36),
+              onPressed: () =>
+                  ref.read(editorProvider.notifier).toggleAudioMeterBridge(),
+              icon: const Icon(Icons.graphic_eq, size: 17),
+            ),
           ],
         ),
+      ),
       ),
     );
   }

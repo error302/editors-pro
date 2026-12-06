@@ -161,6 +161,141 @@ pub struct TrackAudioSource {
     pub eq_settings: Option<crate::audio::effects::EqSettings>,
 }
 
+/// Lowest level displayed on mixer meters.
+pub const METER_FLOOR_DB: f64 = -60.0;
+/// Highest level displayed on mixer meters.
+pub const METER_CEILING_DB: f64 = 6.0;
+
+/// Peak and RMS reading for a single timeline track.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TrackMeterResult {
+    pub track_id: String,
+    pub peak_db: f64,
+    pub rms_db: f64,
+}
+
+/// Metering snapshot produced whenever the mixer renders an audio chunk.
+///
+/// The values are measured on the audio the mixer actually produced, so the
+/// meters track real edits (volume, mute, solo, ducking, EQ) instead of the UI
+/// state. They are pre-master-fader because the master volume is applied by
+/// the playback layer.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct AudioMetersResult {
+    /// Monotonic counter bumped by the engine each time it stores a fresh
+    /// measurement. The UI compares this against the last sequence it saw so a
+    /// repeated reading (playback paused) is treated as stale and decays to
+    /// silence instead of freezing the meters.
+    #[serde(default)]
+    pub sequence: u64,
+    pub tracks: Vec<TrackMeterResult>,
+    pub master_peak_l_db: f64,
+    pub master_peak_r_db: f64,
+    pub master_rms_l_db: f64,
+    pub master_rms_r_db: f64,
+}
+
+/// Convert a linear amplitude to the clamped dB range used by the meters.
+pub fn amplitude_to_db(amplitude: f32) -> f64 {
+    if !amplitude.is_finite() || amplitude <= 1e-6 {
+        return METER_FLOOR_DB;
+    }
+    let db = 20.0 * (amplitude as f64).log10();
+    db.clamp(METER_FLOOR_DB, METER_CEILING_DB)
+}
+
+/// Measure per-track and master meters for a chunk that was just mixed.
+///
+/// `track_ids` runs parallel to `sources`, exactly like the mixer's internal
+/// loop. Muted tracks, zero-gain tracks and non-soloed tracks while another
+/// track is soloed read as silence.
+pub fn measure_audio_meters(
+    track_ids: &[String],
+    sources: &[TrackAudioSource],
+    mixed: &AudioBuffer,
+) -> AudioMetersResult {
+    let any_soloed = sources.iter().any(|source| source.solo);
+
+    // A track can contribute several clips to the same chunk. Aggregate them
+    // into one reading per track: peak takes the maximum, RMS combines the
+    // summed energy over the summed sample count.
+    let mut accumulated: Vec<(String, f32, f64, u64)> = Vec::new();
+    for (track_id, source) in track_ids.iter().zip(sources.iter()) {
+        let audible = !source.muted
+            && source.volume > 0.0
+            && (!any_soloed || source.solo);
+        let (peak, sum_squares, count) = if audible {
+            let volume = f64::from(source.volume);
+            let sum_squares = source
+                .buffer
+                .samples
+                .iter()
+                .map(|sample| (f64::from(*sample) * volume).powi(2))
+                .sum::<f64>();
+            (
+                source.buffer.peak_amplitude() * source.volume,
+                sum_squares,
+                source.buffer.samples.len() as u64,
+            )
+        } else {
+            (0.0, 0.0, 0)
+        };
+
+        if let Some(entry) = accumulated.iter_mut().find(|entry| entry.0 == *track_id) {
+            entry.1 = entry.1.max(peak);
+            entry.2 += sum_squares;
+            entry.3 += count;
+        } else {
+            accumulated.push((track_id.clone(), peak, sum_squares, count));
+        }
+    }
+
+    let tracks = accumulated
+        .into_iter()
+        .map(|(track_id, peak, sum_squares, count)| TrackMeterResult {
+            track_id,
+            peak_db: amplitude_to_db(peak),
+            rms_db: amplitude_to_db(if count == 0 {
+                0.0
+            } else {
+                (sum_squares / count as f64).sqrt() as f32
+            }),
+        })
+        .collect();
+
+    let channels = mixed.channels.max(1) as usize;
+    let mut peaks = vec![0.0f32; channels];
+    let mut sums = vec![0.0f64; channels];
+    let mut counts = vec![0u64; channels];
+    for frame in mixed.samples.chunks_exact(channels) {
+        for (channel, sample) in frame.iter().enumerate() {
+            peaks[channel] = peaks[channel].max(sample.abs());
+            sums[channel] += f64::from(*sample) * f64::from(*sample);
+            counts[channel] += 1;
+        }
+    }
+    let rms = |channel: usize| -> f32 {
+        if counts[channel] == 0 {
+            0.0
+        } else {
+            (sums[channel] / counts[channel] as f64).sqrt() as f32
+        }
+    };
+    let left_peak = peaks.first().copied().unwrap_or(0.0);
+    let right_peak = peaks.get(1).copied().unwrap_or(left_peak);
+    let left_rms = rms(0);
+    let right_rms = if channels > 1 { rms(1) } else { left_rms };
+
+    AudioMetersResult {
+        sequence: 0,
+        tracks,
+        master_peak_l_db: amplitude_to_db(left_peak),
+        master_peak_r_db: amplitude_to_db(right_peak),
+        master_rms_l_db: amplitude_to_db(left_rms),
+        master_rms_r_db: amplitude_to_db(right_rms),
+    }
+}
+
 /// The audio mixer combines multiple audio sources
 pub struct AudioMixer {
     sample_rate: u32,
@@ -678,5 +813,133 @@ mod tests {
         };
 
         assert!((buffer.rms_energy() - 1.0).abs() < 0.001);
+    }
+
+    fn meter_source(samples: Vec<f32>, volume: f32, muted: bool, solo: bool) -> TrackAudioSource {
+        TrackAudioSource {
+            buffer: AudioBuffer {
+                samples,
+                sample_rate: 44100,
+                channels: 2,
+                start_ms: 0,
+                duration_ms: 1,
+            },
+            volume,
+            offset_ms: 0,
+            envelope: VolumeEnvelope::default(),
+            muted,
+            pan: 0.0,
+            solo,
+            eq_settings: None,
+        }
+    }
+
+    #[test]
+    fn test_amplitude_to_db_clamps_floor_and_ceiling() {
+        assert!((amplitude_to_db(1.0) - 0.0).abs() < 0.001);
+        assert!((amplitude_to_db(0.5) - (-6.0206)).abs() < 0.01);
+        assert_eq!(amplitude_to_db(0.0), METER_FLOOR_DB);
+        assert_eq!(amplitude_to_db(f32::NAN), METER_FLOOR_DB);
+        assert_eq!(amplitude_to_db(10.0), METER_CEILING_DB);
+    }
+
+    #[test]
+    fn test_measure_audio_meters_reports_real_levels() {
+        let sources = vec![
+            meter_source(vec![0.5, -0.5, 0.5, -0.5], 1.0, false, false),
+            meter_source(vec![0.25, 0.25, 0.25, 0.25], 0.5, false, false),
+        ];
+        let ids = vec!["track-a".to_string(), "track-b".to_string()];
+        let mixed = AudioBuffer {
+            samples: vec![0.5, 0.25, 0.5, 0.25],
+            sample_rate: 44100,
+            channels: 2,
+            start_ms: 0,
+            duration_ms: 1,
+        };
+
+        let meters = measure_audio_meters(&ids, &sources, &mixed);
+
+        assert_eq!(meters.tracks.len(), 2);
+        assert_eq!(meters.tracks[0].track_id, "track-a");
+        // 0.5 amplitude == -6.02 dB, RMS of alternating ±0.5 is also 0.5.
+        assert!((meters.tracks[0].peak_db - (-6.0206)).abs() < 0.01);
+        assert!((meters.tracks[0].rms_db - (-6.0206)).abs() < 0.01);
+        // Track B: 0.25 * 0.5 volume == 0.125 == -18.06 dB.
+        assert!((meters.tracks[1].peak_db - (-18.0618)).abs() < 0.01);
+        // Master peak from the mixed buffer.
+        assert!((meters.master_peak_l_db - (-6.0206)).abs() < 0.01);
+        assert!((meters.master_peak_r_db - (-12.0412)).abs() < 0.01);
+    }
+
+    #[test]
+    fn test_measure_audio_meters_aggregates_clips_on_same_track() {
+        // One track contributing two clips in the same chunk.
+        let sources = vec![
+            meter_source(vec![0.25, 0.25], 1.0, false, false),
+            meter_source(vec![0.5, 0.5], 1.0, false, false),
+        ];
+        let ids = vec!["track-a".to_string(), "track-a".to_string()];
+        let mixed = AudioBuffer {
+            samples: vec![0.75, 0.75],
+            sample_rate: 44100,
+            channels: 2,
+            start_ms: 0,
+            duration_ms: 1,
+        };
+
+        let meters = measure_audio_meters(&ids, &sources, &mixed);
+
+        // One reading per track, not one per clip.
+        assert_eq!(meters.tracks.len(), 1);
+        assert_eq!(meters.tracks[0].track_id, "track-a");
+        // Peak is the loudest clip: 0.5 == -6.02 dB.
+        assert!((meters.tracks[0].peak_db - (-6.0206)).abs() < 0.01);
+        // RMS combines both clips: sqrt((0.25^2 * 2 + 0.5^2 * 2) / 4)
+        // == sqrt(0.15625) ≈ 0.3953 == -8.06 dB.
+        assert!((meters.tracks[0].rms_db - (-8.0618)).abs() < 0.01);
+    }
+
+    #[test]
+    fn test_measure_audio_meters_mutes_and_solo() {
+        let sources = vec![
+            meter_source(vec![0.5, 0.5], 1.0, false, false),
+            meter_source(vec![0.5, 0.5], 1.0, false, true),
+            meter_source(vec![0.5, 0.5], 1.0, true, false),
+        ];
+        let ids = vec!["a".to_string(), "b".to_string(), "c".to_string()];
+        let mixed = AudioBuffer {
+            samples: vec![0.5, 0.5],
+            sample_rate: 44100,
+            channels: 2,
+            start_ms: 0,
+            duration_ms: 1,
+        };
+
+        let meters = measure_audio_meters(&ids, &sources, &mixed);
+
+        // Solo on "b" silences non-soloed "a"; "c" is explicitly muted.
+        assert_eq!(meters.tracks[0].peak_db, METER_FLOOR_DB);
+        assert!(meters.tracks[1].peak_db > METER_FLOOR_DB);
+        assert_eq!(meters.tracks[2].peak_db, METER_FLOOR_DB);
+    }
+
+    #[test]
+    fn test_measure_audio_meters_silent_buffer_is_floor() {
+        let sources = vec![meter_source(vec![0.0, 0.0, 0.0, 0.0], 1.0, false, false)];
+        let ids = vec!["a".to_string()];
+        let mixed = AudioBuffer {
+            samples: vec![0.0, 0.0, 0.0, 0.0],
+            sample_rate: 44100,
+            channels: 2,
+            start_ms: 0,
+            duration_ms: 1,
+        };
+
+        let meters = measure_audio_meters(&ids, &sources, &mixed);
+
+        assert_eq!(meters.tracks[0].peak_db, METER_FLOOR_DB);
+        assert_eq!(meters.master_peak_l_db, METER_FLOOR_DB);
+        assert_eq!(meters.master_rms_l_db, METER_FLOOR_DB);
     }
 }

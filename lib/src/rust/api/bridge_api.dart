@@ -3146,6 +3146,22 @@ Future<Map<String, dynamic>?> getCurrentLoudness() async {
   return (result as Map).cast<String, dynamic>();
 }
 
+/// Phase F.6: get the peak/RMS meters from the last rendered audio chunk.
+/// Returns null until the mixer has produced audio for the open project.
+///
+/// Shape: `{ sequence, tracks: [{track_id, peak_db, rms_db}],
+/// master_peak_l_db, master_peak_r_db, master_rms_l_db, master_rms_r_db }`.
+/// `sequence` increments on every freshly mixed chunk; the UI treats an
+/// unchanged sequence as stale so paused playback decays to silence.
+///
+/// Engine method: `get_current_meters`.
+Future<Map<String, dynamic>?> getCurrentMeters() async {
+  final result =
+      await RustLib.instance.api._call<dynamic>('get_current_meters', {});
+  if (result == null) return null;
+  return (result as Map).cast<String, dynamic>();
+}
+
 // ─── Phase F.5: Active LUT (applied in get_frame) ──────────────────────
 
 /// Set the active LUT. Every frame returned by getFrame will have the LUT

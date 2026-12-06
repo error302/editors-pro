@@ -21,7 +21,10 @@ use std::path::PathBuf;
 
 use crate::audio::decoder::AudioDecoder;
 use crate::audio::ducking::DuckingConfig;
-use crate::audio::mixer::{AudioBuffer, AudioMixer, TrackAudioSource, VolumeEnvelope};
+use crate::audio::mixer::{
+    measure_audio_meters, AudioBuffer, AudioMixer, AudioMetersResult, TrackAudioSource,
+    VolumeEnvelope,
+};
 use crate::audio::transcription::TranscriptionEngine;
 use crate::audio::waveform::WaveformData;
 use crate::decoder::hardware::HardwareDecoder;
@@ -148,6 +151,14 @@ pub struct EditorsProEngine {
     /// every mix call during real-time playback. Stores the timestamp
     /// (in ms) of the last analysis.
     last_loudness_analysis_ms: std::sync::atomic::AtomicU64,
+    /// Phase F.6: peak/RMS meters measured from the audio the mixer
+    /// actually produced on the last `mix_audio` call. Polled by the
+    /// Flutter Audio Mixer and Audio Meter Bridge via
+    /// `get_current_meters`. Holds per-track plus master L/R readings.
+    last_meters: std::sync::Mutex<Option<AudioMetersResult>>,
+    /// Monotonic counter stamped onto each stored meter reading so the UI can
+    /// tell a fresh measurement from a repeated one (e.g. playback paused).
+    meters_sequence: std::sync::atomic::AtomicU64,
 }
 
 /// Kept at the public API path for compatibility with existing native callers.
@@ -179,6 +190,8 @@ impl EditorsProEngine {
             active_lut: None,
             active_lut_intensity: 1.0,
             last_loudness_analysis_ms: std::sync::atomic::AtomicU64::new(0),
+            last_meters: std::sync::Mutex::new(None),
+            meters_sequence: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
@@ -1069,6 +1082,7 @@ impl EditorsProEngine {
         self.frame_cache.clear();
         self.proxy_manager.clear();
         if let Ok(mut reading) = self.last_loudness.lock() { *reading = None; }
+        if let Ok(mut meters) = self.last_meters.lock() { *meters = None; }
         self.last_loudness_analysis_ms.store(0, std::sync::atomic::Ordering::Relaxed);
         self.export_canceled.store(false, std::sync::atomic::Ordering::Relaxed);
         self.active_lut = saved.active_lut;
@@ -1826,6 +1840,18 @@ impl EditorsProEngine {
         } else {
             mixer.mix_sources(&sources, duration_ms)
         };
+
+        // Phase F.6: measure real per-track and master meters from the audio
+        // just rendered. Kept un-throttled because the measurement runs in the
+        // same pass as mixing and needs to stay in sync with what is playing.
+        let mut meters = measure_audio_meters(&source_tracks, &sources, &mixed);
+        meters.sequence = self
+            .meters_sequence
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            + 1;
+        if let Ok(mut guard) = self.last_meters.lock() {
+            *guard = Some(meters);
+        }
 
         // Phase F.5: update the cached loudness reading
         let now_ms = std::time::SystemTime::now()
@@ -2630,6 +2656,15 @@ impl EditorsProEngine {
     /// has been analyzed yet. Polled by the Flutter Audio Meter Bridge.
     pub fn get_current_loudness(&self) -> Option<LoudnessResult> {
         self.last_loudness.lock().ok().and_then(|g| g.clone())
+    }
+
+    /// Phase F.6: peak/RMS meters from the last rendered audio chunk.
+    ///
+    /// Returns `None` until the mixer has produced audio at least once for
+    /// the open project (e.g. before playback starts or after opening a new
+    /// project). The Flutter Audio Mixer and Audio Meter Bridge poll this.
+    pub fn get_current_meters(&self) -> Option<AudioMetersResult> {
+        self.last_meters.lock().ok().and_then(|g| g.clone())
     }
 
     // ─── Phase F.5: Active LUT (applied in get_frame) ──────────────────

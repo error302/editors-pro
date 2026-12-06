@@ -1503,6 +1503,17 @@ fn dispatch_method(
             }
         }
 
+        // Phase F.6: peak/RMS meters from the last rendered audio chunk
+        // (null until the mixer has produced audio). Polled by the Flutter
+        // Audio Mixer and Audio Meter Bridge.
+        "get_current_meters" => {
+            match api.get_current_meters() {
+                Ok(Some(result)) => to_json_ok(&serde_json::to_value(&result).unwrap_or_default()),
+                Ok(None) => to_json_ok(&serde_json::Value::Null),
+                Err(e) => to_json_err(e),
+            }
+        }
+
         // ─── Phase F.4: Per-track mixer state (pan, solo) ────────────────
 
         "set_track_pan" => {
