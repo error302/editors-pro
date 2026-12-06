@@ -1,7 +1,7 @@
 use editors_pro_engine::effects::filters::FilterType;
 use editors_pro_engine::timeline::clip::Clip;
 use editors_pro_engine::timeline::command::Command;
-use editors_pro_engine::timeline::edit::{ClipEditCommand, ClipEditOperation};
+use editors_pro_engine::timeline::edit::{ClipEditCommand, ClipEditOperation, RollCutCommand, SlideClipCommand};
 use editors_pro_engine::timeline::keyframe::Keyframe;
 use editors_pro_engine::timeline::speed_curve::{EasingType, SpeedCurve};
 use editors_pro_engine::timeline::track::{Track, TrackType};
@@ -16,8 +16,115 @@ fn timeline_with(clip: Clip) -> Timeline {
     timeline
 }
 
+#[test]
+fn slide_keeps_middle_source_and_duration_and_adjusts_both_neighbors_atomically() {
+    let mut left = Clip::new("owned-left", 0, 2000);
+    left.trim_end_ms = 500;
+    let left_id = left.id.clone();
+    let mut middle = Clip::new("owned-middle", 2000, 2000);
+    middle.trim_start_ms = 300;
+    middle.trim_end_ms = 100;
+    middle.add_keyframe("opacity", Keyframe::linear(2100, 0.8)).unwrap();
+    let middle_id = middle.id.clone();
+    let mut right = Clip::new("owned-right", 4000, 2000);
+    right.trim_start_ms = 600;
+    let right_id = right.id.clone();
+    let mut timeline = timeline_with(left);
+    timeline.tracks[0].add_clip(middle);
+    timeline.tracks[0].add_clip(right);
+    timeline.recalculate_duration();
+    let before = serde_json::to_value(&timeline).unwrap();
+    let make = |start| SlideClipCommand::new(
+        left_id.clone(), middle_id.clone(), right_id.clone(), 2000, 2000, start,
+    );
+    for invalid in [1200, 3000] {
+        assert!(make(invalid).execute(&mut timeline).is_err());
+        assert_eq!(serde_json::to_value(&timeline).unwrap(), before);
+    }
+    let mut command = make(2300);
+    command.execute(&mut timeline).unwrap();
+    let (_, left) = timeline.find_clip(&left_id).unwrap();
+    let (_, middle) = timeline.find_clip(&middle_id).unwrap();
+    let (_, right) = timeline.find_clip(&right_id).unwrap();
+    assert_eq!((left.end_ms(), left.trim_end_ms), (2300, 200));
+    assert_eq!((middle.start_ms, middle.duration_ms, middle.trim_start_ms, middle.trim_end_ms),
+        (2300, 2000, 300, 100));
+    assert_eq!(middle.keyframes.opacity.keyframes[0].time_ms, 2400);
+    assert_eq!((right.start_ms, right.trim_start_ms, right.end_ms()), (4300, 900, 6000));
+    assert_eq!(timeline.duration_ms, 6000);
+    let after = serde_json::to_value(&timeline).unwrap();
+    command.undo(&mut timeline).unwrap();
+    assert_eq!(serde_json::to_value(&timeline).unwrap(), before);
+    command.execute(&mut timeline).unwrap();
+    assert_eq!(serde_json::to_value(&timeline).unwrap(), after);
+}
+
+#[test]
+fn roll_consumes_only_available_handles_and_restores_both_clips() {
+    let mut left = Clip::new("synthetic-left", 1000, 2000);
+    left.trim_end_ms = 500;
+    let left_id = left.id.clone();
+    let mut right = Clip::new("synthetic-right", 3000, 2000);
+    right.trim_start_ms = 500;
+    let right_id = right.id.clone();
+    let mut timeline = timeline_with(left);
+    timeline.tracks[0].add_clip(right);
+    timeline.recalculate_duration();
+    let before = serde_json::to_value(&timeline).unwrap();
+    for bad_cut in [2000, 4000] {
+        let mut command = RollCutCommand::new(left_id.clone(), right_id.clone(), 3000, bad_cut);
+        assert!(command.execute(&mut timeline).is_err());
+        assert_eq!(serde_json::to_value(&timeline).unwrap(), before);
+    }
+
+    let mut command = RollCutCommand::new(left_id.clone(), right_id.clone(), 3000, 2750);
+    command.execute(&mut timeline).unwrap();
+    let (_, left) = timeline.find_clip(&left_id).unwrap();
+    let (_, right) = timeline.find_clip(&right_id).unwrap();
+    assert_eq!((left.end_ms(), left.trim_end_ms), (2750, 750));
+    assert_eq!((right.start_ms, right.trim_start_ms, right.end_ms()), (2750, 250, 5000));
+    assert_eq!(timeline.duration_ms, 5000);
+    let after = serde_json::to_value(&timeline).unwrap();
+    command.undo(&mut timeline).unwrap();
+    assert_eq!(serde_json::to_value(&timeline).unwrap(), before);
+    command.execute(&mut timeline).unwrap();
+    assert_eq!(serde_json::to_value(&timeline).unwrap(), after);
+}
+
 fn snapshot(timeline: &Timeline) -> String {
     serde_json::to_string(timeline).unwrap()
+}
+
+#[test]
+fn slip_preserves_duration_clock_and_animation_while_adjusting_source_bounds() {
+    let mut clip = Clip::new("owned-source", 1_000, 1_500);
+    clip.trim_start_ms = 250;
+    clip.speed_curve = SpeedCurve::constant(2.0);
+    clip.add_keyframe("opacity", Keyframe::linear(1_100, 0.8)).unwrap();
+    let id = clip.id.clone();
+    let mut timeline = timeline_with(clip.clone());
+    let before = snapshot(&timeline);
+
+    let mut slip = ClipEditCommand::new(id.clone(), ClipEditOperation::Slip {
+        source_start_ms: 2_000,
+        source_duration_ms: 8_000,
+    });
+    slip.execute(&mut timeline).unwrap();
+    let edited = timeline.find_clip(&id).unwrap().1;
+    assert_eq!((edited.start_ms, edited.duration_ms), (1_000, 1_500));
+    assert_eq!((edited.trim_start_ms, edited.trim_end_ms), (2_000, 3_000));
+    assert_eq!(timeline.duration_ms, 2_500);
+    assert_eq!(serde_json::to_string(&edited.keyframes).unwrap(),
+        serde_json::to_string(&clip.keyframes).unwrap());
+    slip.undo(&mut timeline).unwrap();
+    assert_eq!(snapshot(&timeline), before);
+
+    let mut outside = ClipEditCommand::new(id, ClipEditOperation::Slip {
+        source_start_ms: 5_001,
+        source_duration_ms: 8_000,
+    });
+    assert!(outside.execute(&mut timeline).is_err());
+    assert_eq!(snapshot(&timeline), before);
 }
 
 #[test]

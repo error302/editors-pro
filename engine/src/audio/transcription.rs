@@ -647,13 +647,27 @@ impl TranscriptionEngine {
                 TranscriptionSegment::new(phrase, start_ms, end_ms, confidence)
             };
 
-            // Truncate text to max_segment_length if needed
-            if segment.text.len() > config.max_segment_length {
-                segment.text.truncate(config.max_segment_length);
-                if let Some(last_space) = segment.text.rfind(' ') {
-                    segment.text.truncate(last_space);
+            // Limit display text by Unicode character count and reserve room for the ellipsis.
+            if segment.text.chars().count() > config.max_segment_length {
+                if config.max_segment_length == 0 {
+                    segment.text.clear();
+                    segment.words.clear();
+                } else {
+                    let mut prefix: String =
+                        segment.text.chars().take(config.max_segment_length - 1).collect();
+                    if let Some(last_space) = prefix.rfind(' ') {
+                        prefix.truncate(last_space);
+                    }
+                    let visible_word_count = prefix.split_whitespace().count();
+                    segment.words.truncate(visible_word_count);
+                    if let (Some(word), Some(text)) =
+                        (segment.words.last_mut(), prefix.split_whitespace().last())
+                    {
+                        word.word = text.to_owned();
+                    }
+                    prefix.push('…');
+                    segment.text = prefix;
                 }
-                segment.text.push('…');
             }
 
             segments.push(segment);
@@ -1211,6 +1225,7 @@ mod tests {
         let mut engine = TranscriptionEngine::new();
         let config = TranscriptionConfig {
             max_segment_length: 20,
+            word_timestamps: true,
             ..Default::default()
         };
 
@@ -1222,15 +1237,12 @@ mod tests {
             .simulate_transcription(dummy_path.to_str().unwrap(), &config, None)
             .unwrap();
 
-        // All segment texts should be at most ~20 chars + ellipsis
-        for seg in &result.segments {
-            // The truncation adds "…" so max length is max_segment_length + 1
-            assert!(
-                seg.text.len() <= config.max_segment_length + 1,
-                "Segment text too long: '{}' ({} chars)",
-                seg.text,
-                seg.text.len()
-            );
+        assert!(result.segments.iter().any(|segment| segment.text.ends_with('…')));
+        for segment in &result.segments {
+            assert!(segment.text.chars().count() <= config.max_segment_length);
+            let visible_words: Vec<_> = segment.text.trim_end_matches('…').split_whitespace().collect();
+            let timed_words: Vec<_> = segment.words.iter().map(|word| word.word.as_str()).collect();
+            assert_eq!(visible_words, timed_words);
         }
     }
 }

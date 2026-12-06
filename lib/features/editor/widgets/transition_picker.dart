@@ -3,22 +3,35 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../core/extensions/context_extensions.dart';
 import '../../../core/theme/app_theme.dart';
+import '../../../src/rust/api/bridge_api.dart';
+import '../../projects/providers/project_provider.dart';
 import '../providers/editor_provider.dart';
 
 /// Transition picker — shows available transition types and lets the user
 /// apply one to the selected clip's in-point or out-point.
 class TransitionPicker extends ConsumerStatefulWidget {
-  const TransitionPicker({super.key});
+  const TransitionPicker({this.closeOnApply = true, super.key});
+
+  final bool closeOnApply;
 
   @override
   ConsumerState<TransitionPicker> createState() => _TransitionPickerState();
 }
 
 class _TransitionPickerState extends ConsumerState<TransitionPicker> {
-  List<dynamic> _transitions = [];
+  static const _motionOptions = {
+    'auto': 'Default',
+    'linear': 'Linear',
+    'ease_in': 'Ease in',
+    'ease_out': 'Ease out',
+    'ease_in_out': 'Ease in and out',
+  };
+  List<TransitionTypeInfo> _transitions = [];
+  bool _isApplying = false;
   bool _isLoading = true;
   String _direction = 'out'; // "in" or "out"
-  int _durationMs = 500;
+  int? _draftDurationMs;
+  String? _draftEasing;
 
   @override
   void initState() {
@@ -40,35 +53,47 @@ class _TransitionPickerState extends ConsumerState<TransitionPicker> {
   @override
   Widget build(BuildContext context) {
     final editorState = ref.watch(editorProvider);
-    final hasClip = editorState.selectedClipId != null;
+    final project = ref.watch(currentProjectProvider);
+    final selectedClip = project?.tracks
+        .expand((track) => track.clips)
+        .where((clip) => clip.id == editorState.selectedClipId)
+        .firstOrNull;
+    final selectedTransition = _direction == 'in'
+        ? selectedClip?.transitionIn
+        : selectedClip?.transitionOut;
+    final durationMs = _draftDurationMs ?? selectedTransition?.durationMs ?? 500;
+    final savedEasing = selectedTransition?.easing ?? 'auto';
+    final easing = _draftEasing ??
+        (_motionOptions.containsKey(savedEasing) ? savedEasing : 'auto');
+    final canApply = selectedClip != null && !_isApplying;
 
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
+    return ListView(
+      padding: const EdgeInsets.fromLTRB(8, 0, 8, 8),
       children: [
         // Direction selector
         Padding(
           padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-          child: Row(
+          child: Wrap(
+            spacing: 8,
+            crossAxisAlignment: WrapCrossAlignment.center,
             children: [
               Text(
-                'DIRECTION',
+                'Cut edge',
                 style: context.textTheme.labelMedium?.copyWith(
                   color: AppTheme.textDisabled,
                   letterSpacing: 1,
                 ),
               ),
-              const SizedBox(width: 12),
               ChoiceChip(
-                label: const Text('In', style: TextStyle(fontSize: 11)),
+                label: const Text('Before', style: TextStyle(fontSize: 11)),
                 selected: _direction == 'in',
-                onSelected: (_) => setState(() => _direction = 'in'),
+                onSelected: _isApplying ? null : (_) => _selectEdge('in'),
                 visualDensity: VisualDensity.compact,
               ),
-              const SizedBox(width: 6),
               ChoiceChip(
-                label: const Text('Out', style: TextStyle(fontSize: 11)),
+                label: const Text('After', style: TextStyle(fontSize: 11)),
                 selected: _direction == 'out',
-                onSelected: (_) => setState(() => _direction = 'out'),
+                onSelected: _isApplying ? null : (_) => _selectEdge('out'),
                 visualDensity: VisualDensity.compact,
               ),
             ],
@@ -83,17 +108,19 @@ class _TransitionPickerState extends ConsumerState<TransitionPicker> {
               Text('Duration', style: context.textTheme.bodySmall),
               Expanded(
                 child: Slider(
-                  value: _durationMs.toDouble(),
+                  value: durationMs.clamp(100, 2000).toDouble(),
                   min: 100,
                   max: 2000,
                   divisions: 19,
-                  onChanged: (v) => setState(() => _durationMs = v.round()),
+                  onChanged: canApply
+                      ? (v) => setState(() => _draftDurationMs = v.round())
+                      : null,
                 ),
               ),
               SizedBox(
                 width: 50,
                 child: Text(
-                  '${(_durationMs / 1000).toStringAsFixed(1)}s',
+                  '${(durationMs / 1000).toStringAsFixed(1)}s',
                   style: context.textTheme.labelSmall?.copyWith(
                     fontFamily: 'monospace',
                   ),
@@ -104,137 +131,107 @@ class _TransitionPickerState extends ConsumerState<TransitionPicker> {
           ),
         ),
 
+        Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 12),
+          child: DropdownButtonFormField<String>(
+            initialValue: easing,
+            key: ValueKey((selectedClip?.id, _direction, easing)),
+            decoration: const InputDecoration(labelText: 'Motion'),
+            isExpanded: true,
+            items: [
+              for (final option in _motionOptions.entries)
+                DropdownMenuItem(value: option.key, child: Text(option.value)),
+            ],
+            onChanged: canApply
+                ? (value) => setState(() => _draftEasing = value)
+                : null,
+          ),
+        ),
+        if (selectedTransition != null &&
+            (_draftDurationMs != null || _draftEasing != null))
+          Align(
+            alignment: AlignmentDirectional.centerEnd,
+            child: TextButton(
+              onPressed: canApply
+                  ? () => _addTransition(
+                        selectedTransition.transitionType,
+                        durationMs,
+                        easing,
+                      )
+                  : null,
+              child: const Text('Apply changes'),
+            ),
+          ),
         const Divider(height: 1),
 
-        // Transition grid
-        Expanded(
-          child: _isLoading
-              ? const Center(child: CircularProgressIndicator())
-              : GridView.builder(
-                  padding: const EdgeInsets.all(8),
-                  gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
-                    crossAxisCount: 3,
-                    childAspectRatio: 1.0,
-                    crossAxisSpacing: 6,
-                    mainAxisSpacing: 6,
-                  ),
-                  itemCount: _transitions.length,
-                  itemBuilder: (context, index) {
-                    final transition = _transitions[index];
-                    final name = (transition.name as String?) ??
-                        (transition['name'] as String?) ??
-                        'Unknown';
-                    final icon = (transition.icon as String?) ??
-                        (transition['icon'] as String?) ??
-                        'transition';
-                    final defaultDuration =
-                        (transition.defaultDurationMs as int?) ??
-                            (transition['default_duration_ms'] as int?) ??
-                            500;
-
-                    return _TransitionCard(
-                      name: name,
-                      icon: icon,
-                      enabled: hasClip,
-                      onTap: () => _addTransition(name, defaultDuration),
-                    );
-                  },
-                ),
-        ),
+        if (_isLoading)
+          const LinearProgressIndicator()
+        else if (_transitions.isEmpty)
+          const ListTile(title: Text('Transitions are unavailable'))
+        else
+          for (final transition in _transitions)
+            ListTile(
+              leading: Icon(
+                switch (transition.icon) {
+                  'dissolve' => Icons.grain,
+                  'wipe_left' || 'wipe_right' => Icons.swap_horiz,
+                  'wipe_up' || 'wipe_down' => Icons.swap_vert,
+                  'slide_left' => Icons.west,
+                  'slide_right' => Icons.east,
+                  _ => Icons.gradient,
+                },
+                color: AppTheme.primaryLight,
+              ),
+              title: Text(transition.displayName),
+              enabled: canApply,
+              selected: selectedTransition?.transitionType.toLowerCase() ==
+                  transition.name.replaceAll(' ', '').toLowerCase(),
+              onTap: canApply
+                  ? () => _addTransition(transition.name, durationMs, easing)
+                  : null,
+            ),
+        if (selectedTransition != null)
+          TextButton(
+            onPressed: canApply ? _removeTransition : null,
+            child: const Text('Remove transition'),
+          ),
       ],
     );
   }
 
-  Future<void> _addTransition(String typeName, int defaultDuration) async {
+  void _selectEdge(String direction) {
+    if (_direction == direction) return;
+    setState(() {
+      _direction = direction;
+      _draftDurationMs = null;
+      _draftEasing = null;
+    });
+  }
+
+  Future<void> _addTransition(
+      String typeName, int durationMs, String easing) async {
+    setState(() => _isApplying = true);
     final notifier = ref.read(editorProvider.notifier);
-    final duration = typeName == 'Cut' ? 0 : _durationMs;
-    await notifier.addTransition(typeName, duration, _direction);
-    if (mounted) {
-      Navigator.of(context).pop(); // Close the picker after applying
-    }
-  }
-}
-
-class _TransitionCard extends StatelessWidget {
-  const _TransitionCard({
-    required this.name,
-    required this.icon,
-    required this.enabled,
-    required this.onTap,
-  });
-  final String name;
-  final String icon;
-  final bool enabled;
-  final VoidCallback onTap;
-
-  @override
-  Widget build(BuildContext context) {
-    return InkWell(
-      onTap: enabled ? onTap : null,
-      borderRadius: BorderRadius.circular(8),
-      child: Container(
-        decoration: BoxDecoration(
-          color: AppTheme.surfaceVariant,
-          borderRadius: BorderRadius.circular(8),
-          border: Border.all(
-            color: enabled
-                ? AppTheme.textDisabled.withValues(alpha: 0.2)
-                : Colors.transparent,
-            width: 1,
-          ),
-        ),
-        child: Column(
-          mainAxisAlignment: MainAxisAlignment.center,
-          children: [
-            Icon(
-              _iconData,
-              size: 24,
-              color: enabled ? AppTheme.secondary : AppTheme.textDisabled,
-            ),
-            const SizedBox(height: 4),
-            Text(
-              name,
-              style: context.textTheme.labelSmall?.copyWith(
-                color: enabled ? AppTheme.textPrimary : AppTheme.textDisabled,
-              ),
-              textAlign: TextAlign.center,
-              maxLines: 2,
-              overflow: TextOverflow.ellipsis,
-            ),
-          ],
-        ),
-      ),
+    final id = await notifier.addTransition(
+      typeName,
+      durationMs,
+      _direction,
+      easing: easing,
     );
+    if (!mounted) return;
+    setState(() {
+      _isApplying = false;
+      if (id != null) {
+        _draftDurationMs = null;
+        _draftEasing = null;
+      }
+    });
+    if (id != null && widget.closeOnApply) Navigator.of(context).pop();
   }
 
-  IconData get _iconData {
-    switch (icon) {
-      case 'cut':
-        return Icons.content_cut;
-      case 'fade':
-        return Icons.gradient;
-      case 'dissolve':
-        return Icons.auto_fix_high;
-      case 'wipe_left':
-        return Icons.arrow_back;
-      case 'wipe_right':
-        return Icons.arrow_forward;
-      case 'wipe_up':
-        return Icons.arrow_upward;
-      case 'wipe_down':
-        return Icons.arrow_downward;
-      case 'slide_left':
-        return Icons.chevron_left;
-      case 'slide_right':
-        return Icons.chevron_right;
-      case 'zoom_in':
-        return Icons.zoom_in;
-      case 'zoom_out':
-        return Icons.zoom_out;
-      case 'spin':
-        return Icons.rotate_right;
-      default:
-        return Icons.swap_horiz;
-    }
+  Future<void> _removeTransition() async {
+    setState(() => _isApplying = true);
+    await ref.read(editorProvider.notifier).removeTransition(_direction);
+    if (mounted) setState(() => _isApplying = false);
   }
 }

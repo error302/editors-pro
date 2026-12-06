@@ -43,6 +43,7 @@ void main() {
     final preferences = await SharedPreferences.getInstance();
     const filePath = '/tmp/editors-pro-test.mp4';
     MethodCall? saveCall;
+    late _CompletedExportNotifier notifier;
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
         .setMockMethodCallHandler(channel, (call) async {
       saveCall = call;
@@ -53,8 +54,8 @@ void main() {
       ProviderScope(
         overrides: [
           settingsProvider.overrideWith((ref) => SettingsNotifier(preferences)),
-          exportProvider
-              .overrideWith((ref) => _CompletedExportNotifier(filePath)),
+          exportProvider.overrideWith(
+              (ref) => notifier = _CompletedExportNotifier(filePath)),
           isAndroidPlatformProvider.overrideWithValue(true),
           currentProjectProvider.overrideWithValue(null),
         ],
@@ -63,6 +64,7 @@ void main() {
     );
 
     final saveButton = find.text('Save to Gallery');
+    expect(find.text('Remove local copy'), findsNothing);
     await tester.drag(find.byType(ListView), const Offset(0, -400));
     await tester.pump(const Duration(milliseconds: 500));
     await tester.tap(saveButton);
@@ -77,11 +79,29 @@ void main() {
     });
     expect(find.text('Saved to Gallery'), findsOneWidget);
     expect(find.text('Video saved to Movies/EDITORS-PRO.'), findsOneWidget);
+    final removeButton = find.text('Remove local copy');
+    await tester.scrollUntilVisible(removeButton.hitTestable(), 160,
+        scrollable: find.byType(Scrollable).first);
+    await tester.tap(removeButton.hitTestable());
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 400));
+    expect(notifier.discarded, filePath);
+    expect(find.text('Saved to Gallery. Local copy removed.'), findsOneWidget);
+    expect(find.text('Save to Gallery'), findsNothing);
   });
 }
 
 class _CompletedExportNotifier extends ExportNotifier {
+  String? discarded;
+
   _CompletedExportNotifier(String filePath) {
-    state = ExportState(progress: 1, outputPath: filePath);
+    state = ExportState(progress: 1, outputPath: filePath, managesOutput: true);
+  }
+
+  @override
+  Future<bool> discardLocalCopy(String expectedPath) async {
+    discarded = expectedPath;
+    state = const ExportState(progress: 1, localCopyRemoved: true);
+    return true;
   }
 }

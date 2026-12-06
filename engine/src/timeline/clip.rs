@@ -27,8 +27,10 @@ pub struct Clip {
     /// Trim from the end of the source media in milliseconds
     pub trim_end_ms: u64,
     /// Whether the clip is muted
+    #[serde(default)]
     pub muted: bool,
     /// Clip volume level (0.0 to 2.0, 1.0 = normal)
+    #[serde(default = "default_clip_volume")]
     pub volume: f32,
     /// Speed curve for variable playback speed (replaces flat speed: f32)
     pub speed_curve: SpeedCurve,
@@ -44,6 +46,10 @@ pub struct Clip {
     pub keyframes: ClipKeyframes,
     /// Custom properties for text content, etc.
     pub properties: HashMap<String, serde_json::Value>,
+}
+
+fn default_clip_volume() -> f32 {
+    1.0
 }
 
 impl Clip {

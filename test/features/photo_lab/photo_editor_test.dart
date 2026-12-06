@@ -1,0 +1,245 @@
+import 'dart:convert';
+import 'dart:typed_data';
+
+import 'package:editors_pro/features/photo_lab/data/photo_project_repository.dart';
+import 'package:editors_pro/features/photo_lab/data/photo_look_store.dart';
+import 'package:editors_pro/features/photo_lab/data/photo_recipe.dart';
+import 'package:editors_pro/features/photo_lab/data/photo_render_service.dart';
+import 'package:editors_pro/features/photo_lab/presentation/photo_editor_screen.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+
+void main() {
+  for (final size in [const Size(360, 640), const Size(720, 360)]) {
+    testWidgets('PhotoLab keeps the preview beside working tools at $size',
+        (tester) async {
+      tester.view.physicalSize = size;
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      final repository = _Projects();
+      final renderer = _Render();
+      SharedPreferences.setMockInitialValues({});
+      final presets = PhotoLookStore(await SharedPreferences.getInstance());
+      await tester.pumpWidget(ProviderScope(
+        overrides: [
+          photoProjectsProvider.overrideWithValue(repository),
+          photoRendererProvider.overrideWithValue(renderer),
+          photoLookStoreProvider.overrideWithValue(presets),
+        ],
+        child: MaterialApp(
+          builder: (context, child) => MediaQuery(
+            data: MediaQuery.of(context)
+                .copyWith(textScaler: const TextScaler.linear(1.5)),
+            child: child!,
+          ),
+          home: const PhotoEditorScreen(id: 'test'),
+        ),
+      ));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 150));
+      await tester.pumpAndSettle();
+      expect(find.bySemanticsLabel('Edited photo'), findsOneWidget);
+      final exposure = tester.widget<Slider>(find.byType(Slider).first);
+      exposure.onChangeStart!(0);
+      exposure.onChanged!(0.8);
+      exposure.onChangeEnd!(0.8);
+      await tester.pump();
+      await tester.tap(find.byTooltip('Save photo project'));
+      await tester.pumpAndSettle();
+      expect(repository.saved?.exposure, 0.8);
+      await tester.tap(find.text('Crop').hitTestable());
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('1:1').hitTestable());
+      await tester.pumpAndSettle();
+      final preview = find.bySemanticsLabel('Edited photo');
+      expect(preview, findsOneWidget);
+      expect(tester.getRect(preview).overlaps(tester.getRect(find.text('1:1'))),
+          isFalse);
+      await tester.tap(find.text('Presets').hitTestable());
+      await tester.pumpAndSettle();
+      final monochrome = find.widgetWithText(ChoiceChip, 'Black & white');
+      await tester.scrollUntilVisible(
+        monochrome,
+        40,
+        scrollable: find.byType(Scrollable).first,
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(monochrome.hitTestable());
+      await tester.pump(const Duration(milliseconds: 150));
+      await tester.pumpAndSettle();
+      expect(renderer.previewedRecipe?.saturation, -1);
+      expect(renderer.previewedRecipe?.crop.height, closeTo(0.75, 0.001));
+      if (size.width < size.height) {
+        final savePreset = find.text('Save current color');
+        await tester.scrollUntilVisible(savePreset, 40,
+            scrollable: find.byType(Scrollable).first);
+        await tester.pumpAndSettle();
+        await tester.tap(savePreset.hitTestable());
+        await tester.pumpAndSettle();
+        await tester.enterText(find.byType(TextField), 'Soft monochrome');
+        await tester.tap(find.text('Save').hitTestable());
+        await tester.pumpAndSettle();
+        expect((await presets.load()).single.name, 'Soft monochrome');
+      }
+      await tester.tap(find.byTooltip('Export photo'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Save PNG to Gallery'));
+      await tester.pumpAndSettle();
+      expect(renderer.exported, PhotoExportFormat.png);
+      expect(renderer.exportedRecipe?.saturation, -1);
+      expect(repository.saved?.crop.height, closeTo(0.75, 0.001));
+      await tester.tap(find.byTooltip('Undo photo edit'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byTooltip('Save photo project'));
+      await tester.pumpAndSettle();
+      expect(repository.saved?.saturation, 0);
+      expect(repository.saved?.exposure, 0.8);
+      await tester.tap(find.text('Suggest').hitTestable());
+      await tester.pumpAndSettle();
+      await tester.enterText(
+          find.byType(TextField), 'Make it brighter and warmer');
+      await tester.scrollUntilVisible(
+        find.text('Preview changes'),
+        50,
+        scrollable: find.byType(Scrollable).first,
+      );
+      await tester.tap(find.text('Preview changes').hitTestable());
+      await tester.pump(const Duration(milliseconds: 150));
+      await tester.pumpAndSettle();
+      expect(find.bySemanticsLabel('Proposed photo edit'), findsOneWidget);
+      expect(repository.saved?.warmth, 0);
+      await tester.tap(find.byTooltip('Apply changes').hitTestable());
+      await tester.pumpAndSettle();
+      await tester.tap(find.byTooltip('Save photo project'));
+      await tester.pumpAndSettle();
+      expect(repository.saved?.warmth, 0.3);
+      expect(repository.saved?.exposure, 1.3);
+      await tester.tap(find.byTooltip('Undo photo edit'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byTooltip('Save photo project'));
+      await tester.pumpAndSettle();
+      expect(repository.saved?.warmth, 0);
+      expect(repository.saved?.exposure, 0.8);
+      await tester.tap(find.text('Masks').hitTestable());
+      await tester.pumpAndSettle();
+      final radial = size.width < size.height;
+      final add = find.text(radial ? 'Add radial' : 'Add linear');
+      final addOther = find.text(radial ? 'Add linear' : 'Add radial');
+      await tester.tap(add.hitTestable());
+      await tester.pump(const Duration(milliseconds: 150));
+      await tester.pumpAndSettle();
+      final photo = tester.getRect(find.bySemanticsLabel('Edited photo'));
+      await tester
+          .tapAt(photo.topLeft + Offset(photo.width / 4, photo.height / 4));
+      await tester.pump(const Duration(milliseconds: 150));
+      await tester.pumpAndSettle();
+      final placed = renderer.previewedRecipe?.masks.single;
+      expect(placed?.shape,
+          radial ? PhotoMaskShape.radial : PhotoMaskShape.linear);
+      expect(placed?.centerX, closeTo(0.25, 0.01));
+      expect(placed?.centerY, closeTo(0.3125, 0.01));
+      await tester.tap(addOther.hitTestable());
+      await tester.pump(const Duration(milliseconds: 150));
+      await tester.pumpAndSettle();
+      expect(renderer.previewedRecipe?.masks, hasLength(2));
+      final first =
+          find.widgetWithText(ChoiceChip, radial ? 'Radial 1' : 'Linear 1');
+      await tester.tap(first.hitTestable());
+      await tester.pumpAndSettle();
+      await tester
+          .tapAt(photo.topLeft + Offset(photo.width * 0.75, photo.height / 4));
+      await tester.pump(const Duration(milliseconds: 150));
+      await tester.pumpAndSettle();
+      final stack = renderer.previewedRecipe!.masks;
+      expect(stack.first.centerX, closeTo(0.75, 0.01));
+      expect(stack.last.centerX, 0.5);
+      await tester.tap(find.byTooltip('Export photo'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Save PNG to Gallery'));
+      await tester.pumpAndSettle();
+      expect(renderer.exportedRecipe?.masks.map((mask) => mask.toJson()),
+          stack.map((mask) => mask.toJson()));
+      await tester.tap(find.byTooltip('Undo photo edit'));
+      await tester.pump(const Duration(milliseconds: 150));
+      await tester.pumpAndSettle();
+      expect(
+          renderer.previewedRecipe?.masks.first.centerX, closeTo(0.25, 0.01));
+      expect(renderer.previewedRecipe?.masks.last.centerX, 0.5);
+      await tester.tap(find.text('Retouch').hitTestable());
+      await tester.pumpAndSettle();
+      final retouchPhoto =
+          tester.getRect(find.bySemanticsLabel('Edited photo'));
+      await tester.tapAt(retouchPhoto.topLeft +
+          Offset(retouchPhoto.width * .25, retouchPhoto.height * .5));
+      await tester.pumpAndSettle();
+      expect(find.text('Tap the spot you want to cover.'), findsOneWidget);
+      await tester.tapAt(retouchPhoto.topLeft +
+          Offset(retouchPhoto.width * .75, retouchPhoto.height * .5));
+      await tester.pump(const Duration(milliseconds: 150));
+      await tester.pumpAndSettle();
+      final spot = renderer.previewedRecipe!.cloneSpots.single;
+      expect(spot.sourceX, closeTo(.25, .01));
+      expect(spot.targetX, closeTo(.75, .01));
+      await tester.tap(find.byTooltip('Save photo project'));
+      await tester.pumpAndSettle();
+      final reopened = PhotoRecipe.fromJson(repository.saved!.toJson());
+      expect(reopened.cloneSpots.single.toJson(), spot.toJson());
+      await tester.tap(find.byTooltip('Export photo'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Save PNG to Gallery'));
+      await tester.pumpAndSettle();
+      expect(
+          renderer.exportedRecipe!.cloneSpots.single.toJson(), spot.toJson());
+      await tester.tap(find.byTooltip('Undo photo edit'));
+      await tester.pump(const Duration(milliseconds: 150));
+      await tester.pumpAndSettle();
+      expect(renderer.previewedRecipe!.cloneSpots, isEmpty);
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
+  }
+}
+
+class _Projects extends PhotoProjectRepository {
+  PhotoRecipe? saved;
+
+  @override
+  Future<PhotoProject> open(String id) async => PhotoProject(
+        id: id,
+        name: 'An original',
+        sourcePath: '/photo.png',
+        width: 1200,
+        height: 1600,
+        updatedAt: 1,
+        recipe: const PhotoRecipe(),
+      );
+
+  @override
+  Future<void> save(String id, PhotoRecipe recipe) async => saved = recipe;
+}
+
+class _Render extends PhotoRenderService {
+  PhotoExportFormat? exported;
+  PhotoRecipe? previewedRecipe;
+  PhotoRecipe? exportedRecipe;
+
+  @override
+  Future<Uint8List> preview(PhotoProject project, PhotoRecipe recipe) async {
+    previewedRecipe = recipe;
+    return base64Decode(
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAACklEQVR4nGNgAAIAAAUAAaX4'
+      'hQAAAAAASUVORK5CYII=',
+    );
+  }
+
+  @override
+  Future<(int, int)> export(PhotoProject project, PhotoRecipe recipe,
+      PhotoExportFormat format) async {
+    exported = format;
+    exportedRecipe = recipe;
+    return (1200, 1200);
+  }
+}

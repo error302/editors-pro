@@ -2,6 +2,32 @@ import 'package:editors_pro/src/rust/api/bridge_api.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
+  test('Native transition catalog and persisted clip boundaries decode', () {
+    final type = TransitionTypeInfo.fromJson({
+      'name': 'Dissolve',
+      'icon': 'dissolve',
+      'default_duration_ms': 500,
+    });
+    expect(type.displayName, 'Dissolve');
+    expect(type.defaultDurationMs, 500);
+    final clip = ClipStateInfo.fromJson({
+      'id': 'a',
+      'asset_id': 'asset',
+      'start_ms': 0,
+      'duration_ms': 1000,
+      'transition_out': {
+        'id': 'boundary',
+        'transition_type': 'Dissolve',
+        'duration_ms': 500,
+        'from_clip_id': 'a',
+        'to_clip_id': 'b',
+      },
+    });
+    expect(clip.transitionIn, isNull);
+    expect(clip.transitionOut?.fromClipId, 'a');
+    expect(clip.transitionOut?.toClipId, 'b');
+  });
+
   group('Bridge DTOs', () {
     group('BridgeProjectSettings', () {
       test('creates with required fields', () {
@@ -233,6 +259,9 @@ void main() {
         expect(info.transitionType, equals('Fade'));
         expect(info.durationMs, equals(500));
         expect(info.direction, equals('left_to_right'));
+        expect(info.easing, 'auto');
+        expect(TransitionInfo.fromJson({...json, 'easing': 'ease_in'}).easing,
+            'ease_in');
       });
     });
   });

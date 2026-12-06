@@ -3,6 +3,7 @@ import 'package:editors_pro/data/models/project_model.dart';
 import 'package:editors_pro/features/editor/presentation/editor_screen.dart';
 import 'package:editors_pro/features/editor/providers/editor_provider.dart';
 import 'package:editors_pro/features/editor/widgets/inspector_panel.dart';
+import 'package:editors_pro/features/editor/widgets/timeline_panel.dart';
 import 'package:editors_pro/features/projects/providers/project_provider.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -20,8 +21,100 @@ const _project = ProjectModel(
 );
 
 void main() {
+  testWidgets('audio inspector reads saved ducking and refreshes after a toggle',
+      (tester) async {
+    final project = _project.copyWith(tracks: [
+      const TrackModel(id: 'voice', name: 'Voice', trackType: TrackType.audio),
+    ]);
+    late _Editor editor;
+    await tester.pumpWidget(ProviderScope(
+      overrides: [
+        currentProjectProvider.overrideWithValue(project),
+        editorProvider.overrideWith((ref) => editor = _Editor(
+          ref,
+          const EditorState(selectedTrackId: 'voice', showInspector: true),
+        )),
+      ],
+      child: const MaterialApp(home: Scaffold(body: InspectorPanel())),
+    ));
+    await tester.pumpAndSettle();
+    final control = find.byType(SwitchListTile);
+    expect(tester.widget<SwitchListTile>(control).value, isTrue);
+    expect(find.text('Background volume 25%'), findsOneWidget);
+
+    await tester.tap(find.text('Duck other tracks'));
+    await tester.pumpAndSettle();
+    expect(editor.duckingTrack, 'voice');
+    expect(editor.ducking, (enabled: false, level: 0.25));
+    expect(tester.widget<SwitchListTile>(control).value, isFalse);
+    expect(find.text('Background volume 25%'), findsNothing);
+
+    await tester.tap(find.text('Duck other tracks'));
+    await tester.pumpAndSettle();
+    expect(editor.ducking, (enabled: true, level: 0.25));
+    expect(find.text('Background volume 25%'), findsOneWidget);
+
+    final slider = find.byKey(const ValueKey('ducking-level'));
+    await tester.ensureVisible(slider);
+    await tester.tapAt(tester.getCenter(slider));
+    await tester.pumpAndSettle();
+    expect(editor.ducking, (enabled: true, level: 0.5));
+    expect(find.text('Background volume 50%'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('the inspector addresses audio edits to the selected clip',
+      (tester) async {
+    final project = _project.copyWith(
+      mediaAssets: const [
+        MediaAssetModel(
+          id: 'piano', filePath: 'piano.wav', fileName: 'Piano.wav',
+          mediaType: MediaType.audio,
+        ),
+      ],
+      tracks: const [
+        TrackModel(id: 'audio', name: 'Music', trackType: TrackType.audio, clips: [
+          ClipModel(
+            id: 'music', assetId: 'piano', startMs: 0, durationMs: 1000,
+            volume: 0.6, muted: true,
+          ),
+        ]),
+      ],
+    );
+    late _Editor editor;
+    await tester.pumpWidget(ProviderScope(
+      overrides: [
+        currentProjectProvider.overrideWithValue(project),
+        editorProvider.overrideWith((ref) => editor = _Editor(
+          ref,
+          const EditorState(selectedClipId: 'music', showInspector: true),
+        )),
+      ],
+      child: const MaterialApp(home: Scaffold(body: InspectorPanel())),
+    ));
+    await tester.pumpAndSettle();
+    final label = find.text('Mute clip audio');
+    final scrollable = find.descendant(
+      of: find.byType(InspectorPanel), matching: find.byType(Scrollable),
+    ).first;
+    await tester.scrollUntilVisible(label, 180, scrollable: scrollable);
+    expect(tester.widget<SwitchListTile>(
+      find.ancestor(of: label, matching: find.byType(SwitchListTile)),
+    ).value, isTrue);
+    await tester.tap(label.hitTestable());
+    expect(editor.changedAudioClip, 'music');
+    expect(editor.changedMute, false);
+    final slider = find.byKey(const ValueKey('clip-audio-volume'));
+    await tester.ensureVisible(slider);
+    expect(tester.widget<Slider>(slider).value, 0.6);
+    await tester.tapAt(tester.getCenter(slider));
+    await tester.pumpAndSettle();
+    expect(editor.changedVolume, 1.0);
+    expect(tester.takeException(), isNull);
+  });
+
   for (final selection in ['text', 'track', 'empty']) {
-    testWidgets('phone inspector sheet renders and scrolls $selection properties', (tester) async {
+    testWidgets('phone inspector dock scrolls $selection properties alongside the timeline', (tester) async {
       EngineService.instance.dispose();
       tester.view.physicalSize = const Size(393, 852);
       tester.view.devicePixelRatio = 1;
@@ -37,9 +130,15 @@ void main() {
         ))),
       ], child: const MaterialApp(home: EditorScreen(projectId: 'phone'))));
       await tester.pump();
-      await tester.tap(find.byTooltip('Inspector'));
+      await tester.tap(find.byTooltip(
+        selection == 'text' ? 'More clip actions' : 'Editing tools',
+      ));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Inspector').hitTestable());
       await tester.pumpAndSettle();
       expect(tester.takeException(), isNull);
+      expect(find.byType(TimelinePanel), findsOneWidget);
+      expect(find.byTooltip('Timeline zoom').hitTestable(), findsOneWidget);
       final panel = find.byType(InspectorPanel);
       expect(panel, findsOneWidget);
       final scrollable = find.descendant(of: panel, matching: find.byType(Scrollable)).first;
@@ -73,6 +172,38 @@ class _Editor extends EditorNotifier {
   String? savedColor;
   String? savedContent;
   double? savedSize;
+  String? changedAudioClip;
+  double? changedVolume;
+  bool? changedMute;
+
+  @override
+  Future<void> setClipAudio(
+    String clipId, {
+    double? volume,
+    bool? muted,
+  }) async {
+    changedAudioClip = clipId;
+    changedVolume = volume ?? changedVolume;
+    changedMute = muted ?? changedMute;
+  }
+
+  String? duckingTrack;
+  ({bool enabled, double level}) ducking = (enabled: true, level: 0.25);
+
+  @override
+  Future<({bool enabled, double level})> getDucking(String trackId) async =>
+      ducking;
+
+  @override
+  Future<void> setDucking(
+    String trackId, {
+    required bool enabled,
+    double duckLevel = 0.3,
+  }) async {
+    duckingTrack = trackId;
+    ducking = (enabled: enabled, level: duckLevel);
+  }
+
   @override
   Future<void> initialize() async {}
   @override

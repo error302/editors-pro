@@ -1,9 +1,32 @@
-use editors_pro_engine::api::EditorsProEngine;
+use editors_pro_engine::api::{EditorsProEngine, SplitClipBatchRequest};
 use editors_pro_engine::timeline::clip::Clip;
 use editors_pro_engine::timeline::command::{Command, SplitClipCommand, TrimClipCommand};
 use editors_pro_engine::timeline::speed_curve::SpeedCurve;
 use editors_pro_engine::timeline::track::TrackType;
 use editors_pro_engine::timeline::Timeline;
+use image::{Rgba, RgbaImage};
+
+#[test]
+fn batch_cuts_calculate_fractional_speed_offsets_from_the_original() {
+    let scratch = tempfile::tempdir().unwrap();
+    let path = scratch.path().join("owned.png");
+    RgbaImage::from_pixel(8, 8, Rgba([10, 20, 30, 255])).save(&path).unwrap();
+    let mut engine = EditorsProEngine::new();
+    engine.initialize().unwrap();
+    let project = engine.create_project("Fractional source offsets", None).unwrap();
+    let track = engine.add_track(TrackType::Video, None).unwrap();
+    let asset = engine.import_media(path.to_str().unwrap()).unwrap();
+    let clip = engine.add_clip(&track.id, &asset.id, 1000, 2000).unwrap();
+    engine.set_clip_speed_curve(&clip.id, SpeedCurve::constant(0.5)).unwrap();
+    let pieces = engine.split_clip_batch(SplitClipBatchRequest {
+        project_id: project.id, track_id: track.id, clip_id: clip.id, asset_id: asset.id,
+        start_ms: 1000, duration_ms: 2000, trim_start_ms: 0, trim_end_ms: 0,
+        speed: 0.5, times_ms: vec![1501, 2002],
+    }).unwrap();
+    assert_eq!(pieces.iter().map(|clip| clip.trim_start_ms).collect::<Vec<_>>(), vec![0, 250, 501]);
+    assert_eq!(pieces.iter().map(|clip| clip.trim_end_ms).collect::<Vec<_>>(), vec![749, 499, 0]);
+    assert_eq!(engine.get_timeline_duration(), 3000);
+}
 
 #[test]
 fn legacy_split_redo_preserves_both_clip_ids() {

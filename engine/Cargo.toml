@@ -63,6 +63,9 @@ zip = { version = "2.2", default-features = false, features = ["deflate"] }
 # CRC32 checksum for .epp format integrity verification
 crc32fast = "1.4"
 
+# Staging directories for exports that have yet to be published
+tempfile = "3"
+
 # Memory-aligned data for GPU interop
 bytemuck = "1.16"
 
@@ -104,7 +107,6 @@ opt-level = 0
 debug = true
 
 [dev-dependencies]
-tempfile = "3"
 tokio = { version = "1", features = ["rt", "macros", "rt-multi-thread"] }
 tokio-test = "0.4"
 mockall = "0.13"

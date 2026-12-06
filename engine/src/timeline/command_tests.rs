@@ -172,6 +172,34 @@ fn split_clip_command_invalid_time_fails() {
     assert!(result.is_err());
 }
 
+#[test]
+fn keeping_only_the_start_trim_preserves_a_locked_outgoing_neighbor() {
+    use crate::effects::transitions::{Transition, TransitionType};
+    let mut timeline = make_timeline_with_track();
+    let track = timeline.tracks[0].id.clone();
+    let mut original = make_clip(0, 2000);
+    let mut neighbor = make_clip(2000, 2000);
+    let id = original.id.clone();
+    let transition = Transition::new(TransitionType::Fade, 300, &id, &neighbor.id);
+    original.transition_out = Some(transition.clone());
+    neighbor.transition_in = Some(transition);
+    neighbor.properties.insert("locked".into(), serde_json::json!(true));
+    let expected_neighbor = serde_json::to_value(&neighbor).unwrap();
+    timeline.add_clip_to_track(&track, original).unwrap();
+    timeline.add_clip_to_track(&track, neighbor).unwrap();
+    let before = serde_json::to_value(&timeline).unwrap();
+    assert!(SplitClipCommand::within_range(id.clone(), 200, 1800, vec![])
+        .execute(&mut timeline).is_err());
+    assert_eq!(serde_json::to_value(&timeline).unwrap(), before);
+    let mut command = SplitClipCommand::within_range(id.clone(), 200, 2000, vec![]);
+    assert_eq!(command.execute(&mut timeline).unwrap().affected_clip_ids, vec![id.clone()]);
+    let (_, retained) = timeline.find_clip(&id).unwrap();
+    assert_eq!((retained.start_ms, retained.duration_ms), (200, 1800));
+    assert_eq!(serde_json::to_value(&timeline.tracks[0].clips[1]).unwrap(), expected_neighbor);
+    command.undo(&mut timeline).unwrap();
+    assert_eq!(serde_json::to_value(&timeline).unwrap(), before);
+}
+
 // ─── TrimClipCommand ─────────────────────────────────────────
 
 #[test]

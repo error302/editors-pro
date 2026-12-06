@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:developer' as developer;
 
 import 'package:flutter/foundation.dart';
@@ -9,6 +10,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'app.dart';
 import 'core/services/crash_reporter.dart';
 import 'core/services/engine_service.dart';
+import 'core/services/export_staging_recovery.dart';
 import 'core/services/performance_service.dart';
 import 'features/onboarding/providers/onboarding_provider.dart';
 
@@ -89,6 +91,7 @@ Future<void> _initializeAndRun() async {
   // Initialise SharedPreferences eagerly so it is available for
   // the ProviderScope override.
   final sharedPreferences = await SharedPreferences.getInstance();
+  unawaited(recoverInterruptedDefaultExports());
 
   try {
     final service = EngineService.instance;

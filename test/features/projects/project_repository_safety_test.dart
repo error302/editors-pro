@@ -73,6 +73,26 @@ void main() {
     expect(await File(path).exists(), isFalse);
   });
 
+  test('saved metadata uses duration from the native timeline', () async {
+    engine.savedDuration = 18000;
+    const project = ProjectModel(
+      id: 'saved',
+      name: 'Saved edit',
+      createdAt: 1,
+      updatedAt: 1,
+      width: 1280,
+      height: 720,
+      fps: 30,
+    );
+
+    await repo.saveProjectToEngine(project);
+
+    final row = (await db.getProject(project.id))!;
+    expect(row.durationMs, 18000);
+    expect(row.eppFilePath, endsWith('saved.epp'));
+    expect(engine.saved, 1);
+  });
+
   test(
       'failed native save leaves existing database timeline metadata unchanged',
       () async {
@@ -108,6 +128,7 @@ class _Engine extends EditorsProEngineApi {
   _Engine() : super.noOp();
   int created = 0;
   int saved = 0;
+  int? savedDuration;
   @override
   bool get isEngineAvailable => true;
   @override
@@ -121,8 +142,8 @@ class _Engine extends EditorsProEngineApi {
   }
 
   @override
-  Future<void> saveProject({required String filePath}) async {
+  Future<int?> saveProjectAndGetDuration({required String filePath}) async {
     saved++;
-    throw StateError('disk full');
+    return savedDuration ?? (throw StateError('disk full'));
   }
 }

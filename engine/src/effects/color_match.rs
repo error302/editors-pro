@@ -63,6 +63,13 @@ pub fn compute_match_lut(
             ref_hist[reference[i + ch] as usize] += 1;
         }
 
+        if src_hist == ref_hist {
+            for value in 0..=u8::MAX {
+                lut_obj.set(ch, value, value);
+            }
+            continue;
+        }
+
         // CDFs
         let mut src_cdf = [0.0f64; 256];
         let mut ref_cdf = [0.0f64; 256];

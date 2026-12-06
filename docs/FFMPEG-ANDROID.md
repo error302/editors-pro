@@ -8,7 +8,7 @@ For a complete APK build after changing engine code, run:
 ./scripts/build_android_release.ps1
 ```
 
-This builds the pinned FFmpeg libraries when missing, compiles the Rust engine for both supported ABIs, copies fresh native outputs into Android `jniLibs`, and packages the APK. Android Gradle builds reject missing or stale Rust engine libraries so they cannot silently package an older editor engine.
+This rebuilds missing FFmpeg libraries or ones without the current MediaCodec patch, compiles the Rust engine for both supported ABIs, copies fresh native outputs into Android `jniLibs`, and packages the APK. Android Gradle builds reject missing or stale Rust engine libraries so they cannot silently package an older editor engine.
 
 To build only FFmpeg, use the standalone script below. Docker Desktop's Linux engine must be available.
 
@@ -17,6 +17,8 @@ To build only FFmpeg, use the standalone script below. Docker Desktop's Linux en
 ```
 
 The standalone FFmpeg script keeps generated libraries under the ignored `engine/ffmpeg-android-lgpl` directory. The release script sets `FFMPEG_DIR` to that directory and preserves existing native libraries in the local legacy backup directory when it replaces them.
+
+The [MediaCodec timeout patch](../scripts/ffmpeg-mediacodec-stall-timeout.patch) returns an encoder error after five seconds without progress. The build records its SHA-256 for each ABI and includes the patch alongside the upstream archive in the CI source artifact.
 
 ## Licensing and distribution
 

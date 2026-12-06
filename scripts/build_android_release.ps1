@@ -38,9 +38,20 @@ if (-not $env:LIBCLANG_PATH) {
     }
 }
 
+$codecPatch = Join-Path $PSScriptRoot "ffmpeg-mediacodec-stall-timeout.patch"
+$codecPatchHash = (Get-FileHash -LiteralPath $codecPatch -Algorithm SHA256).Hash
+function Test-FfmpegCodecPatch([string]$libDir) {
+    $stamp = Join-Path $libDir "mediacodec-patch.sha256"
+    return (Test-Path -LiteralPath $stamp -PathType Leaf) -and
+        ((Get-Content -LiteralPath $stamp -Raw).Trim() -eq $codecPatchHash)
+}
+
 $missingFfmpegBuildInputs = @()
 foreach ($abi in $abiMap.Keys) {
     $libDir = Join-Path $ffmpegRoot "lib\$($abiMap[$abi].Lib)"
+    if (-not (Test-FfmpegCodecPatch $libDir)) {
+        $missingFfmpegBuildInputs += ("{0}: current MediaCodec patch" -f $abi)
+    }
     foreach ($lib in $ffmpegLibs) {
         if (-not (Test-Path (Join-Path $libDir "lib$lib.so"))) {
             $missingFfmpegBuildInputs += "${abi}: lib$lib.so"
@@ -69,6 +80,9 @@ if ($missingFfmpegBuildInputs.Count -gt 0) {
 
 foreach ($abi in $abiMap.Keys) {
     $libDir = Join-Path $ffmpegRoot "lib\$($abiMap[$abi].Lib)"
+    if (-not (Test-FfmpegCodecPatch $libDir)) {
+        throw "FFmpeg MediaCodec patch is out of date for $abi."
+    }
     foreach ($lib in $ffmpegLibs) {
         if (-not (Test-Path (Join-Path $libDir "lib$lib.so"))) {
             throw "FFmpeg is not built for $abi. Run scripts/build_ffmpeg_android.ps1 first."

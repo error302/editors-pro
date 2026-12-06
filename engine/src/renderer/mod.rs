@@ -19,10 +19,107 @@ use crate::decoder::FrameData;
 use crate::effects::EffectsPipeline;
 use crate::effects::text_rasterizer::TextRasterizer;
 use crate::effects::text_render::TextOverlay;
+use crate::effects::transitions::{Transition, TransitionType};
 use crate::renderer::gpu::GpuRenderer;
+use crate::timeline::clip::Clip;
 use crate::timeline::keyframe::InterpolatedValues;
 use crate::timeline::Timeline;
 use crate::timeline::track::TrackType;
+
+pub(crate) struct CompositedLayer {
+    frame: FrameData,
+    opacity: f32,
+}
+
+impl CompositedLayer {
+    pub(crate) fn transition_to(mut self, incoming: Self, transition: &Transition, progress: f32) -> Self {
+        let amount = transition.blend_at_progress(progress);
+        match transition.transition_type {
+            TransitionType::SlideLeft => return self.slide(incoming, amount, true),
+            TransitionType::SlideRight => return self.slide(incoming, amount, false),
+            _ => {}
+        }
+        let width = self.frame.width as usize;
+        let height = self.frame.height as usize;
+        let Some((columns, rows)) = transition.transition_type.wipe_region(width, height, amount) else {
+            return self.dissolve(incoming, amount);
+        };
+
+        let stride = width * 4;
+        let selected = columns.start * 4..columns.end * 4;
+        for (y, (from, to)) in self.frame.data.chunks_exact_mut(stride)
+            .zip(incoming.frame.data.chunks_exact(stride)).enumerate()
+        {
+            if rows.contains(&y) {
+                from[selected.clone()].copy_from_slice(&to[selected.clone()]);
+                Self::scale_alpha(&mut from[..selected.start], self.opacity);
+                Self::scale_alpha(&mut from[selected.clone()], incoming.opacity);
+                Self::scale_alpha(&mut from[selected.end..], self.opacity);
+            } else {
+                Self::scale_alpha(from, self.opacity);
+            }
+        }
+        self.opacity = 1.0;
+        self
+    }
+
+    fn slide(mut self, incoming: Self, amount: f32, moves_left: bool) -> Self {
+        let width = self.frame.width as usize;
+        let stride = width * 4;
+        let shifted = ((width as f32 * amount) as usize).min(width) * 4;
+        let remaining = stride - shifted;
+        for (from, to) in self.frame.data.chunks_exact_mut(stride)
+            .zip(incoming.frame.data.chunks_exact(stride))
+        {
+            // Move the outgoing pixels before copying over the vacated edge.
+            let (outgoing_pixels, incoming_pixels) = if moves_left {
+                from.copy_within(shifted.., 0);
+                let (outgoing_pixels, incoming_pixels) = from.split_at_mut(remaining);
+                incoming_pixels.copy_from_slice(&to[..shifted]);
+                (outgoing_pixels, incoming_pixels)
+            } else {
+                from.copy_within(..remaining, shifted);
+                let (incoming_pixels, outgoing_pixels) = from.split_at_mut(shifted);
+                incoming_pixels.copy_from_slice(&to[remaining..]);
+                (outgoing_pixels, incoming_pixels)
+            };
+            Self::scale_alpha(outgoing_pixels, self.opacity);
+            Self::scale_alpha(incoming_pixels, incoming.opacity);
+        }
+        self.opacity = 1.0;
+        self
+    }
+
+    fn scale_alpha(pixels: &mut [u8], opacity: f32) {
+        if opacity != 1.0 {
+            for pixel in pixels.chunks_exact_mut(4) {
+                pixel[3] = (pixel[3] as f32 * opacity).round() as u8;
+            }
+        }
+    }
+
+    /// Mix two straight-alpha layers using premultiplied color weights.
+    pub(crate) fn dissolve(mut self, incoming: Self, amount: f32) -> Self {
+        let from_weight = self.opacity * (1.0 - amount);
+        let to_weight = incoming.opacity * amount;
+        for (from, to) in self.frame.data.chunks_exact_mut(4)
+            .zip(incoming.frame.data.chunks_exact(4))
+        {
+            let a = (from[3] as f32 / 255.0) * from_weight;
+            let b = (to[3] as f32 / 255.0) * to_weight;
+            let alpha = a + b;
+            if alpha > 0.0 {
+                for channel in 0..3 {
+                    from[channel] = ((from[channel] as f32 * a + to[channel] as f32 * b)
+                        / alpha).round() as u8;
+                }
+            }
+            from[3] = (alpha * 255.0).round() as u8;
+        }
+        self.opacity = 1.0;
+        self
+    }
+}
 
 /// Preview renderer for real-time frame composition
 pub struct PreviewRenderer {
@@ -100,20 +197,34 @@ impl PreviewRenderer {
         &mut self, timeline: &Timeline, time_ms: u64,
         layers: Vec<(String, FrameData)>,
     ) -> FrameData {
+        let layers = layers.into_iter().filter_map(|(clip_id, source)| {
+            let clip = timeline.tracks.iter()
+                .filter(|track| track.visible && track.track_type == TrackType::Video)
+                .flat_map(|track| &track.clips)
+                .find(|clip| clip.id == clip_id && clip.contains_time(time_ms))?;
+            Some(self.prepare_video_layer(clip, time_ms, source))
+        }).collect();
+        self.compose_canvas_layers(timeline, time_ms, layers)
+    }
+
+    pub(crate) fn prepare_video_layer(
+        &mut self, clip: &Clip, time_ms: u64, mut source: FrameData,
+    ) -> CompositedLayer {
+        self.apply_effects(&mut source, &clip.effects);
+        let mut frame = self.fit_to_canvas(&source);
+        if clip.has_keyframes() {
+            frame = apply_clip_transform(&frame, &clip.interpolate_at(time_ms), self.width, self.height);
+        }
+        CompositedLayer { frame, opacity: clip.opacity.clamp(0.0, 1.0) }
+    }
+
+    pub(crate) fn compose_canvas_layers(
+        &mut self, timeline: &Timeline, time_ms: u64, layers: Vec<CompositedLayer>,
+    ) -> FrameData {
         let mut frame = FrameData::blank(self.width, self.height);
         frame.timestamp_ms = time_ms;
         for pixel in frame.data.chunks_exact_mut(4) { pixel[3] = 255; }
-        for (clip_id, mut source) in layers {
-            let Some(clip) = timeline.tracks.iter()
-                .filter(|track| track.visible && track.track_type == TrackType::Video)
-                .flat_map(|track| &track.clips)
-                .find(|clip| clip.id == clip_id && clip.contains_time(time_ms)) else { continue; };
-            self.apply_effects(&mut source, &clip.effects);
-            let mut layer = self.fit_to_canvas(&source);
-            if clip.has_keyframes() {
-                layer = apply_clip_transform(&layer, &clip.interpolate_at(time_ms), self.width, self.height);
-            }
-            let opacity = clip.opacity.clamp(0.0, 1.0);
+        for CompositedLayer { frame: layer, opacity } in layers {
             for (destination, pixel) in frame.data.chunks_exact_mut(4).zip(layer.data.chunks_exact(4)) {
                 let alpha = pixel[3] as f32 / 255.0 * opacity;
                 for channel in 0..3 {

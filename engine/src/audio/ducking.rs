@@ -142,6 +142,59 @@ pub fn apply_ducking(
     }
 }
 
+/// Reduce each output frame to the strongest active sidechain at that time.
+pub(crate) fn merge_ducking_gain(
+    gains: &mut [f32],
+    trigger: &AudioBuffer,
+    output_offset_ms: u64,
+    config: &DuckingConfig,
+) {
+    let rate = u64::from(trigger.sample_rate);
+    let to_frames = |ms: u64| (ms * rate / 1000) as usize;
+    let output_start = to_frames(output_offset_ms);
+    let output_end = output_start.saturating_add(gains.len());
+    let window_ms = config.window_ms.clamp(1, 1000);
+    let attack = to_frames(config.attack_ms.min(5000)).max(1) as f32;
+    let release = to_frames(config.release_ms.min(5000)).max(1) as f32;
+    let depth = 1.0 - config.duck_level.clamp(0.0, 1.0);
+    let threshold = config.threshold.clamp(0.0, 1.0).powi(2);
+    let mut active_start = None;
+    let mut window_start = 0;
+
+    while window_start <= trigger.duration_ms {
+        let is_active = if window_start == trigger.duration_ms {
+            false
+        } else {
+            let samples = trigger.samples_at_time(window_start, window_ms);
+            !samples.is_empty()
+                && samples.iter().map(|sample| sample * sample).sum::<f32>()
+                    / samples.len() as f32 > threshold
+        };
+        if is_active {
+            active_start.get_or_insert(to_frames(window_start));
+        } else if let Some(start) = active_start.take() {
+            let end = to_frames(window_start);
+            let peak = ((end - start) as f32 / attack).min(1.0);
+            let release_end = end.saturating_add(release.ceil() as usize);
+            let first = start.max(output_start);
+            let last = release_end.min(output_end);
+            for frame in first..last {
+                let amount = if frame < end {
+                    ((frame - start) as f32 / attack).min(1.0)
+                } else {
+                    (peak - (frame - end) as f32 / release).max(0.0)
+                };
+                let gain = &mut gains[frame - output_start];
+                *gain = gain.min(1.0 - depth * amount);
+            }
+        }
+        if window_start == trigger.duration_ms {
+            break;
+        }
+        window_start = (window_start + window_ms).min(trigger.duration_ms);
+    }
+}
+
 /// Detect speech segments in an audio buffer
 ///
 /// Returns a list of (start_ms, end_ms) tuples indicating when

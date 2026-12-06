@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use serde::Deserialize;
 
-use super::EditorsProEngine;
+use super::{EditorsProEngine, ProjectTimeline};
 use crate::effects::chroma_key::{create_chroma_key_effect, ChromaKeyConfig};
 use crate::effects::filters::FilterType;
 use crate::effects::EffectType;
@@ -48,7 +48,10 @@ impl EditorsProEngine {
         }
 
         let project = self.project.as_mut().ok_or("No project open")?;
-        let (track, clip) = project.timeline().find_clip(clip_id).ok_or("Clip not found")?;
+        let (track, clip) = project
+            .timeline()
+            .find_clip(clip_id)
+            .ok_or("Clip not found")?;
         if track.track_type != TrackType::Video {
             return Err("Effect recipes require a photo or video clip on a video track".into());
         }
@@ -61,7 +64,8 @@ impl EditorsProEngine {
             let mut effect = if requested.name == "Chroma Key" {
                 create_chroma_key_effect(&ChromaKeyConfig::default())
             } else {
-                FilterType::all_filters().into_iter()
+                FilterType::all_filters()
+                    .into_iter()
                     .find(|filter| filter.display_name() == requested.name)
                     .ok_or_else(|| format!("Unsupported recipe effect: {}", requested.name))?
                     .to_effect()
@@ -78,9 +82,17 @@ impl EditorsProEngine {
         }
         // Non-filter effect objects remain intact, including their own IDs,
         // metadata and ordering. They are not part of this recipe format.
-        replacements.extend(clip.effects.iter().filter(|effect| {
-            !matches!(effect.effect_type, EffectType::Filter | EffectType::ChromaKey)
-        }).cloned());
+        replacements.extend(
+            clip.effects
+                .iter()
+                .filter(|effect| {
+                    !matches!(
+                        effect.effect_type,
+                        EffectType::Filter | EffectType::ChromaKey
+                    )
+                })
+                .cloned(),
+        );
 
         self.command_history.execute(
             Box::new(ReplaceClipEffectsCommand::new(clip_id.into(), replacements)),

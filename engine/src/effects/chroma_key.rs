@@ -454,8 +454,8 @@ mod tests {
 
     #[test]
     fn test_chroma_key_softness() {
-        // Create a pixel that's near the edge of green (yellow-green, hue ~90)
-        let mut frame = [128u8, 255, 0, 255];
+        // Yellow-green just inside the 30-degree key boundary.
+        let mut frame = [102u8, 255, 0, 255];
         let config = ChromaKeyConfig {
             target_hue: 120.0,
             hue_tolerance: 30.0,

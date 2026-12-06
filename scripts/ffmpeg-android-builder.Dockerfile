@@ -4,5 +4,5 @@ ENV DEBIAN_FRONTEND=noninteractive
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
-        build-essential ca-certificates curl gnupg make nasm perl tar unzip xz-utils \
+        build-essential ca-certificates curl gnupg make nasm patch perl tar unzip xz-utils \
     && rm -rf /var/lib/apt/lists/*

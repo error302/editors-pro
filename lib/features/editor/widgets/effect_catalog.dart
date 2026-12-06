@@ -323,7 +323,10 @@ class _EffectCatalogState extends ConsumerState<EffectCatalog> {
         final key = '${effect.id}-${p.name}';
         final value = (_draftValues[key] ?? p.value).clamp(p.minValue, p.maxValue);
         return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-          Row(children: [Expanded(child: Text(p.displayName)), Text(value.toStringAsFixed(2), style: const TextStyle(fontFeatures: [FontFeature.tabularFigures()]))]),
+          Row(mainAxisAlignment: MainAxisAlignment.end, children: [
+            if (p.displayName != effect.name) Expanded(child: Text(p.displayName)),
+            Text(value.toStringAsFixed(2), style: const TextStyle(fontFeatures: [FontFeature.tabularFigures()])),
+          ]),
           Slider(key: ValueKey('adjustment-$key'), value: value, min: p.minValue, max: p.maxValue,
             onChanged: enabled && effect.enabled ? (value) { if (_sameClip(clipId)) setState(() => _draftValues[key] = value); } : null,
             onChangeEnd: enabled && effect.enabled ? (value) => _mutateEffect(clipId, (editor) => editor.setEffectParameter(effect.id, p.name, value)) : null),

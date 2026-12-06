@@ -326,6 +326,21 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
 
                 const SizedBox(height: 24),
 
+                const _SectionHeader(title: 'SmartEdit'),
+                _SettingsCard(
+                  children: [
+                    ListTile(
+                      leading: const Icon(Icons.auto_awesome_outlined),
+                      title: const Text('OpenAI connection'),
+                      subtitle:
+                          const Text('Manage your optional OpenAI connection'),
+                      trailing: const Icon(Icons.chevron_right),
+                      onTap: () => context.push('/photo-ai-settings'),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 24),
+
                 // Cloud Sync stays opt-in. Sign-in is unavailable until OAuth is
                 // configured for this package and signing certificate.
                 if (settings.experimentalCloudSync) ...[

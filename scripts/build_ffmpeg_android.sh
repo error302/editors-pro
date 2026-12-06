@@ -14,7 +14,7 @@ if [[ -z "$NDK_ROOT" || ! -x "$NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/bi
   exit 2
 fi
 
-for tool in curl gpg make nasm sha1sum tar xz; do
+for tool in curl gpg make nasm patch sha1sum sha256sum tar xz; do
   command -v "$tool" >/dev/null || { echo "Required build tool missing: $tool" >&2; exit 2; }
 done
 
@@ -59,6 +59,13 @@ if [[ ! -f "$SOURCE_DIR/configure" ]]; then
   tar -xJf "$ARCHIVE" --strip-components=1 -C "$SOURCE_DIR"
 fi
 
+CODEC_PATCH="$SCRIPT_DIR/ffmpeg-mediacodec-stall-timeout.patch"
+CODEC_PATCH_HASH="$(sha256sum "$CODEC_PATCH" | cut -d' ' -f1)"
+# Reset this file from the verified archive before applying the local fix.
+tar -xJOf "$ARCHIVE" "ffmpeg-$FFMPEG_VERSION/libavcodec/mediacodecenc.c" \
+  > "$SOURCE_DIR/libavcodec/mediacodecenc.c"
+patch --batch --forward -d "$SOURCE_DIR" -p1 -i "$CODEC_PATCH"
+
 TOOLCHAIN="$NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/bin"
 SYSROOT="$NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/sysroot"
 
@@ -81,7 +88,10 @@ for ABI in "$@"; do
   esac
 
   PREFIX="$BUILD_ROOT/install-$ABI"
-  mkdir -p "$PREFIX"
+  DEST_LIB="$OUTPUT_ROOT/lib/$LIB_DIR"
+  mkdir -p "$PREFIX" "$DEST_LIB"
+  # A failed or interrupted rebuild must never retain a current stamp.
+  rm -f "$DEST_LIB/mediacodec-patch.sha256"
   make -C "$SOURCE_DIR" distclean >/dev/null 2>&1 || true
 
   (
@@ -118,8 +128,7 @@ for ABI in "$@"; do
     make install
   )
 
-  DEST_LIB="$OUTPUT_ROOT/lib/$LIB_DIR"
-  mkdir -p "$DEST_LIB" "$OUTPUT_ROOT/include"
+  mkdir -p "$OUTPUT_ROOT/include"
   for LIB in avcodec avdevice avfilter avformat avutil swresample swscale; do
     cp -L "$PREFIX/lib/lib$LIB.so" "$DEST_LIB/lib$LIB.so"
   done
@@ -127,6 +136,7 @@ for ABI in "$@"; do
     cp -a "$PREFIX/include/." "$OUTPUT_ROOT/include/"
   fi
 
+  printf '%s\n' "$CODEC_PATCH_HASH" > "$DEST_LIB/mediacodec-patch.sha256"
   printf 'Built FFmpeg %s (LGPL 2.1+, no GPL/nonfree, MediaCodec enabled) for %s\n' \
     "$FFMPEG_VERSION" "$ABI"
 done
@@ -134,4 +144,5 @@ done
 cp "$SOURCE_DIR/COPYING.LGPLv2.1" "$OUTPUT_ROOT/COPYING.LGPLv2.1"
 printf 'FFmpeg %s; official source archive signature verified; key %s; configure: shared LGPL, --disable-gpl --disable-nonfree --disable-version3 --enable-mediacodec; NDK API 24; 16 KB ELF page alignment.\n' \
   "$FFMPEG_VERSION" "$FFMPEG_KEY_FINGERPRINT" > "$OUTPUT_ROOT/BUILDINFO.txt"
+printf 'Local MediaCodec no-progress patch SHA-256: %s\n' "$CODEC_PATCH_HASH" >> "$OUTPUT_ROOT/BUILDINFO.txt"
 echo "FFmpeg Android libraries staged under $OUTPUT_ROOT."

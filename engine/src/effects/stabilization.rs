@@ -137,6 +137,11 @@ pub fn estimate_motion(
     debug_assert_eq!(prev.len(), width * height * 4);
     debug_assert_eq!(curr.len(), width * height * 4);
 
+    let block_size = block_size.min(width).min(height);
+    if block_size == 0 {
+        return MotionVector { dx: 0.0, dy: 0.0 };
+    }
+
     // Reference block: center of previous frame
     let block_x = (width / 2).saturating_sub(block_size / 2);
     let block_y = (height / 2).saturating_sub(block_size / 2);
@@ -144,6 +149,7 @@ pub fn estimate_motion(
     let mut best_dx = 0i32;
     let mut best_dy = 0i32;
     let mut best_sad = i32::MAX;
+    let mut best_distance = i64::MAX;
 
     for dy in -(search_range as i32)..=(search_range as i32) {
         for dx in -(search_range as i32)..=(search_range as i32) {
@@ -176,8 +182,10 @@ pub fn estimate_motion(
                     break;
                 }
             }
-            if valid && sad < best_sad {
+            let distance = i64::from(dx).pow(2) + i64::from(dy).pow(2);
+            if valid && (sad, distance) < (best_sad, best_distance) {
                 best_sad = sad;
+                best_distance = distance;
                 best_dx = dx;
                 best_dy = dy;
             }
@@ -313,6 +321,18 @@ mod tests {
         let mv = estimate_motion(&frame, &frame, 64, 64, 16, 8);
         assert_eq!(mv.dx, 0.0);
         assert_eq!(mv.dy, 0.0);
+    }
+
+    #[test]
+    fn estimate_motion_keeps_a_real_shift_on_a_small_frame() {
+        let mut previous = [0u8; 6 * 6 * 4];
+        let mut current = previous;
+        previous[(3 * 6 + 3) * 4] = 255;
+        current[(3 * 6 + 4) * 4] = 255;
+        let motion = estimate_motion(&previous, &current, 6, 6, 2, 1);
+        assert_eq!((motion.dx, motion.dy), (1.0, 0.0));
+        let motion = estimate_motion(&previous, &previous, 6, 6, 16, 8);
+        assert_eq!((motion.dx, motion.dy), (0.0, 0.0));
     }
 
     #[test]

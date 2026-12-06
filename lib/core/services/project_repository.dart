@@ -166,9 +166,10 @@ class ProjectRepository {
         '${project.id}${AppConstants.projectFileExtension}',
       );
 
-      await EngineService.instance.api.saveProject(filePath: eppPath);
+      final savedDuration = await EngineService.instance.api
+          .saveProjectAndGetDuration(filePath: eppPath);
 
-      // Update the DB with the .epp file path
+      // Publish metadata from the durable timeline snapshot.
       await _db.upsertProject(
         ProjectEntriesCompanion(
           id: Value(project.id),
@@ -176,7 +177,7 @@ class ProjectRepository {
           width: Value(project.width),
           height: Value(project.height),
           fps: Value(project.fps),
-          durationMs: Value(project.durationMs),
+          durationMs: Value(savedDuration ?? project.durationMs),
           createdAt: Value(project.createdAt),
           thumbnailPath: const Value(null),
           eppFilePath: Value(eppPath),

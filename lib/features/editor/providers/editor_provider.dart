@@ -17,7 +17,8 @@ import 'package:editors_pro/src/rust/api/bridge_api.dart'
         GpuInfo,
         MediaAssetInfo,
         ProjectInfo,
-        TranscriptionSegmentInfo;
+        TranscriptionSegmentInfo,
+        TransitionTypeInfo;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../core/extensions/context_extensions.dart';
@@ -25,6 +26,7 @@ import '../../../core/services/engine_service.dart';
 import '../../../data/models/project_model.dart';
 import '../../projects/providers/project_provider.dart';
 import '../services/av_sync_coordinator.dart';
+import '../services/smart_edit_plan.dart';
 import 'engine_bridge_provider.dart';
 
 /// Editor state
@@ -435,6 +437,7 @@ class EditorNotifier extends StateNotifier<EditorState> {
     try {
       final api = _api;
       await api.undo();
+      notifyRenderChanged();
       await _syncDurationFromEngine();
       await _ref.read(projectProvider.notifier).syncFromEngine();
     } catch (e) {
@@ -449,6 +452,7 @@ class EditorNotifier extends StateNotifier<EditorState> {
     try {
       final api = _api;
       await api.redo();
+      notifyRenderChanged();
       await _syncDurationFromEngine();
       await _ref.read(projectProvider.notifier).syncFromEngine();
     } catch (e) {
@@ -489,44 +493,228 @@ class EditorNotifier extends StateNotifier<EditorState> {
 
   /// Cut at the playhead and select the actual resulting right-hand clip.
   Future<void> splitAtPlayhead() async {
-    final selected = _editableClip(state.selectedClipId);
-    if (selected == null) return;
+    await _splitClipAt(state.selectedClipId, state.currentTimeMs);
+  }
+
+  /// With no selection, a cut is safe only when one visible video clip
+  /// spans the playhead. Overlapping video layers require a selection.
+  Future<bool> splitVideoAtPlayhead() async {
+    if (state.isImporting || state.isExporting) return false;
+    final project = _ref.read(currentProjectProvider);
+    final time = state.currentTimeMs;
+    final candidates = [
+      for (final track in project?.tracks ?? const <TrackModel>[])
+        if (track.trackType == TrackType.video && track.visible)
+          for (final clip in track.clips)
+            if (time > clip.startMs && time < clip.startMs + clip.durationMs)
+              clip.id,
+    ];
+    if (candidates.length != 1) {
+      state = state.copyWith(lastError: candidates.isEmpty
+          ? 'Move the playhead inside a video clip to split.'
+          : 'Select the video layer you want to split.');
+      return false;
+    }
+    return _splitClipAt(candidates.single, time);
+  }
+
+  Future<bool> _splitClipAt(String? clipId, int timeMs) async {
+    final selected = _editableClip(clipId);
+    if (selected == null) return false;
     final clip = selected.clip;
-    if (state.currentTimeMs <= clip.startMs || state.currentTimeMs >= clip.startMs + clip.durationMs) {
+    if (timeMs <= clip.startMs || timeMs >= clip.startMs + clip.durationMs) {
       state = state.copyWith(lastError: 'Move the playhead inside the selected clip to split.');
-      return;
+      return false;
     }
     try {
-      final (_, right) = await _api.splitClip(clipId: clip.id, timeMs: BigInt.from(state.currentTimeMs));
+      final (_, right) = await _api.splitClip(clipId: clip.id, timeMs: BigInt.from(timeMs));
       await _finishClipEdit(selectedClipId: right.id);
+      return true;
     } catch (e) {
       state = state.copyWith(lastError: 'Split failed: $e');
+      return false;
     }
   }
 
-  Future<void> _editSelectedClip(String operation) async {
-    final selected = _editableClip(state.selectedClipId);
-    if (selected == null) return;
+  Future<bool> _editClip(String operation, {String? clipId, int? timeMs}) async {
+    final selected = _editableClip(clipId ?? state.selectedClipId);
+    if (selected == null) return false;
     final clip = selected.clip;
-    if ((operation == 'trim_in' || operation == 'trim_out') &&
-        (state.currentTimeMs <= clip.startMs || state.currentTimeMs >= clip.startMs + clip.durationMs)) {
+    final isTrim = const {'trim_in', 'trim_out', 'ripple_trim_out'}.contains(operation);
+    final at = timeMs ?? state.currentTimeMs;
+    if (isTrim && (at <= clip.startMs || at >= clip.startMs + clip.durationMs)) {
       state = state.copyWith(lastError: 'Move the playhead inside the selected clip to trim.');
-      return;
+      return false;
     }
     try {
       final result = await _api.editClip(clipId: clip.id, operation: operation,
-          timeMs: operation.startsWith('trim_') ? BigInt.from(state.currentTimeMs) : null);
+          timeMs: isTrim ? BigInt.from(at) : null);
       await _finishClipEdit(selectedClipId: result?.id, clearSelection: operation == 'ripple_delete');
       if (result != null && operation == 'duplicate') seekTo(result.startMs);
+      if (isTrim && timeMs != null) seekTo(at);
+      return true;
     } catch (e) {
       state = state.copyWith(lastError: 'Could not edit clip: $e');
+      return false;
     }
   }
 
-  Future<void> duplicateSelected() => _editSelectedClip('duplicate');
-  Future<void> rippleDeleteSelected() => _editSelectedClip('ripple_delete');
-  Future<void> trimSelectedInAtPlayhead() => _editSelectedClip('trim_in');
-  Future<void> trimSelectedOutAtPlayhead() => _editSelectedClip('trim_out');
+  bool _smartEditApplying = false;
+
+  Future<bool> applySmartEdit(SmartEditPlan plan) async {
+    if (_smartEditApplying || state.isImporting || state.isExporting) return false;
+    final current = smartEditTarget(_ref.read(currentProjectProvider), state.selectedClipId);
+    if (!plan.matches(current, state.renderRevision)) {
+      state = state.copyWith(lastError: 'The clip or timeline changed. Review a new plan.');
+      return false;
+    }
+    _smartEditApplying = true;
+    try {
+      final id = plan.target.clipId;
+      final at = plan.timeMs;
+      if (plan.keep != null) return await _applyReviewedClipPlan(plan);
+      if (plan.command == SmartEditCommand.split) {
+        if (plan.timesMs.length > 1) return await _applyReviewedClipPlan(plan);
+        final applied = await _splitClipAt(id, at);
+        if (applied) seekTo(at);
+        return applied;
+      }
+      return await _editClip(
+        plan.command == SmartEditCommand.trimStart ? 'trim_in' : 'trim_out',
+        clipId: id,
+        timeMs: at,
+      );
+    } finally {
+      _smartEditApplying = false;
+    }
+  }
+
+  Future<bool> _applyReviewedClipPlan(SmartEditPlan plan) async {
+    final target = plan.target;
+    if (_editableClip(target.clipId) == null) return false;
+    try {
+      final api = _api;
+      final nativeProject = await api.getProjectInfo();
+      final project = _ref.read(projectProvider);
+      final current = smartEditTarget(project.currentProject, state.selectedClipId);
+      if (nativeProject == null || project.isLoading || state.isImporting || state.isExporting
+          || !plan.matches(current, state.renderRevision)) {
+        state = state.copyWith(lastError: 'The clip or timeline changed. Review a new plan.');
+        return false;
+      }
+      final clips = await api.splitClipBatch(
+        projectId: nativeProject.id, trackId: target.trackId,
+        clipId: target.clipId, assetId: target.assetId,
+        startMs: target.startMs, durationMs: target.durationMs,
+        trimStartMs: target.sourceInMs, trimEndMs: target.sourceOutMs,
+        speed: target.speed, timesMs: plan.timesMs, keep: plan.keep,
+      );
+      if (clips.length != plan.timesMs.length + 1) {
+        throw StateError('Unexpected number of resulting clips');
+      }
+      await _finishClipEdit(selectedClipId: clips[plan.keep == null ? 1 : 0].id);
+      seekTo(plan.timeMs);
+      return true;
+    } catch (error) {
+      state = state.copyWith(lastError: 'Could not apply the edit: $error');
+      return false;
+    }
+  }
+
+  Future<void> duplicateSelected() => _editClip('duplicate');
+  Future<void> rippleDeleteSelected() => _editClip('ripple_delete');
+  Future<void> trimSelectedInAtPlayhead() => _editClip('trim_in');
+  Future<void> trimSelectedOutAtPlayhead() => _editClip('trim_out');
+  Future<void> rippleTrimSelectedOutAtPlayhead() => _editClip('ripple_trim_out');
+
+  Future<bool> rollSelectedCutAtPlayhead() async {
+    if (!_engineReady || state.isImporting || state.isExporting) return false;
+    final target = rollCutTarget(_ref.read(currentProjectProvider), state.selectedClipId, state.currentTimeMs);
+    if (target == null) {
+      state = state.copyWith(lastError: 'Select the left clip and move the playhead inside the adjoining pair.');
+      return false;
+    }
+    try {
+      await _api.rollCut(leftId: target.leftId, rightId: target.rightId,
+          expectedCutMs: target.cutMs, newCutMs: state.currentTimeMs);
+      await _finishClipEdit(selectedClipId: target.leftId);
+      return true;
+    } catch (error) {
+      state = state.copyWith(lastError: 'Could not roll the cut: $error');
+      return false;
+    }
+  }
+
+  Future<bool> slideSelectedClipToPlayhead() async {
+    if (!_engineReady || state.isImporting || state.isExporting) return false;
+    final at = state.currentTimeMs;
+    final target = slideClipTarget(_ref.read(currentProjectProvider), state.selectedClipId, at);
+    if (target == null) {
+      state = state.copyWith(lastError: 'Choose a clip between two adjoining clips and move its start to the playhead.');
+      return false;
+    }
+    try {
+      await _api.slideClip(
+        leftId: target.leftId, clipId: target.clip.id, rightId: target.rightId,
+        expectedStartMs: target.clip.startMs, expectedDurationMs: target.clip.durationMs,
+        newStartMs: at,
+      );
+      await _finishClipEdit(selectedClipId: target.clip.id);
+      return true;
+    } catch (error) {
+      state = state.copyWith(lastError: 'Could not slide the clip: $error');
+      return false;
+    }
+  }
+
+  Future<void> setClipAudio(
+    String clipId, {
+    double? volume,
+    bool? muted,
+  }) async {
+    if (state.isExporting || state.isImporting || _editableClip(clipId) == null) {
+      return;
+    }
+    try {
+      await _api.setClipAudio(clipId: clipId, volume: volume, muted: muted);
+      await _finishClipEdit(selectedClipId: clipId);
+    } catch (error) {
+      state = state.copyWith(lastError: 'Could not change clip audio: $error');
+    }
+  }
+
+  Future<bool> replaceClipSource(String clipId, String assetId) async {
+    if (_editableClip(clipId) == null) return false;
+    try {
+      await _api.replaceClipSource(clipId: clipId, assetId: assetId);
+      await _finishClipEdit(selectedClipId: clipId);
+      _focusSelectedVisualClip();
+      return true;
+    } catch (error) {
+      state = state.copyWith(lastError: 'Could not replace clip source: $error');
+      return false;
+    }
+  }
+
+  Future<bool> slipClip(String clipId, int sourceStartMs) async {
+    if (_editableClip(clipId) == null) return false;
+    try {
+      await _api.slipClip(clipId: clipId, sourceStartMs: sourceStartMs);
+      await _finishClipEdit(selectedClipId: clipId);
+      _focusSelectedVisualClip();
+      return true;
+    } catch (error) {
+      state = state.copyWith(lastError: 'Could not slip clip: $error');
+      return false;
+    }
+  }
+
+  Future<void> trimClipTo({
+    required String clipId,
+    required int timeMs,
+    required bool trimStart,
+  }) =>
+      _editClip(trimStart ? 'trim_in' : 'trim_out', clipId: clipId, timeMs: timeMs);
 
   /// Delete the currently selected clip via the Rust engine.
   Future<void> deleteSelected() async {
@@ -559,9 +747,7 @@ class EditorNotifier extends StateNotifier<EditorState> {
         selectedTrackId: null,
         showInspector: false,
       );
-      await _syncDurationFromEngine();
-      _refreshEngineState();
-      await _ref.read(projectProvider.notifier).syncFromEngine();
+      await _finishClipEdit(clearSelection: true);
     } catch (e) {
       developer.log('deleteSelected failed: $e', name: 'EditorNotifier');
       state = state.copyWith(lastError: 'Delete failed: $e');
@@ -585,6 +771,28 @@ class EditorNotifier extends StateNotifier<EditorState> {
   }
 
   /// Add a clip to a track via the Rust engine.
+  Future<bool> addOverlay(String assetId, int startMs) async {
+    if (!_engineReady) return false;
+    try {
+      final clip = await _api.addOverlay(assetId: assetId, startMs: startMs);
+      await _finishClipEdit(selectedClipId: clip.id);
+      return true;
+    } catch (e) {
+      state = state.copyWith(lastError: 'Could not add overlay: $e');
+      return false;
+    }
+  }
+
+  Future<Map<String, double>> getOverlayLayout(String clipId, int timeMs) =>
+      _api.getOverlayLayout(clipId, timeMs);
+
+  Future<void> setOverlayLayout(
+      String clipId, int timeMs, String property, double value) async {
+    await _api.setOverlayLayout(clipId, timeMs, property, value);
+    _refreshEngineState();
+    notifyRenderChanged();
+  }
+
   Future<ClipInfo?> addClipToTrack({
     required String trackId,
     required String assetId,
@@ -618,7 +826,7 @@ class EditorNotifier extends StateNotifier<EditorState> {
     required int newStartMs,
     String? newTrackId,
   }) async {
-    if (!_engineReady) return;
+    if (_editableClip(clipId) == null) return;
     try {
       final api = _api;
       await api.moveClip(
@@ -626,9 +834,7 @@ class EditorNotifier extends StateNotifier<EditorState> {
         newStartMs: BigInt.from(newStartMs),
         newTrackId: newTrackId,
       );
-      await _syncDurationFromEngine();
-      _refreshEngineState();
-      await _ref.read(projectProvider.notifier).syncFromEngine();
+      await _finishClipEdit(selectedClipId: clipId);
     } catch (e) {
       developer.log('moveClip failed: $e', name: 'EditorNotifier');
       state = state.copyWith(lastError: 'Move clip failed: $e');
@@ -755,7 +961,14 @@ class EditorNotifier extends StateNotifier<EditorState> {
     }
   }
 
-  /// Configure audio ducking for a track.
+  /// Read the persisted ducking configuration for a track.
+  Future<({bool enabled, double level})> getDucking(String trackId) async {
+    if (!_engineReady) throw StateError('Editing engine is not ready');
+    final config = await _api.getDuckingConfig(trackId: trackId);
+    return (enabled: config.enabled, level: config.duckLevel);
+  }
+
+  /// Configure and persist audio ducking for a track.
   Future<void> setDucking(
     String trackId, {
     required bool enabled,
@@ -763,12 +976,18 @@ class EditorNotifier extends StateNotifier<EditorState> {
   }) async {
     if (!_engineReady) return;
     try {
-      final api = _api;
-      await api.setDucking(
-        trackId: trackId,
-        enabled: enabled,
-        duckLevel: duckLevel,
-      );
+      final projectId = _ref.read(currentProjectProvider)?.id;
+      if (projectId == null) return;
+      final saved = await _ref.read(projectProvider.notifier).saveTrackDucking(
+            projectId,
+            () => _api.setDucking(
+              trackId: trackId,
+              enabled: enabled,
+              duckLevel: duckLevel,
+            ),
+          );
+      if (!saved) throw StateError('Could not save ducking settings');
+      await _effectsChanged();
     } catch (e) {
       developer.log('setDucking failed: $e', name: 'EditorNotifier');
       state = state.copyWith(lastError: 'Set ducking failed: $e');
@@ -935,8 +1154,9 @@ class EditorNotifier extends StateNotifier<EditorState> {
   Future<String?> addTransition(
     String transitionType,
     int durationMs,
-    String direction,
-  ) async {
+    String direction, {
+    String easing = 'auto',
+  }) async {
     if (!_engineReady) return null;
     final clipId = state.selectedClipId;
     if (clipId == null) return null;
@@ -947,8 +1167,9 @@ class EditorNotifier extends StateNotifier<EditorState> {
         transitionType: transitionType,
         durationMs: BigInt.from(durationMs),
         direction: direction,
+        easing: easing,
       );
-      _refreshEngineState();
+      await _effectsChanged();
       return info.id;
     } catch (e) {
       developer.log('addTransition failed: $e', name: 'EditorNotifier');
@@ -965,7 +1186,7 @@ class EditorNotifier extends StateNotifier<EditorState> {
     try {
       final api = _api;
       await api.removeTransition(clipId: clipId, direction: direction);
-      _refreshEngineState();
+      await _effectsChanged();
     } catch (e) {
       developer.log('removeTransition failed: $e', name: 'EditorNotifier');
       state = state.copyWith(lastError: 'Remove transition failed: $e');
@@ -973,7 +1194,7 @@ class EditorNotifier extends StateNotifier<EditorState> {
   }
 
   /// Get the transition catalog from the engine.
-  Future<List<dynamic>> getTransitionCatalog() async {
+  Future<List<TransitionTypeInfo>> getTransitionCatalog() async {
     if (!_engineReady) return [];
     try {
       final api = _api;
@@ -1504,6 +1725,53 @@ final editorProvider =
     StateNotifierProvider<EditorNotifier, EditorState>((ref) {
   return EditorNotifier(ref);
 });
+
+({String leftId, String rightId, int cutMs})? rollCutTarget(
+    ProjectModel? project, String? selected, int playheadMs) {
+  for (final track in project?.tracks ?? const <TrackModel>[]) {
+    if (track.locked ||
+        (track.trackType != TrackType.video && track.trackType != TrackType.audio)) {
+      continue;
+    }
+    final left = track.clips.where((clip) => clip.id == selected).firstOrNull;
+    if (left == null || left.locked || playheadMs <= left.startMs) continue;
+    final cut = left.startMs + left.durationMs;
+    if (playheadMs == cut) return null;
+    final touching = track.clips
+        .where((clip) => clip.id != left.id && clip.startMs == cut)
+        .take(2)
+        .toList();
+    if (touching.length != 1) return null;
+    final right = touching.single;
+    if (right.locked || playheadMs >= right.startMs + right.durationMs) return null;
+    return (leftId: left.id, rightId: right.id, cutMs: cut);
+  }
+  return null;
+}
+
+({String leftId, ClipModel clip, String rightId})? slideClipTarget(
+    ProjectModel? project, String? selected, int playheadMs) {
+  for (final track in project?.tracks ?? const <TrackModel>[]) {
+    if (track.locked ||
+        (track.trackType != TrackType.video && track.trackType != TrackType.audio)) {
+      continue;
+    }
+    final clip = track.clips.where((clip) => clip.id == selected).firstOrNull;
+    if (clip == null || clip.locked || playheadMs == clip.startMs) continue;
+    final end = clip.startMs + clip.durationMs;
+    final before = track.clips.where((item) => item.id != clip.id &&
+        item.startMs + item.durationMs == clip.startMs).take(2).toList();
+    final after = track.clips.where((item) => item.id != clip.id &&
+        item.startMs == end).take(2).toList();
+    if (before.length != 1 || after.length != 1) return null;
+    final left = before.single;
+    final right = after.single;
+    if (left.locked || right.locked || playheadMs <= left.startMs ||
+        playheadMs + clip.durationMs >= right.startMs + right.durationMs) return null;
+    return (leftId: left.id, clip: clip, rightId: right.id);
+  }
+  return null;
+}
 
 /// Provider for current playback time formatted
 final playbackTimeProvider = Provider<String>((ref) {

@@ -13,6 +13,7 @@ import '../../../core/theme/app_theme.dart';
 import '../../../core/widgets/app_brand.dart';
 import '../../../core/widgets/app_icon.dart';
 import '../../../data/models/project_model.dart';
+import '../../export/providers/export_provider.dart';
 import '../providers/project_provider.dart';
 import '../../settings/providers/settings_provider.dart';
 import 'project_preview_dialog.dart';
@@ -53,12 +54,48 @@ class _ProjectHomeScreenState extends ConsumerState<ProjectHomeScreen>
   @override
   Widget build(BuildContext context) {
     final projectState = ref.watch(projectProvider);
+    final interrupted = ref.watch(interruptedExportProvider).valueOrNull;
+    final interruptedProject = projectState.recentProjects
+        .where((project) => project.id == interrupted?.projectId)
+        .firstOrNull;
 
     return Scaffold(
       body: SafeArea(
         child: Column(
           children: [
             _buildHeader(context),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(20, 0, 20, 12),
+              child: Material(
+                color: AppTheme.surfaceVariant,
+                borderRadius: BorderRadius.circular(8),
+                child: ListTile(
+                  leading: const Icon(Icons.photo_outlined, color: AppTheme.primaryLight),
+                  title: const Text('PhotoLab'),
+                  trailing: const Icon(Icons.chevron_right),
+                  onTap: () => context.push('/photo-lab'),
+                ),
+              ),
+            ),
+            if (interrupted != null && interruptedProject != null)
+              Card(
+                margin: const EdgeInsets.fromLTRB(20, 0, 20, 8),
+                child: ListTile(
+                  leading: const Icon(Icons.refresh),
+                  title: const Text('Export interrupted'),
+                  subtitle: Text(
+                    'Review export for ${interruptedProject.name}',
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                  onTap: () => _openProject(interruptedProject, reviewExport: true),
+                  trailing: IconButton(
+                    tooltip: 'Dismiss interrupted export',
+                    icon: const Icon(Icons.close),
+                    onPressed: () => _dismissInterruptedExport(interrupted.outputName),
+                  ),
+                ),
+              ),
             if (_searchVisible)
               Padding(
                 padding: const EdgeInsets.fromLTRB(20, 8, 20, 16),
@@ -295,12 +332,24 @@ class _ProjectHomeScreenState extends ConsumerState<ProjectHomeScreen>
     );
   }
 
-  Future<void> _openProject(ProjectModel project) async {
+  Future<void> _dismissInterruptedExport(String outputName) async {
+    try {
+      await ref.read(exportJobJournalProvider)?.clear(outputName);
+      if (mounted) ref.invalidate(interruptedExportProvider);
+    } catch (_) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Could not dismiss the interrupted export.')),
+      );
+    }
+  }
+
+  Future<void> _openProject(ProjectModel project, {bool reviewExport = false}) async {
     final opened =
         await ref.read(projectProvider.notifier).openProject(project);
     if (!mounted) return;
     if (opened) {
-      context.go('/editor/${project.id}');
+      context.go(reviewExport ? '/export/${project.id}' : '/editor/${project.id}');
       return;
     }
 

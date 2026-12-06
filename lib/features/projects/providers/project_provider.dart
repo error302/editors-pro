@@ -10,6 +10,7 @@ import '../../../core/services/engine_service.dart';
 import '../../../core/services/project_repository.dart';
 import '../../../core/services/project_snapshots.dart';
 import '../../../data/models/project_model.dart';
+import '../../../src/rust/api/bridge_api.dart' show TransitionInfo;
 import '../../editor/providers/editor_provider.dart';
 
 /// Current project state
@@ -392,6 +393,17 @@ class ProjectNotifier extends StateNotifier<ProjectState> {
     );
   }
 
+  /// Apply ducking and persist it before another project can replace this one.
+  Future<bool> saveTrackDucking(
+    String projectId,
+    Future<void> Function() applyDucking,
+  ) =>
+      _serialize(() async {
+        if (state.currentProject?.id != projectId) return false;
+        await applyDucking();
+        return _saveCurrentProject();
+      });
+
   /// Save the current project to the engine (.epp format).
   Future<bool> saveCurrentProject() => _serialize(_saveCurrentProject);
 
@@ -407,6 +419,7 @@ class ProjectNotifier extends StateNotifier<ProjectState> {
           ? project
           : project.copyWith(
               eppFilePath: saved.eppFilePath,
+              durationMs: saved.durationMs,
               updatedAt: saved.updatedAt,
             );
       final recent = [
@@ -543,6 +556,7 @@ class ProjectNotifier extends StateNotifier<ProjectState> {
             id: track.id,
             name: track.name,
             trackType: trackType,
+            isOverlay: track.isOverlay,
             locked: track.locked,
             visible: track.visible,
             volume: track.volume,
@@ -558,6 +572,8 @@ class ProjectNotifier extends StateNotifier<ProjectState> {
                 trimEndMs: clipInfo.trimEndMs,
                 speed: clipInfo.speed,
                 opacity: clipInfo.opacity,
+                volume: clipInfo.volume,
+                muted: clipInfo.muted,
                 properties: Map.unmodifiable(clipInfo.properties),
                 effects: [
                   for (var i = 0; i < clipInfo.effects.length; i++)
@@ -581,8 +597,8 @@ class ProjectNotifier extends StateNotifier<ProjectState> {
                       ],
                     ),
                 ],
-                transitionIn: existing?.transitionIn,
-                transitionOut: existing?.transitionOut,
+                transitionIn: _projectTransition(clipInfo.transitionIn),
+                transitionOut: _projectTransition(clipInfo.transitionOut),
                 locked: existing?.locked ?? false,
               );
             }).toList(),
@@ -601,6 +617,17 @@ class ProjectNotifier extends StateNotifier<ProjectState> {
     }
   }
 }
+
+TransitionModel? _projectTransition(TransitionInfo? info) => info == null
+    ? null
+    : TransitionModel(
+        id: info.id,
+        transitionType: info.transitionType,
+        durationMs: info.durationMs,
+        easing: info.easing,
+        fromClipId: info.fromClipId,
+        toClipId: info.toClipId,
+      );
 
 /// Provider for project state
 final projectProvider =

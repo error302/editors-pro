@@ -14,6 +14,8 @@ void main() {
     bool locked = false,
     bool trackLocked = false,
     bool importing = false,
+    bool adjoining = false,
+    bool preceding = false,
   }) async {
     late _Editor editor;
     await tester.pumpWidget(ProviderScope(overrides: [
@@ -32,12 +34,17 @@ void main() {
               trackType: TrackType.video,
               locked: trackLocked,
               clips: [
+                if (preceding)
+                  const ClipModel(id: 'before', assetId: 'asset', startMs: 0, durationMs: 1000),
                 ClipModel(
                     id: 'clip',
                     assetId: 'asset',
                     startMs: 1000,
                     durationMs: 9000,
-                    locked: locked)
+                    locked: locked),
+                if (adjoining)
+                  const ClipModel(
+                      id: 'following', assetId: 'asset', startMs: 10000, durationMs: 3000),
               ])
         ],
       )),
@@ -121,6 +128,24 @@ void main() {
       expect(editor.actions.last, action);
     }
   });
+
+  testWidgets('roll tool is available for an adjoining clip', (tester) async {
+    final editor = await pumpToolbar(tester, adjoining: true);
+    await tester.tap(find.byTooltip('Clip tools'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Roll next cut to playhead').hitTestable());
+    await tester.pumpAndSettle();
+    expect(editor.actions, ['roll']);
+  });
+
+  testWidgets('slide tool dispatches when both adjoining clips are present', (tester) async {
+    final editor = await pumpToolbar(tester, adjoining: true, preceding: true, time: 2000);
+    await tester.tap(find.byTooltip('Clip tools'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Slide clip start to playhead').hitTestable());
+    await tester.pumpAndSettle();
+    expect(editor.actions, ['slide']);
+  });
 }
 
 class _Editor extends EditorNotifier {
@@ -158,5 +183,17 @@ class _Editor extends EditorNotifier {
   @override
   Future<void> rippleDeleteSelected() async {
     actions.add('ripple');
+  }
+
+  @override
+  Future<bool> rollSelectedCutAtPlayhead() async {
+    actions.add('roll');
+    return true;
+  }
+
+  @override
+  Future<bool> slideSelectedClipToPlayhead() async {
+    actions.add('slide');
+    return true;
   }
 }

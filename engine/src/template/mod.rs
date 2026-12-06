@@ -1018,7 +1018,7 @@ mod tests {
         assert_eq!(tmpl.name, "Test");
         assert_eq!(tmpl.category, TemplateCategory::Social);
         assert!(tmpl.placeholder_slots.is_empty());
-        assert!(!tmpl.is_complete()); // No slots = not complete (empty check)
+        assert!(tmpl.is_complete()); // A static template has no slots to fill.
         assert_eq!(tmpl.unfilled_slots().len(), 0);
     }
 

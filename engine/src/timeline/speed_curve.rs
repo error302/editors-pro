@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "snake_case")]
 pub enum EasingType {
-    /// Constant speed (no interpolation)
+    /// Linear interpolation between speeds
     Linear,
     /// Gradually speeds up
     EaseIn,
@@ -217,10 +217,8 @@ impl SpeedCurve {
 
     /// Check if this is a constant-speed curve
     pub fn is_constant(&self) -> bool {
-        if self.segments.len() <= 1 {
-            return true;
-        }
-        let speed = self.segments[0].start_speed;
+        let Some(first) = self.segments.first() else { return true; };
+        let speed = first.start_speed;
         self.segments.iter().all(|s| {
             (s.start_speed - speed).abs() < 0.001 && (s.end_speed - speed).abs() < 0.001
         })

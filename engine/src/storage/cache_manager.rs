@@ -44,8 +44,20 @@ impl CacheManager {
 
     /// Store a frame in the cache.
     pub fn put_frame(&mut self, project_id: &str, frame_idx: u64, data: Vec<u8>) {
+        if let Some(project_cache) = self.frame_cache.get_mut(project_id) {
+            if let Some(old) = project_cache.remove(&frame_idx) {
+                self.used_memory -= old.data.len() as u64;
+            }
+            if project_cache.is_empty() {
+                self.frame_cache.remove(project_id);
+            }
+        }
         let data_size = data.len() as u64;
+        if self.memory_budget == 0 || data_size > self.memory_budget {
+            return;
+        }
         self.ensure_space(data_size);
+        self.access_counter += 1;
 
         let entry = CacheEntry {
             data,
@@ -77,18 +89,22 @@ impl CacheManager {
 
     /// Store a thumbnail in the cache.
     pub fn put_thumbnail(&mut self, path: &str, data: Vec<u8>) {
+        if let Some(old) = self.thumbnail_cache.remove(path) {
+            self.used_memory -= old.data.len() as u64;
+        }
         let data_size = data.len() as u64;
+        if self.memory_budget == 0 || data_size > self.memory_budget {
+            return;
+        }
         self.ensure_space(data_size);
+        self.access_counter += 1;
 
         let entry = CacheEntry {
             data,
             last_access: self.access_counter,
         };
 
-        // If overwriting, adjust memory usage
-        if let Some(old) = self.thumbnail_cache.insert(path.to_string(), entry) {
-            self.used_memory -= old.data.len() as u64;
-        }
+        self.thumbnail_cache.insert(path.to_string(), entry);
         self.used_memory += data_size;
     }
 
@@ -265,6 +281,50 @@ mod tests {
         cache.put_frame("proj1", 2, vec![0u8; 512 * 1024]);
         // Frame 0 should have been evicted (LRU)
         assert!(cache.get_frame("proj1", 0).is_none());
+    }
+
+    #[test]
+    fn replacing_entries_reuses_space_without_evicting_neighbors() {
+        let mut cache = CacheManager::new(1);
+        let half = 512 * 1024;
+        cache.put_frame("project", 0, vec![1; half]);
+        cache.put_thumbnail("/media", vec![2; half]);
+        cache.put_thumbnail("/media", vec![3; half]);
+        cache.put_frame("project", 0, vec![4; half]);
+
+        assert_eq!(cache.get_memory_usage(), cache.get_memory_budget());
+        assert_eq!(cache.get_thumbnail("/media").unwrap()[0], 3);
+        assert_eq!(cache.get_frame("project", 0).unwrap()[0], 4);
+    }
+
+    #[test]
+    fn oversized_insert_leaves_unrelated_entries_cached() {
+        let mut cache = CacheManager::new(1);
+        let oversized = cache.get_memory_budget() as usize + 1;
+        cache.put_frame("project", 0, vec![1]);
+        cache.put_thumbnail("/media", vec![2]);
+        cache.put_frame("project", 0, vec![0; oversized]);
+        cache.put_thumbnail("/oversized", vec![0; oversized]);
+
+        assert_eq!(cache.get_memory_usage(), 1);
+        assert!(cache.get_frame("project", 0).is_none());
+        assert!(cache.get_thumbnail("/oversized").is_none());
+        assert_eq!(cache.get_thumbnail("/media"), Some(vec![2]));
+    }
+
+    #[test]
+    fn access_promotes_thumbnail_over_an_older_frame() {
+        let mut cache = CacheManager::new(1);
+        let half = 512 * 1024;
+        cache.put_thumbnail("/media", vec![1; half]);
+        cache.put_frame("project", 0, vec![2; half]);
+        assert!(cache.get_thumbnail("/media").is_some());
+
+        cache.put_frame("project", 1, vec![3; half]);
+        assert!(cache.get_frame("project", 0).is_none());
+        assert!(cache.get_frame("project", 1).is_some());
+        assert!(cache.get_thumbnail("/media").is_some());
+        assert_eq!(cache.get_memory_usage(), cache.get_memory_budget());
     }
 
     #[test]

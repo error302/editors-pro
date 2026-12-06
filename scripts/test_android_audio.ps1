@@ -3,18 +3,23 @@ param(
     [string]$Serial = 'R5CT62RY8LJ',
     [string]$AndroidSdkRoot = "$env:LOCALAPPDATA\Android\sdk",
     [string]$TestName = 'audio_channel_test',
-    [switch]$SkipBuild
+    [string]$TestFilter,
+    [switch]$SkipBuild,
+    [switch]$KeepDeviceArtifacts
 )
 $ErrorActionPreference = 'Stop'
 if ($Serial -notmatch '^[A-Za-z0-9._:-]+$') { throw 'Invalid device serial.' }
 if ($TestName -notmatch '^[A-Za-z0-9_]+$') { throw 'Invalid integration test name.' }
+if ($TestFilter -and $TestFilter -notmatch '^[A-Za-z0-9_:]+$') { throw 'Invalid integration test filter.' }
 $projectRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $auditDir = Join-Path $projectRoot 'build\feature-audit'
 New-Item -ItemType Directory -Force $auditDir | Out-Null
 $adb = Join-Path $AndroidSdkRoot 'platform-tools\adb.exe'
 $env:ANDROID_NDK_HOME = Join-Path $AndroidSdkRoot 'ndk\28.2.13676358'
 $toolchain = Join-Path $env:ANDROID_NDK_HOME 'toolchains\llvm\prebuilt\windows-x86_64'
-$env:LIBCLANG_PATH = Join-Path $projectRoot 'build\native-toolchain\libclang\clang\native'
+if (-not $env:LIBCLANG_PATH) {
+    $env:LIBCLANG_PATH = Join-Path $projectRoot 'build\native-toolchain\libclang\clang\native'
+}
 $env:FFMPEG_DIR = Join-Path $projectRoot 'engine\ffmpeg-android-lgpl'
 $env:CARGO_BUILD_JOBS = '4'
 $resourceDir = (& (Join-Path $toolchain 'bin\clang.exe') --print-resource-dir).Trim()
@@ -41,22 +46,34 @@ $binary = (Get-ChildItem (Join-Path $projectRoot 'engine\target\aarch64-linux-an
 if (-not $binary -or -not (Test-Path -LiteralPath $binary)) { throw 'Compiled test binary was not found.' }
 $header = & (Join-Path $toolchain 'bin\llvm-readelf.exe') -h $binary
 if ($LASTEXITCODE -ne 0 -or -not ($header -match 'Machine:\s+AArch64')) { throw 'Test executable is not a valid Android ARM64 ELF.' }
-$remoteDir = "/data/local/tmp/editors-pro-$logName-qa-" + (Get-Date -Format 'yyyyMMdd-HHmmss')
-& $adb -s $Serial shell mkdir -p $remoteDir
-if ($LASTEXITCODE -ne 0) { throw 'Could not prepare the owned Android test directory.' }
-& $adb -s $Serial push $binary "$remoteDir/$TestName"
-if ($LASTEXITCODE -ne 0) { throw 'Could not copy the integration test executable.' }
-$libraries = @(Get-ChildItem (Join-Path $env:FFMPEG_DIR 'lib\arm64\*.so'))
-$libraries += Get-Item (Join-Path $sysroot 'usr/lib/aarch64-linux-android/libc++_shared.so')
-foreach ($library in $libraries) {
-    & $adb -s $Serial push $library.FullName "$remoteDir/$($library.Name)"
-    if ($LASTEXITCODE -ne 0) { throw "Could not copy $($library.Name)." }
+$remotePrefix = "/data/local/tmp/editors-pro-$logName-qa-"
+$remoteDir = (& $adb -s $Serial shell mktemp -d "${remotePrefix}XXXXXXXX") -join ''
+if ($LASTEXITCODE -ne 0 -or $remoteDir -cnotmatch ('^' + [regex]::Escape($remotePrefix) + '[A-Za-z0-9]{8}$')) {
+    throw 'Could not prepare the owned Android test directory.'
 }
-& $adb -s $Serial shell chmod 700 "$remoteDir/$TestName"
-& $adb -s $Serial shell mkdir -p "$remoteDir/native-output"
-$deviceLog = Join-Path $auditDir "android-$logName-tests.log"
-& $adb -s $Serial shell "TMPDIR=$remoteDir EDITORS_PRO_QA_OUTPUT_DIR=$remoteDir/native-output LD_LIBRARY_PATH=$remoteDir $remoteDir/$TestName --test-threads=1 --nocapture" *> $deviceLog
-$testExit = $LASTEXITCODE
-Get-Content $deviceLog
-Write-Host "Android QA directory retained: $remoteDir"
-if ($testExit -ne 0) { throw "Android $TestName tests failed ($testExit)." }
+try {
+    & $adb -s $Serial push $binary "$remoteDir/$TestName"
+    if ($LASTEXITCODE -ne 0) { throw 'Could not copy the integration test executable.' }
+    $libraries = @(Get-ChildItem (Join-Path $env:FFMPEG_DIR 'lib\arm64\*.so'))
+    $libraries += Get-Item (Join-Path $sysroot 'usr/lib/aarch64-linux-android/libc++_shared.so')
+    foreach ($library in $libraries) {
+        & $adb -s $Serial push $library.FullName "$remoteDir/$($library.Name)"
+        if ($LASTEXITCODE -ne 0) { throw "Could not copy $($library.Name)." }
+    }
+    & $adb -s $Serial shell chmod 700 "$remoteDir/$TestName"
+    if ($LASTEXITCODE -ne 0) { throw 'Could not make the integration test executable.' }
+    $deviceLog = Join-Path $auditDir "android-$logName-tests.log"
+    $arguments = "--test-threads=1 --nocapture"
+    if ($TestFilter) { $arguments += " --exact $TestFilter" }
+    & $adb -s $Serial shell "TMPDIR=$remoteDir EDITORS_PRO_QA_OUTPUT_DIR=$remoteDir/native-output LD_LIBRARY_PATH=$remoteDir $remoteDir/$TestName $arguments" *> $deviceLog
+    $testExit = $LASTEXITCODE
+    Get-Content $deviceLog
+    if ($testExit -ne 0) { throw "Android $TestName tests failed ($testExit)." }
+} finally {
+    if ($KeepDeviceArtifacts) {
+        Write-Host "Android QA directory retained: $remoteDir"
+    } else {
+        & $adb -s $Serial shell rm -rf -- $remoteDir
+        if ($LASTEXITCODE -ne 0) { Write-Warning "Could not remove Android QA directory $remoteDir." }
+    }
+}

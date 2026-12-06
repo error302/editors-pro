@@ -138,9 +138,11 @@ fn hardware_decoder_close_resets_state() {
 fn hardware_decoder_decode_not_open_errors() {
     use crate::decoder::hardware::HardwareDecoder;
     let mut decoder = HardwareDecoder::new();
-    let result = decoder.decode_frame_at(1000);
-    assert!(result.is_err());
-    assert!(result.unwrap_err().contains("not open"));
+    let error = decoder.decode_frame_at(1000).unwrap_err();
+    #[cfg(feature = "ffmpeg")]
+    assert_eq!(error, "Decoder is not open");
+    #[cfg(not(feature = "ffmpeg"))]
+    assert_eq!(error, "FFmpeg is not available. Enable the 'ffmpeg' feature.");
 }
 
 #[test]

@@ -46,12 +46,19 @@ import '../widgets/inspector_panel.dart';
 import '../widgets/keyframe_graph_editor.dart';
 import '../widgets/lut_browser.dart';
 import '../widgets/markers_panel.dart';
+import '../widgets/mobile_clip_tools.dart';
+import '../widgets/overlay_layout_panel.dart';
 import '../widgets/preview_viewport.dart';
 import '../widgets/proxy_status_badge.dart';
 import '../widgets/safe_zones_overlay.dart';
+import '../widgets/slip_source_panel.dart';
+import '../widgets/smart_edit_panel.dart';
 import '../widgets/speed_curve_editor.dart';
 import '../widgets/text_panel.dart';
 import '../widgets/timeline_panel.dart';
+import '../widgets/transition_picker.dart';
+
+enum _MobileEditorDock { tools, inspector, transitions, slip, smartEdit, overlayLayout }
 
 /// Main editor screen - the core editing experience
 class EditorScreen extends ConsumerStatefulWidget {
@@ -70,8 +77,7 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
   bool _autoSaveChecking = false;
   Completer<void>? _importCompletion;
   final MediaLibraryService _mediaLibrary = MediaLibraryService();
-  bool _showingMobileMediaLibrary = false;
-  bool _showCompactTools = false;
+  _MobileEditorDock? _mobileDock;
 
   /// Phase F.2: in-memory timeline markers. In a full integration these
   /// would be persisted via the engine's `effects/markers.rs` module.
@@ -177,146 +183,221 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
     final screenSize = MediaQuery.sizeOf(context);
     final screenWidth = screenSize.width;
     final shortScreen = screenSize.height < 500;
-    // The full three-column editor needs a wide canvas plus usable sidebars.
-    // Keep the compact preview-first layout until a tablet can fit all panels.
-    final isNarrowScreen = screenWidth < 1200 || screenSize.height < 600;
-    // On large tablets (>=1200px) the left panel is wider and the inspector
-    // takes more space, giving professional editors room to work.
-    final isTablet = screenWidth >= 1200;
+    final mobile = screenWidth < 1200 || screenSize.height < 600;
+    final sideBySide = shortScreen && screenWidth >= 600;
+    final dock = mobile || _mobileDock == _MobileEditorDock.smartEdit
+        ? _mobileDock
+        : null;
+
+    final preview = Stack(
+      fit: StackFit.expand,
+      children: [
+        PreviewViewport(compact: mobile),
+        if (editorState.showSafeZones &&
+            editorState.safeZoneMode != SafeZoneMode.off)
+          IgnorePointer(
+            child: SafeZonesOverlay(
+              config: _safeZoneConfigFor(editorState.safeZoneMode),
+              previewAspectRatio:
+                  (project?.width ?? 1920) / (project?.height ?? 1080),
+            ),
+          ),
+        if (editorState.isImporting)
+          ColoredBox(
+            color: Colors.black54,
+            child: Center(
+              child: Card(
+                child: Padding(
+                  padding: const EdgeInsets.all(16),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      const SizedBox.square(
+                        dimension: 18,
+                        child: CircularProgressIndicator(strokeWidth: 2),
+                      ),
+                      const SizedBox(width: 10),
+                      Text('Importing media…',
+                          style: context.textTheme.labelLarge),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ),
+      ],
+    );
+
+    final (selectedTrack, selectedClip) =
+        selectedTimelineClip(project, editorState.selectedClipId);
+    final isOverlay = selectedTrack?.isOverlay ?? false;
+    final source = project?.mediaAssets
+        .where((asset) => asset.id == selectedClip?.assetId)
+        .firstOrNull;
+    final slipLimit = selectedClip == null || source == null
+        ? null
+        : slipSourceLimit(selectedClip, source);
+    final timeline = TimelinePanel(
+      compact: mobile,
+      onAddMedia: mobile ? _importMedia : null,
+      height: sideBySide
+          ? null
+          : shortScreen || (mobile && dock != null)
+              ? 98
+              : (screenSize.height * 0.28).clamp(136.0, 252.0),
+    );
+    final clipTools = MobileClipTools(
+      compact: dock != null,
+      onOpenTools: _openTools,
+      onInspector: () => _openDock(_MobileEditorDock.inspector),
+      onTransition: () => _openDock(_MobileEditorDock.transitions),
+      onSmartEdit: () => _openDock(_MobileEditorDock.smartEdit),
+      onSlip:
+          slipLimit == null ? null : () => _openDock(_MobileEditorDock.slip),
+      onSave: _saveFromTools,
+      onAddMedia: _importMedia,
+      onReplaceSource: _chooseReplacementSource,
+      onAddOverlay: _importOverlay,
+      onOverlayLayout: isOverlay
+          ? () => _openDock(_MobileEditorDock.overlayLayout)
+          : null,
+    );
+    final mobileTools = switch (dock) {
+      _MobileEditorDock.tools => _buildLeftPanel(
+          context,
+          editorState,
+          onClose: _closeDock,
+        ),
+      _MobileEditorDock.inspector => _buildDockPanel(
+          title: 'Inspector',
+          child: InspectorPanel(onReplaceSource: _chooseReplacementSource),
+        ),
+      _MobileEditorDock.transitions => _buildDockPanel(
+          title: 'Transitions',
+          child: TransitionPicker(
+            key: ValueKey(editorState.selectedClipId),
+            closeOnApply: false,
+          ),
+        ),
+      _MobileEditorDock.slip => _buildDockPanel(
+          title: 'Slip source',
+          child: selectedClip == null || slipLimit == null
+              ? const Center(
+                  child: Text(
+                      'Select a video or audio clip with extra source footage.'))
+              : SlipSourcePanel(
+                  key: ValueKey(selectedClip.id),
+                  sourceStartMs: selectedClip.trimStartMs,
+                  limitMs: slipLimit,
+                  apply: (position) async {
+                    final applied = await ref
+                        .read(editorProvider.notifier)
+                        .slipClip(selectedClip.id, position);
+                    if (applied &&
+                        mounted &&
+                        _mobileDock == _MobileEditorDock.slip) {
+                      _closeDock();
+                    }
+                  },
+                ),
+        ),
+      _MobileEditorDock.smartEdit => _buildDockPanel(
+          title: 'SmartEdit',
+          child: const SmartEditPanel(),
+        ),
+      _MobileEditorDock.overlayLayout => _buildDockPanel(
+          title: 'Overlay layout',
+          child: !isOverlay || selectedClip == null
+              ? const Center(child: Text('Select an overlay on the timeline.'))
+              : OverlayLayoutPanel(
+                  key: ValueKey(selectedClip.id),
+                  timeMs: editorState.currentTimeMs,
+                  revision: editorState.renderRevision,
+                  playing: editorState.isPlaying,
+                  enabled: !(selectedTrack?.locked ?? false) &&
+                      !selectedClip.locked &&
+                      !editorState.isImporting &&
+                      !editorState.isExporting,
+                  load: (timeMs) => ref.read(editorProvider.notifier)
+                      .getOverlayLayout(selectedClip.id, timeMs),
+                  apply: (timeMs, property, value) => ref.read(editorProvider.notifier)
+                      .setOverlayLayout(selectedClip.id, timeMs, property, value),
+                ),
+        ),
+      null => null,
+    };
+    final mobileActions =
+        selectedClip != null ? clipTools : _buildMobileImportBar();
 
     return PopScope(
       canPop: false,
       onPopInvokedWithResult: (didPop, _) {
-        if (!didPop) unawaited(_exitEditor());
+        if (didPop) return;
+        if (mobileTools != null) {
+          _closeDock();
+        } else {
+          unawaited(_exitEditor());
+        }
       },
       child: Scaffold(
-        body: Column(
-          children: [
-            // Top toolbar
-            EditorToolbar(onExit: _exitEditor, onOpenTools: _openTools,
-              onImportMedia: _importMedia, onImportAudio: _importAudio,
-              onInspector: () => _showInspectorBottomSheet(context)),
-            if (!isNarrowScreen)
-              _buildViewerToolbar(editorState, isNarrowScreen),
-
-            // Main content area
-            Expanded(
-              child: Row(
-                children: [
-                  // Left: Media library / Tools (hidden on narrow screens)
-                  if (!isNarrowScreen)
-                    _buildLeftPanel(context, editorState, isTablet: isTablet),
-
-                  // Center: Preview viewport
-                  Expanded(
-                    flex: 3,
-                    child: Flex(
-                      direction: shortScreen ? Axis.horizontal : Axis.vertical,
-                      children: [
-                        Expanded(
-                          child: Stack(
-                            children: [
-                              const PreviewViewport(),
-                              // Phase F.2: Safe Zones overlay (broadcast / social / composition).
-                              // Toggleable from the toolbar; only renders when showSafeZones is true.
-                              if (editorState.showSafeZones &&
-                                  editorState.safeZoneMode != SafeZoneMode.off)
-                                Positioned.fill(
-                                  child: SafeZonesOverlay(
-                                    config: _safeZoneConfigFor(
-                                      editorState.safeZoneMode,
-                                    ),
-                                    previewAspectRatio:
-                                        (project?.width ?? 1920) /
-                                        (project?.height ?? 1080),
-                                  ),
-                                ),
-                              // Phase E.10: importing overlay — shown whenever
-                              // editorState.isImporting is true. Previously the flag
-                              // was set but no UI surfaced it, leaving the user
-                              // wondering if the app was frozen.
-                              if (editorState.isImporting)
-                                Positioned.fill(
-                                  child: Container(
-                                    color: Colors.black.withValues(alpha: 0.5),
-                                    child: const Center(
-                                      child: Card(
-                                        color: AppTheme.surface,
-                                        child: Padding(
-                                          padding: EdgeInsets.all(
-                                            AppTheme.spacing24,
-                                          ),
-                                          child: Column(
-                                            mainAxisSize: MainAxisSize.min,
-                                            children: [
-                                              CircularProgressIndicator(
-                                                color: AppTheme.primary,
-                                              ),
-                                              SizedBox(
-                                                height: AppTheme.spacing16,
-                                              ),
-                                              Text(
-                                                'Importing media…',
-                                                style: TextStyle(
-                                                  color: AppTheme.textPrimary,
-                                                  fontSize: 14,
-                                                  fontWeight: FontWeight.w500,
-                                                ),
-                                              ),
-                                            ],
-                                          ),
-                                        ),
-                                      ),
-                                    ),
-                                  ),
-                                ),
-                            ],
-                          ),
-                        ),
-                        if (isNarrowScreen && _showCompactTools)
-                          Expanded(
-                            child: _buildLeftPanel(
-                              context,
-                              editorState,
-                              isTablet: true,
-                              showClose: true,
+        body: SafeArea(
+          top: false,
+          child: Column(
+            children: [
+              EditorToolbar(onExit: _exitEditor, projectOnly: mobile),
+              if (!mobile) _buildViewerToolbar(editorState, false),
+              if (sideBySide)
+                Expanded(
+                  child: Row(
+                    children: [
+                      Expanded(child: preview),
+                      const VerticalDivider(width: 1),
+                      Expanded(
+                        flex: 2,
+                        child: Column(
+                          children: [
+                            Expanded(
+                              child: Row(
+                                children: [
+                                  Expanded(child: timeline),
+                                  if (mobileTools != null) ...[
+                                    const VerticalDivider(width: 1),
+                                    Expanded(child: mobileTools),
+                                  ],
+                                ],
+                              ),
                             ),
-                          ),
-                      ],
-                    ),
+                            mobileActions,
+                          ],
+                        ),
+                      ),
+                    ],
                   ),
-
-                  // Right: Inspector / Properties (hidden on narrow screens)
-                  if (!isNarrowScreen)
-                    Expanded(
-                      // Phase E.19: give the inspector more room on tablets
-                      // (flex 2) so color grading wheels and effect chains
-                      // aren't cramped. On phones it's flex 1.
-                      flex: isTablet ? 2 : 1,
-                      child: const InspectorPanel(),
-                    ),
-                ],
-              ),
-            ),
-
-            // Phase F.2: Audio Meter Bridge — thin horizontal strip showing
-            // integrated LUFS + true-peak, between the timeline and the bottom
-            // of the screen. Toggleable via the audio-meter FAB on the viewport.
-            if (editorState.showAudioMeterBridge)
-              _buildAudioMeterBridge(context, editorState),
-
-            if (isNarrowScreen && !shortScreen) _buildMobileImportBar(),
-
-            // Bottom: Timeline
-            SafeArea(
-              top: false,
-              child: TimelinePanel(
-                height: shortScreen || (isNarrowScreen && _showCompactTools)
-                    ? 112
-                    : (screenSize.height * 0.3).clamp(168.0, 260.0),
-              ),
-            ),
-          ],
+                )
+              else ...[
+                Expanded(
+                  child: mobile
+                      ? preview
+                      : Row(
+                          children: [
+                            _buildLeftPanel(context, editorState,
+                                isTablet: true),
+                            Expanded(flex: 3, child: preview),
+                            Expanded(
+                              flex: 2,
+                              child: mobileTools ?? InspectorPanel(onReplaceSource: _chooseReplacementSource),
+                            ),
+                          ],
+                        ),
+                ),
+                if (editorState.showAudioMeterBridge && (!mobile || dock == null))
+                  _buildAudioMeterBridge(context, editorState),
+                timeline,
+                if (mobile && mobileTools != null) Expanded(child: mobileTools),
+                if (mobile) mobileActions,
+              ],
+            ],
+          ),
         ),
       ),
     );
@@ -348,6 +429,11 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
             const GpuStatusBadge(),
             const SizedBox(width: 8),
             const ProxyStatusBadge(),
+            IconButton(
+              tooltip: 'SmartEdit',
+              onPressed: () => _openDock(_MobileEditorDock.smartEdit),
+              icon: const Icon(Icons.auto_awesome_outlined),
+            ),
             const SizedBox(width: 8),
           ],
           IconButton(
@@ -364,12 +450,6 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
                 ref.read(editorProvider.notifier).toggleAudioMeterBridge(),
             icon: const Icon(Icons.graphic_eq, size: 19),
           ),
-          if (compact)
-            IconButton(
-              tooltip: 'Inspector',
-              onPressed: () => _showInspectorBottomSheet(context),
-              icon: const Icon(Icons.tune, size: 19),
-            ),
           const SizedBox(width: 4),
         ],
       ),
@@ -378,173 +458,165 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
 
   void _openTools(LeftPanelTab tab) {
     ref.read(editorProvider.notifier).setLeftPanelTab(tab);
-    setState(() => _showCompactTools = true);
+    final size = MediaQuery.sizeOf(context);
+    if (size.width < 1200 || size.height < 600) {
+      _openDock(_MobileEditorDock.tools);
+    }
   }
 
   void _showEditingTools() => _openTools(ref.read(editorProvider).leftPanelTab);
 
-  Widget _buildMobileImportBar() {
-    final mediaCount = ref.watch(mediaAssetsProvider).length;
+  Future<void> _saveFromTools() async {
+    final saved = await ref.read(projectProvider.notifier).saveCurrentProject();
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+          content: Text(saved ? 'Project saved' : 'Could not save project')),
+    );
+  }
 
-    return Container(
-      height: MediaQuery.sizeOf(context).height < 500 ? 48 : 56,
-      padding: const EdgeInsets.symmetric(horizontal: 4),
-      decoration: const BoxDecoration(
-        color: AppTheme.surface,
-        border: Border(top: BorderSide(color: AppTheme.border, width: 1)),
-      ),
-      child: Row(
+  void _openDock(_MobileEditorDock dock) => setState(() => _mobileDock = dock);
+
+  void _closeDock() => setState(() => _mobileDock = null);
+
+  Widget _buildDockPanel({required String title, required Widget child}) {
+    return Material(
+      color: AppTheme.surface,
+      child: Column(
         children: [
-          Expanded(
-            child: SingleChildScrollView(
-              scrollDirection: Axis.horizontal,
-              child: Row(
-                children: [
-                  SizedBox(
-                    height: 48,
-                    child: FilledButton.icon(
-                      onPressed: () => _importMedia(),
-                      icon: const Icon(
-                        Icons.add_photo_alternate_outlined,
-                        size: 20,
-                      ),
-                      label: const Text('Add media'),
-                      style: FilledButton.styleFrom(
-                        backgroundColor: AppTheme.primary,
-                        foregroundColor: Colors.white,
-                        padding: const EdgeInsets.symmetric(horizontal: 12),
-                        textStyle: const TextStyle(fontWeight: FontWeight.w600),
-                        shape: RoundedRectangleBorder(
-                          borderRadius: BorderRadius.circular(
-                            AppTheme.radiusSmall,
-                          ),
-                        ),
-                      ),
-                    ),
-                  ),
-                  const SizedBox(width: 8),
-                  _mobileImportAction(
-                    icon: Icons.audio_file_outlined,
-                    tooltip: 'Add audio',
-                    onPressed: _importAudio,
-                  ),
-                  const SizedBox(width: 8),
-                  _mobileImportAction(
-                    icon: Icons.video_library_outlined,
-                    tooltip: 'Media bin ($mediaCount)',
-                    onPressed: _showMobileMediaLibrary,
-                  ),
-                  const SizedBox(width: 8),
-                  _mobileImportAction(
-                    icon: Icons.text_fields,
-                    tooltip: 'Add text',
-                    onPressed: () => _openTools(LeftPanelTab.text),
-                  ),
-                  const SizedBox(width: 8),
-                  _mobileImportAction(
-                    icon: Icons.auto_fix_high_outlined,
-                    tooltip: 'Effects',
-                    onPressed: () => _openTools(LeftPanelTab.effects),
-                  ),
-                  const SizedBox(width: 8),
-                  _mobileImportAction(
-                    icon: Icons.auto_fix_high_outlined,
-                    tooltip: 'Editing tools',
-                    onPressed: _showEditingTools,
-                  ),
-                ],
-              ),
+          SizedBox(
+            height: 48,
+            child: Row(
+              children: [
+                const SizedBox(width: 12),
+                Expanded(
+                    child: Text(title, style: context.textTheme.titleSmall)),
+                IconButton(
+                  tooltip: 'Close ${title.toLowerCase()}',
+                  onPressed: _closeDock,
+                  icon: const Icon(Icons.close, size: 20),
+                ),
+              ],
             ),
           ),
-          const SizedBox(width: 4),
-          _mobileImportAction(
-            icon: Icons.tune,
-            tooltip: 'Inspector',
-            onPressed: () => _showInspectorBottomSheet(context),
-          ),
+          const Divider(height: 1),
+          Expanded(child: child),
         ],
       ),
     );
   }
 
-  Future<void> _showMobileMediaLibrary() async {
-    if (_showingMobileMediaLibrary) return;
-    _showingMobileMediaLibrary = true;
-    try {
-      await showModalBottomSheet<void>(
-        context: context,
-        isScrollControlled: true,
-        useSafeArea: true,
-        backgroundColor: AppTheme.surface,
-        builder: (sheetContext) => FractionallySizedBox(
-          heightFactor: 0.78,
-          child: Column(
-            children: [
-              Padding(
-                padding: const EdgeInsets.fromLTRB(16, 12, 8, 12),
-                child: Row(
-                  children: [
-                    Expanded(
-                      child: Consumer(
-                        builder: (context, ref, _) {
-                          final count = ref.watch(mediaAssetsProvider).length;
-                          return Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              Text(
-                                'Media bin',
-                                style: context.textTheme.titleMedium,
-                              ),
-                              const SizedBox(height: 2),
-                              Text(
-                                '$count item${count == 1 ? '' : 's'}',
-                                style: context.textTheme.labelSmall?.copyWith(
-                                  color: AppTheme.textSecondary,
-                                ),
-                              ),
-                            ],
-                          );
-                        },
-                      ),
-                    ),
-                    IconButton(
-                      tooltip: 'Close media bin',
-                      onPressed: () => Navigator.of(sheetContext).pop(),
-                      icon: const Icon(Icons.close),
-                    ),
-                  ],
+  Widget _buildMobileImportBar() {
+    final mediaCount = ref.watch(mediaAssetsProvider).length;
+    final hasVideo = ref.watch(currentProjectProvider)?.tracks.any(
+          (track) => track.trackType == TrackType.video && track.clips.isNotEmpty,
+        ) ?? false;
+    final (importing, exporting) = ref.watch(editorProvider.select(
+        (state) => (state.isImporting, state.isExporting)));
+    return Container(
+      height: 54,
+      decoration: const BoxDecoration(
+        color: AppTheme.surface,
+        border: Border(top: BorderSide(color: AppTheme.borderLight)),
+      ),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Expanded(
+            child: MobileEditAction(
+              icon: Icons.add_photo_alternate_outlined,
+              label: 'Add media',
+              onPressed: importing ? null : _importMedia,
+              primary: true,
+            ),
+          ),
+          Expanded(
+            child: MobileEditAction(
+              icon: hasVideo ? Icons.layers_outlined : Icons.audio_file_outlined,
+              label: hasVideo ? 'Overlay' : 'Audio',
+              tooltip: hasVideo ? 'Add overlay at playhead' : 'Add audio',
+              onPressed: importing || exporting
+                  ? null
+                  : hasVideo ? _importOverlay : _importAudio,
+            ),
+          ),
+          Expanded(
+            child: MobileEditAction(
+              icon: Icons.content_cut,
+              label: 'Split',
+              tooltip: 'Split video at playhead',
+              onPressed: importing || exporting
+                  ? null
+                  : () async {
+                      final applied = await ref
+                          .read(editorProvider.notifier)
+                          .splitVideoAtPlayhead();
+                      if (!applied && mounted) {
+                        final error = ref.read(editorProvider).lastError;
+                        if (error != null) {
+                          ScaffoldMessenger.of(context)
+                              .showSnackBar(SnackBar(content: Text(error)));
+                        }
+                      }
+                    },
+            ),
+          ),
+          Expanded(
+            child: MobileEditAction(
+              icon: Icons.text_fields,
+              label: 'Text',
+              tooltip: 'Add text',
+              onPressed: () => _openTools(LeftPanelTab.text),
+            ),
+          ),
+          Expanded(
+            child: MobileEditAction(
+              icon: Icons.auto_fix_high_outlined,
+              label: 'Effects',
+              onPressed: () => _openTools(LeftPanelTab.effects),
+            ),
+          ),
+          Expanded(
+            child: PopupMenuButton<VoidCallback>(
+              tooltip: 'Editing tools',
+              onSelected: (action) => action(),
+              itemBuilder: (_) => [
+                PopupMenuItem(
+                  value: () => _openTools(LeftPanelTab.media),
+                  child: Text('Media bin ($mediaCount)'),
                 ),
+                if (hasVideo) PopupMenuItem(
+                  value: _importAudio,
+                  enabled: !importing && !exporting,
+                  child: const Text('Add audio'),
+                ),
+                PopupMenuItem(
+                  value: _showEditingTools,
+                  child: const Text('Browse editing tools'),
+                ),
+                PopupMenuItem(
+                  value: () => _openDock(_MobileEditorDock.inspector),
+                  child: const Text('Inspector'),
+                ),
+                PopupMenuItem(
+                  value: _saveFromTools,
+                  enabled: !importing,
+                  child: const Text('Save project'),
+                ),
+                PopupMenuItem(
+                  value: () => ref
+                      .read(editorProvider.notifier)
+                      .toggleAudioMeterBridge(),
+                  child: const Text('Audio meters'),
+                ),
+              ],
+              child: const MobileEditActionLabel(
+                icon: Icons.more_horiz,
+                label: 'Tools',
               ),
-              const Divider(height: 1),
-              Expanded(child: _buildMediaLibrary(sheetContext)),
-            ],
+            ),
           ),
-        ),
-      );
-    } finally {
-      _showingMobileMediaLibrary = false;
-    }
-  }
-
-  Widget _mobileImportAction({
-    required IconData icon,
-    required String tooltip,
-    required VoidCallback onPressed,
-  }) {
-    return SizedBox(
-      width: 48,
-      height: 48,
-      child: IconButton.filledTonal(
-        onPressed: onPressed,
-        tooltip: tooltip,
-        icon: Icon(icon, size: 20),
-        style: IconButton.styleFrom(
-          foregroundColor: AppTheme.textPrimary,
-          backgroundColor: AppTheme.surfaceVariant,
-          shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(AppTheme.radiusSmall),
-          ),
-        ),
+        ],
       ),
     );
   }
@@ -619,86 +691,16 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
     }
   }
 
-  /// Phase E.9: show the InspectorPanel as a draggable bottom sheet
-  /// on narrow screens (phones). This is the same widget used in the
-  /// right-hand panel on tablets — no duplicate UI to maintain.
-  void _showInspectorBottomSheet(BuildContext context) {
-    showModalBottomSheet<void>(
-      context: context,
-      isScrollControlled: true,
-      useSafeArea: true,
-      backgroundColor: AppTheme.surface,
-      shape: const RoundedRectangleBorder(
-        borderRadius: BorderRadius.vertical(
-          top: Radius.circular(AppTheme.radiusXLarge),
-        ),
-      ),
-      builder: (sheetContext) {
-        // Wrap in a DraggableScrollableSheet so the user can drag
-        // the sheet up to full height and back down to dismiss.
-        return DraggableScrollableSheet(
-          initialChildSize: 0.6,
-          minChildSize: 0.3,
-          maxChildSize: 0.95,
-          expand: false,
-          builder: (_, scrollController) {
-            return Column(
-              children: [
-                // Drag handle
-                Container(
-                  margin: const EdgeInsets.symmetric(vertical: 8),
-                  width: 40,
-                  height: 4,
-                  decoration: BoxDecoration(
-                    color: AppTheme.textDisabled,
-                    borderRadius: BorderRadius.circular(2),
-                  ),
-                ),
-                // Header
-                Padding(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: AppTheme.spacing16,
-                  ),
-                  child: Row(
-                    children: [
-                      const Text(
-                        'Inspector',
-                        style: TextStyle(
-                          fontSize: 18,
-                          fontWeight: FontWeight.w600,
-                        ),
-                      ),
-                      const Spacer(),
-                      IconButton(
-                        icon: const Icon(Icons.close),
-                        onPressed: () => Navigator.of(context).pop(),
-                      ),
-                    ],
-                  ),
-                ),
-                const Divider(height: 1),
-                // Inspector content (scrollable)
-                Expanded(
-                  child: InspectorPanel(scrollController: scrollController),
-                ),
-              ],
-            );
-          },
-        );
-      },
-    );
-  }
-
   Widget _buildLeftPanel(
     BuildContext context,
     EditorState state, {
     bool isTablet = false,
-    bool showClose = false,
+    VoidCallback? onClose,
   }) {
     return Container(
       // Phase E.19: tablets get a wider left panel (320 vs 240) so
       // media thumbnails and effect names don't truncate.
-      width: showClose ? double.infinity : (isTablet ? 320 : 240),
+      width: onClose != null ? double.infinity : (isTablet ? 320 : 240),
       color: AppTheme.surface,
       child: Column(
         children: [
@@ -807,10 +809,10 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
                     ),
                   ),
                 ),
-                if (showClose)
+                if (onClose != null)
                   IconButton(
                     tooltip: 'Close tools',
-                    onPressed: () => setState(() => _showCompactTools = false),
+                    onPressed: onClose,
                     icon: const Icon(Icons.close, size: 20),
                   ),
               ],
@@ -1842,8 +1844,9 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
     }
 
     // Find the first track of the matching type
-    final targetTrack =
-        project.tracks.where((t) => t.trackType == targetTrackType).firstOrNull;
+    final targetTrack = project.tracks
+        .where((t) => t.trackType == targetTrackType && !t.isOverlay)
+        .firstOrNull;
 
     if (targetTrack == null) {
       if (showFeedback && mounted) {
@@ -1914,14 +1917,100 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
 
   /// Add a text overlay to the text track.
 
+  Future<void> _chooseReplacementSource() async {
+    final project = ref.read(currentProjectProvider);
+    final state = ref.read(editorProvider);
+    final (track, clip) = selectedTimelineClip(project, state.selectedClipId);
+    if (project == null || track == null || clip == null ||
+        state.isImporting || state.isExporting || _exitInProgress ||
+        track.locked || clip.locked) {
+      return;
+    }
+    final isAudio = track.trackType == TrackType.audio;
+    final candidates = project.mediaAssets.where((asset) =>
+        asset.id != clip.assetId && (isAudio
+            ? asset.mediaType == MediaType.audio
+            : asset.mediaType != MediaType.audio)).toList();
+
+    final choice = await showModalBottomSheet<({String? assetId, bool browse})>(
+      context: context,
+      useSafeArea: true,
+      showDragHandle: true,
+      builder: (sheetContext) => ListView(
+        shrinkWrap: true,
+        padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
+        children: [
+          Text('Replace source', style: Theme.of(sheetContext).textTheme.titleLarge),
+          ListTile(
+            leading: const Icon(Icons.folder_open_outlined),
+            title: const Text('Choose from device'),
+            onTap: () => Navigator.pop(sheetContext, (assetId: null, browse: true)),
+          ),
+          for (final asset in candidates)
+            ListTile(
+              leading: Icon(switch (asset.mediaType) {
+                MediaType.audio => Icons.audiotrack,
+                MediaType.image => Icons.image_outlined,
+                MediaType.video => Icons.movie_outlined,
+              }),
+              title: Text(asset.fileName, maxLines: 1, overflow: TextOverflow.ellipsis),
+              onTap: () => Navigator.pop(sheetContext, (assetId: asset.id, browse: false)),
+            ),
+        ],
+      ),
+    );
+    if (!mounted || choice == null ||
+        ref.read(currentProjectProvider)?.id != project.id) {
+      return;
+    }
+    if (choice.browse) {
+      await _runMediaImport(() async {
+        if (isAudio) {
+          final result = await FilePicker.platform.pickFiles(
+            type: FileType.audio, withReadStream: true,
+          );
+          final file = result?.files.singleOrNull;
+          return file == null ? [] : [
+            _PickedMedia(
+              path: file.path ?? file.identifier,
+              name: file.name,
+              readStream: file.readStream,
+            ),
+          ];
+        }
+        final file = await ImagePicker().pickMedia();
+        return file == null ? [] : [_PickedMedia(path: file.path, name: file.name)];
+      }, replacementClipId: clip.id);
+      return;
+    }
+    final assetId = choice.assetId;
+    if (assetId == null) return;
+    final replaced = await ref.read(editorProvider.notifier).replaceClipSource(clip.id, assetId);
+    if (!mounted || ref.read(currentProjectProvider)?.id != project.id) return;
+    if (!replaced) {
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+        content: Text(ref.read(editorProvider).lastError ?? 'Could not replace clip source.'),
+      ));
+      return;
+    }
+    final saved = await ref.read(projectProvider.notifier).saveCurrentProject();
+    if (!mounted || saved) return;
+    ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+      content: Text('Clip source changed. Save the project again.'),
+    ));
+  }
+
   /// Open Android's gallery-style picker for photos and videos.
-  Future<void> _importMedia() async {
+  Future<void> _importMedia() => _pickVisualMedia();
+  Future<void> _importOverlay() => _pickVisualMedia(asOverlay: true);
+
+  Future<void> _pickVisualMedia({bool asOverlay = false}) async {
     await _runMediaImport(() async {
       final files = await ImagePicker().pickMultipleMedia(limit: 20);
       return files
           .map((file) => _PickedMedia(path: file.path, name: file.name))
           .toList();
-    });
+    }, asOverlay: asOverlay);
   }
 
   Future<void> _importAudio() async {
@@ -1989,10 +2078,14 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
   }
 
   Future<void> _runMediaImport(
-    Future<List<_PickedMedia>> Function() pickFiles,
-  ) async {
+    Future<List<_PickedMedia>> Function() pickFiles, {
+    bool asOverlay = false,
+    String? replacementClipId,
+  }) async {
     final editorNotifier = ref.read(editorProvider.notifier);
-    if (ref.read(editorProvider).isImporting || _exitInProgress) return;
+    final state = ref.read(editorProvider);
+    if (state.isImporting || state.isExporting || _exitInProgress) return;
+    final playhead = state.currentTimeMs;
     final projectId = ref.read(currentProjectProvider)?.id;
     if (projectId == null) return;
     bool sameProject() =>
@@ -2022,6 +2115,7 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
       var timelineAddedCount = 0;
       final failedFiles = <String>[];
       final timelineFailures = <String>[];
+      String? replacementError;
       for (final pickedFile in pickedFiles) {
         if (!sameProject()) return;
         try {
@@ -2071,7 +2165,15 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
             continue;
           }
 
-          if (await _addAssetToTimeline(importedAsset, showFeedback: false)) {
+          final added = replacementClipId != null
+              ? await editorNotifier.replaceClipSource(replacementClipId, importedAsset.id)
+              : asOverlay
+                  ? await editorNotifier.addOverlay(importedAsset.id, playhead)
+                  : await _addAssetToTimeline(importedAsset, showFeedback: false);
+          if (!added && replacementClipId != null) {
+            replacementError = ref.read(editorProvider).lastError;
+          }
+          if (added) {
             timelineAddedCount++;
           } else {
             timelineFailures.add(pickedFile.name);
@@ -2094,13 +2196,17 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
       final messages = <String>[];
       if (timelineAddedCount > 0) {
         messages.add(
-          'Added $timelineAddedCount item${timelineAddedCount == 1 ? '' : 's'} to the timeline.',
+          replacementClipId != null ? 'Clip source replaced.' : asOverlay
+              ? 'Added $timelineAddedCount overlay${timelineAddedCount == 1 ? '' : 's'} at the playhead.'
+              : 'Added $timelineAddedCount item${timelineAddedCount == 1 ? '' : 's'} to the timeline.',
         );
       }
       if (failedFiles.isNotEmpty) {
         messages.add('Could not import: ${failedFiles.take(2).join(', ')}.');
       }
-      if (timelineFailures.isNotEmpty) {
+      if (replacementError != null) {
+        messages.add(replacementError);
+      } else if (timelineFailures.isNotEmpty) {
         messages.add(
           'Imported, but could not add to the timeline: ${timelineFailures.take(2).join(', ')}.',
         );

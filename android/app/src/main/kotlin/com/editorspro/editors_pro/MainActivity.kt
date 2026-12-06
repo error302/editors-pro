@@ -53,8 +53,8 @@ class MainActivity : FlutterActivity() {
                         ExportService.complete(this, filePath, fileSize)
                         result.success(null)
                     }
-                    "cancel" -> {
-                        ExportService.cancel(this)
+                    "cancel", "fail" -> {
+                        ExportService.stopUnfinished(this, failed = call.method == "fail")
                         result.success(null)
                     }
                     else -> result.notImplemented()

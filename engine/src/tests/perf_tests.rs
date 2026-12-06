@@ -144,18 +144,16 @@ fn test_lru_cache_frame_cache_workflow() {
         cache.put(&format!("frame_{}", i), frame_data, 8_294_400);
     }
 
-    // Not all 20 frames fit in 50MB budget
-    assert!(cache.len() <= 10, "Should have evicted some frames");
-
-    // Hit rate should be low (most were evicted)
-    // Access the remaining frames
-    for i in 15..20 {
-        let _ = cache.get(&format!("frame_{}", i));
+    // The budget holds six full-resolution frames, so the oldest 14
+    // must miss and the newest six must still be readable.
+    assert_eq!(cache.len(), 6);
+    for i in 0..20 {
+        assert_eq!(cache.get(&format!("frame_{}", i)).is_some(), i >= 14);
     }
 
     let stats = cache.stats();
-    let misses = stats.misses.load(std::sync::atomic::Ordering::Relaxed);
-    assert!(misses > 0, "Should have cache misses from evictions");
+    assert_eq!(stats.hits.load(std::sync::atomic::Ordering::Relaxed), 6);
+    assert_eq!(stats.misses.load(std::sync::atomic::Ordering::Relaxed), 14);
 }
 
 #[test]
@@ -214,12 +212,8 @@ fn test_double_buffer_rendering_simulation() {
         back.set_pixel(0, 0, [frame as u8, 128, 64, 255]);
         db.swap();
 
-        // Read from front (previously rendered frame)
-        let front = db.front();
-        if frame > 0 {
-            let pixel = front.pixel(0, 0);
-            assert_eq!(pixel[0], (frame - 1) as u8);
-        }
+        // Swap publishes the frame just rendered into the back buffer.
+        assert_eq!(db.front().pixel(0, 0), [frame as u8, 128, 64, 255]);
     }
 }
 

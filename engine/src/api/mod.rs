@@ -6,6 +6,7 @@
 
 pub mod bridge_api;
 pub mod commands;
+mod effect_recipe;
 pub mod export_status;
 pub mod ffi_dispatch;
 pub mod managers;
@@ -26,6 +27,7 @@ use crate::audio::waveform::WaveformData;
 use crate::decoder::hardware::HardwareDecoder;
 use crate::decoder::VideoInfo;
 use crate::effects::filters::FilterType;
+use crate::effects::transitions::{Transition, TransitionEasing, TransitionType};
 use crate::export_engine::{
     check_storage_space, ExportPipeline, ExportProgress, ExportResult, ExportSettings, ExportStage,
     MuxedEncoder,
@@ -33,14 +35,18 @@ use crate::export_engine::{
 use crate::project::format::EppFormat;
 use crate::project::{MediaAsset, MediaType, Project, ProjectSettings};
 use crate::proxy::{ProxyManager, ProxyQuality};
-use crate::renderer::PreviewRenderer;
+use crate::renderer::{CompositedLayer, PreviewRenderer};
 use crate::system::SystemMetrics;
 use crate::timeline::clip::Clip;
 use crate::timeline::command::{
-    AddClipCommand, AddEffectCommand, AddKeyframeCommand, AddTransitionCommand, Command,
+    AddClipCommand, AddEffectCommand, AddKeyframeCommand, AddOverlayCommand, Command,
     CommandHistory, MoveClipCommand, RemoveClipCommand, RemoveEffectCommand, RemoveKeyframeCommand,
-    SetEffectParameterCommand, SetSpeedCurveCommand, SetTrackVolumeCommand, SplitClipCommand,
+    SetEffectParameterCommand, SetSpeedCurveCommand, SetTrackVolumeCommand, SetTransitionBoundary, SplitClipCommand,
     ToggleTrackVisibilityCommand, TrimClipCommand, UpdateKeyframeCommand,
+};
+use crate::timeline::edit::{
+    ClipAudioCommand, ClipEditCommand, ClipEditOperation, ReplaceClipSourceCommand, RollCutCommand,
+    SlideClipCommand,
 };
 use crate::timeline::keyframe::{Keyframe, KEYFRAME_PROPERTIES};
 use crate::timeline::speed_curve::{EasingType, SpeedCurve, SpeedSegment};
@@ -51,12 +57,33 @@ use crate::EngineError;
 static EXTERNAL_EXPORT_CANCEL_REQUESTED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
+fn overlay_sample_time(clip: &Clip, time_ms: u64) -> u64 {
+    let last = clip.start_ms.saturating_add(clip.duration_ms.saturating_sub(1));
+    time_ms.clamp(clip.start_ms, last)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OverlayLayout {
+    pub position_x: f32,
+    pub position_y: f32,
+    pub scale: f32,
+    pub rotation: f32,
+    pub opacity: f32,
+}
+
 pub fn request_export_cancel() {
     EXTERNAL_EXPORT_CANCEL_REQUESTED.store(true, std::sync::atomic::Ordering::Release);
 }
 
 pub fn clear_export_cancel_request() {
     EXTERNAL_EXPORT_CANCEL_REQUESTED.store(false, std::sync::atomic::Ordering::Release);
+}
+
+struct VideoFrameRequest {
+    clip: Clip,
+    path: String,
+    media_type: MediaType,
+    time_ms: u64,
 }
 
 /// The main engine API that Flutter interacts with
@@ -386,6 +413,88 @@ impl EditorsProEngine {
         Ok(clip_info)
     }
 
+    pub fn add_overlay(&mut self, asset_id: &str, start_ms: u64) -> Result<ClipInfo, String> {
+        let project = self.project.as_mut().ok_or("No project open")?;
+        if start_ms > project.timeline().duration_ms {
+            return Err("Move the playhead within the timeline before adding an overlay".into());
+        }
+        let asset = project.find_media_asset(asset_id).ok_or("Overlay media is missing")?;
+        let duration = match asset.media_type {
+            MediaType::Image => 5000,
+            MediaType::Video => asset.duration_ms.filter(|&value| value > 0)
+                .ok_or("Could not read the overlay video duration")?,
+            MediaType::Audio => return Err("Choose a photo or video for an overlay".into()),
+        };
+        start_ms.checked_add(duration).ok_or("Overlay end time overflow")?;
+        let mut clip = Clip::new(asset_id, start_ms, duration);
+        let index = project.timeline().tracks.iter().filter(|track| track.is_overlay).count();
+        let side = if index % 2 == 0 { 1.0 } else { -1.0 };
+        let vertical = if index % 4 < 2 { 1.0 } else { -1.0 };
+        clip.add_keyframe("scale", Keyframe::linear(start_ms, 0.4))?;
+        clip.add_keyframe("position_x", Keyframe::linear(start_ms, side * 0.25 * project.settings.width as f32))?;
+        clip.add_keyframe("position_y", Keyframe::linear(start_ms, vertical * 0.25 * project.settings.height as f32))?;
+
+        let mut layer = 1;
+        let name = loop {
+            let name = format!("Overlay {layer}");
+            if !project.timeline().tracks.iter().any(|track| track.name == name) {
+                break name;
+            }
+            layer += 1;
+        };
+        let mut track = crate::timeline::track::Track::new(name, TrackType::Video, 0);
+        track.is_overlay = true;
+        let info = ClipInfo::from_clip(&clip, &track.id);
+        track.add_clip(clip);
+        self.command_history.execute(Box::new(AddOverlayCommand { track }), project.timeline_mut())?;
+        Ok(info)
+    }
+
+    pub fn get_overlay_layout(&self, clip_id: &str, time_ms: u64) -> Result<OverlayLayout, String> {
+        let project = self.project.as_ref().ok_or("No project open")?;
+        let (track, clip) = project.timeline().find_clip(clip_id).ok_or("Overlay is missing")?;
+        if !track.is_overlay { return Err("Choose an overlay clip".into()); }
+        let values = clip.interpolate_at(overlay_sample_time(clip, time_ms));
+        Ok(OverlayLayout {
+            position_x: values.position_x / project.settings.width.max(1) as f32,
+            position_y: values.position_y / project.settings.height.max(1) as f32,
+            scale: values.scale,
+            rotation: values.rotation,
+            opacity: values.opacity,
+        })
+    }
+
+    pub fn set_overlay_layout(
+        &mut self, clip_id: &str, time_ms: u64, property: &str, value: f32,
+    ) -> Result<(), String> {
+        let project = self.project.as_ref().ok_or("No project open")?;
+        let (track, clip) = project.timeline().find_clip(clip_id).ok_or("Overlay is missing")?;
+        if !track.is_overlay || track.locked || clip.is_edit_locked() {
+            return Err("Select an unlocked overlay clip".into());
+        }
+        let value = match property {
+            "position_x" if (-1.0..=1.0).contains(&value) => value * project.settings.width.max(1) as f32,
+            "position_y" if (-1.0..=1.0).contains(&value) => value * project.settings.height.max(1) as f32,
+            "scale" if (0.05..=3.0).contains(&value) => value,
+            "rotation" if (-180.0..=180.0).contains(&value) => value,
+            "opacity" if (0.0..=1.0).contains(&value) => value,
+            _ => return Err("Invalid overlay layout value".into()),
+        };
+        let property_track = clip.keyframe_track(property).ok_or("Invalid overlay layout property")?;
+        let at = match property_track.keyframes.as_slice() {
+            [] => clip.start_ms,
+            [point] => point.time_ms,
+            _ => overlay_sample_time(clip, time_ms),
+        };
+        if (property_track.interpolate(at) - value).abs() < 0.00001 {
+            return Ok(());
+        }
+        let easing = property_track.keyframes.iter().find(|point| point.time_ms == at)
+            .map_or(EasingType::Linear, |point| point.easing);
+        self.add_keyframe(clip_id, property, at, value, easing)?;
+        Ok(())
+    }
+
     /// Trim a clip
     pub fn trim_clip(
         &mut self,
@@ -400,6 +509,100 @@ impl EditorsProEngine {
         Ok(())
     }
 
+    /// Commit a single native timeline edit and return its resulting selection.
+    pub fn edit_clip(
+        &mut self,
+        clip_id: &str,
+        operation: ClipEditOperation,
+    ) -> Result<Option<ClipInfo>, String> {
+        let project = self.project.as_mut().ok_or("No project open")?;
+        let command = ClipEditCommand::new(clip_id.to_owned(), operation);
+        let result = self.command_history.execute(Box::new(command), project.timeline_mut())?;
+        if matches!(operation, ClipEditOperation::RippleDelete) {
+            return Ok(None);
+        }
+        let selected = result.affected_clip_ids.first().ok_or("Missing edited clip ID")?;
+        let (track, clip) = project.timeline().find_clip(selected).ok_or("Edited clip is missing")?;
+        Ok(Some(ClipInfo::from_clip(clip, &track.id)))
+    }
+
+    /// Swap to another project asset while preserving timeline placement and clip edits.
+    pub fn replace_clip_source(&mut self, clip_id: &str, asset_id: &str) -> Result<(), String> {
+        let project = self.project.as_ref().ok_or("No project open")?;
+        let (track, clip) = project.timeline().find_clip(clip_id).ok_or("Clip not found")?;
+        let current = project.find_media_asset(&clip.asset_id).ok_or("Source media is unavailable")?;
+        let replacement = project.find_media_asset(asset_id).ok_or("Replacement media is unavailable")?;
+        if !matches!(
+            (track.track_type, current.media_type, replacement.media_type),
+            (TrackType::Audio, MediaType::Audio, MediaType::Audio)
+                | (TrackType::Video, MediaType::Video | MediaType::Image, MediaType::Video | MediaType::Image)
+        ) {
+            return Err("Choose replacement media compatible with this clip's track".into());
+        }
+        if clip.asset_id == asset_id {
+            return Ok(());
+        }
+        if !std::path::Path::new(&replacement.file_path).is_file() {
+            return Err("The replacement file is missing".into());
+        }
+        let source_duration_ms = if replacement.is_image() {
+            None
+        } else {
+            Some(replacement.duration_ms.filter(|duration| *duration > 0)
+                .ok_or("Replacement duration is unavailable")?)
+        };
+        let source_start_ms = if replacement.is_image() || current.is_image() {
+            0
+        } else {
+            clip.trim_start_ms
+        };
+        let command = ReplaceClipSourceCommand {
+            clip_id: clip_id.into(),
+            asset_id: asset_id.into(),
+            source_duration_ms,
+            source_start_ms,
+            previous: None,
+        };
+        let project = self.project.as_mut().ok_or("No project open")?;
+        self.command_history.execute(Box::new(command), project.timeline_mut())?;
+        Ok(())
+    }
+
+    /// Slide the selected source interval without changing the timeline interval.
+    pub fn slip_clip(&mut self, clip_id: &str, source_start_ms: u64) -> Result<(), String> {
+        let project = self.project.as_ref().ok_or("No project open")?;
+        let (track, clip) = project.timeline().find_clip(clip_id).ok_or("Clip not found")?;
+        if !matches!(track.track_type, TrackType::Video | TrackType::Audio) {
+            return Err("Source slip requires a video or audio clip".into());
+        }
+        let source = project.find_media_asset(&clip.asset_id).ok_or("Source media is unavailable")?;
+        if !matches!(source.media_type, MediaType::Video | MediaType::Audio) {
+            return Err("Source slip requires timed media".into());
+        }
+        let source_duration_ms = source.duration_ms.filter(|duration| *duration > 0)
+            .ok_or("Source duration is unavailable")?;
+        self.edit_clip(clip_id, ClipEditOperation::Slip { source_start_ms, source_duration_ms }).map(|_| ())
+    }
+
+    pub fn roll_cut(&mut self, request: RollCutRequest) -> Result<(), String> {
+        let project = self.project.as_mut().ok_or("No project open")?;
+        let command = RollCutCommand::new(
+            request.left_id, request.right_id, request.expected_cut_ms, request.new_cut_ms,
+        );
+        self.command_history.execute(Box::new(command), project.timeline_mut())?;
+        Ok(())
+    }
+
+    pub fn slide_clip(&mut self, request: SlideClipRequest) -> Result<(), String> {
+        let project = self.project.as_mut().ok_or("No project open")?;
+        let command = SlideClipCommand::new(
+            request.left_id, request.clip_id, request.right_id,
+            request.expected_start_ms, request.expected_duration_ms, request.new_start_ms,
+        );
+        self.command_history.execute(Box::new(command), project.timeline_mut())?;
+        Ok(())
+    }
+
     /// Split a clip at the given timestamp
     pub fn split_clip(
         &mut self,
@@ -408,22 +611,61 @@ impl EditorsProEngine {
     ) -> Result<(ClipInfo, ClipInfo), String> {
         let project = self.project.as_mut().ok_or("No project open")?;
         let command = SplitClipCommand::new(clip_id.to_string(), time_ms);
-        self.command_history
+        let result = self.command_history
             .execute(Box::new(command), project.timeline_mut())?;
 
-        // Get the resulting clips
-        let clips = project.timeline().get_clips_at_time(time_ms);
-        let results: Vec<ClipInfo> = clips
-            .iter()
-            .filter(|(_, c)| c.start_ms == time_ms || c.end_ms() > time_ms)
-            .map(|(track, clip)| ClipInfo::from_clip(clip, &track.id))
-            .collect();
+        let [left_id, right_id] = result.affected_clip_ids.as_slice() else {
+            return Err("Split did not produce two clip IDs".into());
+        };
+        let clip_info = |id: &str| {
+            project.timeline().find_clip(id)
+                .map(|(track, clip)| ClipInfo::from_clip(clip, &track.id))
+                .ok_or_else(|| format!("Split result {id} is missing"))
+        };
+        Ok((clip_info(left_id)?, clip_info(right_id)?))
+    }
 
-        if results.len() >= 2 {
-            Ok((results[0].clone(), results[1].clone()))
-        } else {
-            Err("Split did not produce two clips".to_string())
+    /// Apply the reviewed boundaries to one unchanged clip in a single history entry.
+    pub fn split_clip_batch(&mut self, request: SplitClipBatchRequest) -> Result<Vec<ClipInfo>, String> {
+        if !(2..=8).contains(&request.times_ms.len()) {
+            return Err("Review two to eight cuts for a batch split".into());
         }
+        self.apply_reviewed_clip_edit(request, None)
+    }
+
+    pub fn edit_clip_range(&mut self, request: ClipRangeEditRequest) -> Result<Vec<ClipInfo>, String> {
+        self.apply_reviewed_clip_edit(request.clip, Some((request.keep_start_ms, request.keep_end_ms)))
+    }
+
+    fn apply_reviewed_clip_edit(
+        &mut self,
+        request: SplitClipBatchRequest,
+        keep: Option<(u64, u64)>,
+    ) -> Result<Vec<ClipInfo>, String> {
+        let project = self.project.as_mut().ok_or("No project open")?;
+        let (track, clip) = project.timeline().find_clip(&request.clip_id)
+            .ok_or("The reviewed clip is no longer available")?;
+        if project.id != request.project_id || track.id != request.track_id
+            || clip.asset_id != request.asset_id
+            || clip.start_ms != request.start_ms || clip.duration_ms != request.duration_ms
+            || clip.trim_start_ms != request.trim_start_ms || clip.trim_end_ms != request.trim_end_ms
+            || clip.speed() != request.speed
+        {
+            return Err("The clip changed. Review the cuts again.".into());
+        }
+        if !matches!(track.track_type, TrackType::Video | TrackType::Audio) {
+            return Err("Choose a video or audio clip for a batch split".into());
+        }
+        let command = match keep {
+            Some((start, end)) => SplitClipCommand::within_range(request.clip_id, start, end, request.times_ms),
+            None => SplitClipCommand::at_times(request.clip_id, request.times_ms),
+        };
+        let result = self.command_history.execute(Box::new(command), project.timeline_mut())?;
+        result.affected_clip_ids.iter().map(|id| {
+            project.timeline().find_clip(id)
+                .map(|(track, clip)| ClipInfo::from_clip(clip, &track.id))
+                .ok_or_else(|| format!("Split result {id} is missing"))
+        }).collect()
     }
 
     /// Move a clip to a new position
@@ -472,23 +714,41 @@ impl EditorsProEngine {
                 .filter(|track| track.visible && track.track_type == TrackType::Video)
                 .collect();
             tracks.sort_by_key(|track| std::cmp::Reverse(track.order_index));
+            let request = |clip: &Clip, sample_time: u64| -> Result<VideoFrameRequest, EngineError> {
+                let asset = project.find_media_asset(&clip.asset_id).ok_or_else(||
+                    EngineError::DecoderError(format!("Missing media for clip {}", clip.id)))?;
+                Ok(VideoFrameRequest {
+                    clip: clip.clone(),
+                    path: asset.file_path.clone(),
+                    media_type: asset.media_type,
+                    time_ms: sample_time,
+                })
+            };
             let mut requests = Vec::new();
             for track in tracks {
+                if let Some((outgoing, incoming, transition, progress)) = track.transition_at(time_ms) {
+                    let from = request(outgoing, time_ms.min(outgoing.end_ms() - 1))?;
+                    let to = request(incoming, time_ms.max(incoming.start_ms))?;
+                    requests.push((from, Some((to, transition.clone(), progress))));
+                    continue;
+                }
                 for clip in &track.clips {
-                    if !clip.contains_time(time_ms) { continue; }
-                    let asset = project.find_media_asset(&clip.asset_id).ok_or_else(||
-                        EngineError::DecoderError(format!("Missing media for clip {}", clip.id)))?;
-                    requests.push((clip.clone(), asset.file_path.clone(), asset.media_type));
+                    if clip.contains_time(time_ms) {
+                        requests.push((request(clip, time_ms)?, None));
+                    }
                 }
             }
             requests
         };
 
         let mut layers = Vec::with_capacity(frame_requests.len());
-        for (clip, file_path, media_type) in frame_requests {
-            let decoded = self.decode_asset_frame(&clip, &file_path, media_type, time_ms)
-                .map_err(EngineError::DecoderError)?;
-            layers.push((clip.id, decoded));
+        for (primary, blend) in frame_requests {
+            let layer = self.decode_video_layer(primary)?;
+            layers.push(if let Some((incoming, transition, progress)) = blend {
+                layer.transition_to(self.decode_video_layer(incoming)?, &transition, progress)
+            } else {
+                layer
+            });
         }
 
         // Compose the frame with all layers
@@ -498,7 +758,7 @@ impl EditorsProEngine {
             .ok_or_else(|| EngineError::InvalidState("No project open".to_string()))?;
         let mut composed = self
             .renderer
-            .compose_video_layers(project.timeline(), time_ms, layers);
+            .compose_canvas_layers(project.timeline(), time_ms, layers);
 
         // Phase F.5: apply the active LUT if one is set.
         if let Some(lut) = &self.active_lut {
@@ -511,6 +771,16 @@ impl EditorsProEngine {
         }
 
         Ok(composed)
+    }
+
+    fn decode_video_layer(&mut self, request: VideoFrameRequest) -> Result<CompositedLayer, EngineError> {
+        let decoded = self.decode_asset_frame(
+            &request.clip,
+            &request.path,
+            request.media_type,
+            request.time_ms,
+        ).map_err(EngineError::DecoderError)?;
+        Ok(self.renderer.prepare_video_layer(&request.clip, request.time_ms, decoded))
     }
 
     fn decode_asset_frame(
@@ -617,41 +887,55 @@ impl EditorsProEngine {
         // ── Pre-flight checks ──────────────────────────────────────
         progress_callback(ExportProgress::preparing());
 
-        // Check storage space
-        let estimated_size = settings.estimated_file_size(duration_ms);
-        if let Err(e) = check_storage_space(output_path, estimated_size) {
-            return Err(format!("Storage check failed: {}", e));
-        }
+        let destination = std::path::Path::new(output_path);
+        let file_name = destination.file_name().ok_or("Invalid export file path")?;
+        let parent = destination
+            .parent()
+            .filter(|path| !path.as_os_str().is_empty())
+            .unwrap_or_else(|| std::path::Path::new("."));
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("Failed to create output directory: {e}"))?;
 
-        // Ensure output directory exists
-        if let Some(parent) = std::path::Path::new(output_path).parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| format!("Failed to create output directory: {}", e))?;
-        }
+        let estimated_size = settings.estimated_file_size(duration_ms);
+        let storage_path = parent.join(file_name);
+        check_storage_space(&storage_path.to_string_lossy(), estimated_size)
+            .map_err(|e| format!("Storage check failed: {e}"))?;
+
+        // Keep the muxer's filename extension and publish on the same filesystem.
+        let staging_prefix = format!(".editors-pro-export-{}-", std::process::id());
+        let staging_dir = tempfile::Builder::new()
+            .prefix(&staging_prefix)
+            .rand_bytes(8)
+            .tempdir_in(parent)
+            .map_err(|e| format!("Failed to stage export: {e}"))?;
+        let staged_path = staging_dir.path().join(file_name);
+        let staged_output = staged_path.to_str().ok_or("Invalid staging path")?;
 
         // ── Encoding ───────────────────────────────────────────────
         self.export_canceled
             .store(false, std::sync::atomic::Ordering::Relaxed);
+        let is_canceled = |engine: &Self| {
+            engine
+                .export_canceled
+                .load(std::sync::atomic::Ordering::Relaxed)
+                || (report_global_status
+                    && EXTERNAL_EXPORT_CANCEL_REQUESTED.load(std::sync::atomic::Ordering::Acquire))
+        };
 
         let mut encoder = MuxedEncoder::new(&settings)?;
-        encoder.open(output_path)?;
+        encoder.open(staged_output)?;
 
         let start_time = std::time::Instant::now();
         let mut audio_time_ms = 0;
 
         for frame_num in 0..total_frames {
             // Check for cancellation
-            if self
-                .export_canceled
-                .load(std::sync::atomic::Ordering::Relaxed)
-                || (report_global_status && EXTERNAL_EXPORT_CANCEL_REQUESTED.load(std::sync::atomic::Ordering::Acquire))
-            {
+            if is_canceled(self) {
                 log::info!(
                     "Export canceled by user at frame {}/{}",
                     frame_num,
                     total_frames
                 );
-                encoder.cancel();
                 return Err("Export canceled".to_string());
             }
 
@@ -670,7 +954,6 @@ impl EditorsProEngine {
 
             // Encode the frame
             if let Err(e) = encoder.encode_video_frame(&resized.data, frame_num as i64) {
-                encoder.cancel();
                 return Err(format!("Encoding error at frame {}: {}", frame_num, e));
             }
 
@@ -688,7 +971,6 @@ impl EditorsProEngine {
                     )
                     .and_then(|mixed| encoder.encode_audio_samples(&mixed.samples));
                 if let Err(error) = audio_result {
-                    encoder.cancel();
                     return Err(format!(
                         "Audio encoding failed at {}ms: {}",
                         audio_time_ms, error
@@ -710,7 +992,16 @@ impl EditorsProEngine {
         // ── Finalize ───────────────────────────────────────────────
         progress_callback(ExportProgress::finalizing());
 
-        let result = encoder.finish(duration_ms)?;
+        if is_canceled(self) {
+            return Err("Export canceled".to_string());
+        }
+        let mut result = encoder.finish(duration_ms)?;
+        if is_canceled(self) {
+            return Err("Export canceled".to_string());
+        }
+        std::fs::rename(&staged_path, destination)
+            .map_err(|e| format!("Failed to publish export: {e}"))?;
+        result.output_path = output_path.to_owned();
 
         progress_callback(ExportProgress::complete());
 
@@ -1152,70 +1443,50 @@ impl EditorsProEngine {
         Ok(())
     }
 
-    /// Add a transition between two clips
-    ///
-    /// `transition_type` must be one of: "Cut", "Fade", "Dissolve",
-    /// "WipeLeft", "WipeRight", "WipeUp", "WipeDown", "SlideLeft",
-    /// "SlideRight", "ZoomIn", "ZoomOut", "Spin"
+    /// Add a rendered transition between adjacent clips on one video track.
     pub fn add_transition(
         &mut self,
         clip_id: &str,
         transition_type: &str,
         duration_ms: u64,
-        direction: &str, // "in" or "out"
+        direction: &str,
+    ) -> Result<TransitionInfo, String> {
+        self.add_transition_with_easing(clip_id, transition_type, duration_ms, direction, TransitionEasing::Auto)
+    }
+
+    pub fn add_transition_with_easing(
+        &mut self,
+        clip_id: &str,
+        transition_type: &str,
+        duration_ms: u64,
+        direction: &str,
+        easing: TransitionEasing,
     ) -> Result<TransitionInfo, String> {
         let project = self.project.as_mut().ok_or("No project open")?;
+        let kind = TransitionType::from_str_lossy(transition_type)
+            .filter(TransitionType::is_rendered_on_timeline)
+            .ok_or_else(|| format!("Transition is not available: {transition_type}"))?;
 
-        let tt = crate::effects::transitions::TransitionType::from_str_lossy(transition_type)
-            .ok_or_else(|| format!("Unknown transition type: {}", transition_type))?;
-
-        // Find the neighboring clip for the transition
-        let (_, clip) = project
-            .timeline()
-            .find_clip(clip_id)
-            .ok_or_else(|| format!("Clip {} not found", clip_id))?;
-
-        let neighbor_id = if direction == "in" {
-            // Find the clip that ends before this clip starts
-            project
-                .timeline()
-                .tracks
-                .iter()
-                .flat_map(|t| t.clips.iter())
-                .filter(|c| c.end_ms() <= clip.start_ms)
-                .max_by_key(|c| c.end_ms())
-                .map(|c| c.id.clone())
-                .unwrap_or_default()
-        } else {
-            // Find the clip that starts after this clip ends
-            project
-                .timeline()
-                .tracks
-                .iter()
-                .flat_map(|t| t.clips.iter())
-                .filter(|c| c.start_ms >= clip.end_ms())
-                .min_by_key(|c| c.start_ms)
-                .map(|c| c.id.clone())
-                .unwrap_or_default()
-        };
-
-        let transition = crate::effects::Transition::new(tt, duration_ms, clip_id, &neighbor_id);
+        let (track, _) = project.timeline().find_clip(clip_id)
+            .ok_or_else(|| format!("Clip {clip_id} not found"))?;
+        let (outgoing, incoming) = track.transition_boundary(clip_id, direction)
+            .ok_or("Choose two touching clips on the same video track")?;
+        if track.locked || outgoing.is_edit_locked() || incoming.is_edit_locked() {
+            return Err("Unlock both clips and their track to edit the transition".into());
+        }
+        let mut transition = Transition::new(kind, duration_ms, &outgoing.id, &incoming.id);
+        transition.easing = easing;
+        transition.duration_ms = transition.duration_ms
+            .min(outgoing.effective_duration())
+            .min(incoming.effective_duration());
+        if transition.duration_ms < 2 {
+            return Err("The clips are too short for a transition".into());
+        }
         let info = TransitionInfo::from_transition(&transition);
-
-        let command = if direction == "in" {
-            AddTransitionCommand::new_in(clip_id.to_string(), transition)
-        } else {
-            AddTransitionCommand::new_out(clip_id.to_string(), transition)
-        };
-        self.command_history
-            .execute(Box::new(command), project.timeline_mut())?;
-
-        log::info!(
-            "Added {} transition to clip {} ({})",
-            transition_type,
-            clip_id,
-            direction
+        let command = SetTransitionBoundary::new(
+            outgoing.id.clone(), incoming.id.clone(), Some(transition),
         );
+        self.command_history.execute(Box::new(command), project.timeline_mut())?;
         Ok(info)
     }
 
@@ -1234,25 +1505,34 @@ impl EditorsProEngine {
     /// Remove a transition from a clip
     pub fn remove_transition(&mut self, clip_id: &str, direction: &str) -> Result<(), String> {
         let project = self.project.as_mut().ok_or("No project open")?;
-        let clip = project
-            .timeline_mut()
-            .find_clip_mut(clip_id)
-            .ok_or_else(|| format!("Clip {} not found", clip_id))?;
-
-        if direction == "in" {
-            clip.transition_in = None;
-        } else {
-            clip.transition_out = None;
+        let (track, clip) = project.timeline().find_clip(clip_id)
+            .ok_or_else(|| format!("Clip {clip_id} not found"))?;
+        if track.locked || clip.is_edit_locked() {
+            return Err("Unlock the clip and its track to edit the transition".into());
         }
-
-        log::info!("Removed {} transition from clip {}", direction, clip_id);
+        if let Some((outgoing, incoming)) = track.transition_boundary(clip_id, direction) {
+            if outgoing.is_edit_locked() || incoming.is_edit_locked() {
+                return Err("Unlock both clips to edit the transition".into());
+            }
+            let command = SetTransitionBoundary::new(outgoing.id.clone(), incoming.id.clone(), None);
+            self.command_history.execute(Box::new(command), project.timeline_mut())?;
+        } else {
+            // Permit removal of an old saved transition whose boundary no longer exists.
+            let clip = project.timeline_mut().find_clip_mut(clip_id).ok_or("Clip not found")?;
+            match direction {
+                "in" => clip.transition_in = None,
+                "out" => clip.transition_out = None,
+                _ => return Err("Transition direction must be in or out".into()),
+            }
+        }
         Ok(())
     }
 
     /// Get the available transition types
     pub fn get_transition_catalog(&self) -> Vec<TransitionTypeInfo> {
-        crate::effects::transitions::TransitionType::all_transitions()
+        TransitionType::all_transitions()
             .iter()
+            .filter(|kind| kind.is_rendered_on_timeline())
             .map(|tt| TransitionTypeInfo {
                 name: tt.display_name().to_string(),
                 icon: tt.icon().to_string(),
@@ -1391,48 +1671,71 @@ impl EditorsProEngine {
         Ok(())
     }
 
+    /// Change clip gain and mute without affecting picture or sibling clips.
+    pub fn set_clip_audio(
+        &mut self,
+        clip_id: &str,
+        volume: Option<f32>,
+        muted: Option<bool>,
+    ) -> Result<(), String> {
+        if volume.is_some_and(|value| !(0.0..=2.0).contains(&value)) {
+            return Err("Clip audio volume must be between 0% and 200%".into());
+        }
+        let project = self.project.as_mut().ok_or("No project open")?;
+        let (track, clip) = project.timeline().find_clip(clip_id).ok_or("Clip not found")?;
+        if track.locked || clip.is_edit_locked() {
+            return Err("Unlock the clip and its track to edit clip audio".into());
+        }
+        let asset = project.find_media_asset(&clip.asset_id).ok_or("Clip media is unavailable")?;
+        if !matches!(
+            (track.track_type, asset.media_type),
+            (TrackType::Audio, MediaType::Audio | MediaType::Video)
+                | (TrackType::Video, MediaType::Video)
+        ) {
+            return Err("Select a video or audio clip".into());
+        }
+        let before = (clip.volume, clip.muted);
+        let after = (volume.unwrap_or(clip.volume), muted.unwrap_or(clip.muted));
+        if before != after {
+            let command = ClipAudioCommand { clip_id: clip_id.into(), before, after };
+            self.command_history.execute(Box::new(command), project.timeline_mut())?;
+        }
+        Ok(())
+    }
+
     /// Decode audio samples from a media asset
     ///
     /// Returns the decoded audio as interleaved f32 samples at the
     /// project's sample rate (44100Hz stereo by default). Results
     /// are cached for quick access.
     pub fn get_audio_samples(&mut self, asset_id: &str) -> Result<AudioBuffer, String> {
-        // Check cache first
-        if let Some(cached) = self.audio_cache.get(asset_id).cloned() {
-            return Ok(cached);
-        }
+        self.cached_audio_samples(asset_id).cloned()
+    }
 
-        // Find the asset's file path
-        let file_path = {
+    fn cached_audio_samples(&mut self, asset_id: &str) -> Result<&AudioBuffer, String> {
+        if !self.audio_cache.contains_key(asset_id) {
             let project = self.project.as_ref().ok_or("No project open")?;
             let asset = project
                 .find_media_asset(asset_id)
-                .ok_or_else(|| format!("Asset {} not found", asset_id))?;
-            asset.file_path.clone()
-        };
+                .ok_or_else(|| format!("Asset {asset_id} not found"))?;
+            if asset.is_image() {
+                return Err("Still images have no audio stream".to_string());
+            }
 
-        // Open and decode the audio
-        self.audio_decoder.open(&file_path)?;
-        let project = self.project.as_ref().ok_or("No project open")?;
-        let sample_rate = project.settings.sample_rate;
+            self.audio_decoder.open(&asset.file_path)?;
+            let decoded = self.audio_decoder.decode_all(project.settings.sample_rate, 2);
+            self.audio_decoder.close();
+            let audio: AudioBuffer = decoded?.into();
+            log::info!(
+                "Decoded audio for asset {}: {} samples ({}ms)",
+                asset_id,
+                audio.samples.len(),
+                audio.duration_ms
+            );
+            self.audio_cache.insert(asset_id.to_string(), audio);
+        }
 
-        let decoded = self.audio_decoder.decode_all(sample_rate, 2)?;
-        self.audio_decoder.close();
-
-        // Convert DecodedAudio → AudioBuffer via the From impl
-        let audio: AudioBuffer = decoded.into();
-
-        // Cache the result
-        self.audio_cache.insert(asset_id.to_string(), audio.clone());
-
-        log::info!(
-            "Decoded audio for asset {}: {} samples ({}ms)",
-            asset_id,
-            audio.samples.len(),
-            audio.duration_ms
-        );
-
-        Ok(audio)
+        self.audio_cache.get(asset_id).ok_or_else(|| format!("Asset {asset_id} has no cached audio"))
     }
 
     /// Get audio samples for a specific time range
@@ -1442,8 +1745,8 @@ impl EditorsProEngine {
         start_ms: u64,
         duration_ms: u64,
     ) -> Result<Vec<f32>, String> {
-        let audio = self.get_audio_samples(asset_id)?;
-        let segment = audio.segment(start_ms, start_ms + duration_ms);
+        let audio = self.cached_audio_samples(asset_id)?;
+        let segment = audio.segment(start_ms, start_ms.saturating_add(duration_ms));
         Ok(segment.samples)
     }
 
@@ -1469,115 +1772,55 @@ impl EditorsProEngine {
         if channels != 2 {
             return Err("Timeline audio export currently requires stereo output".to_string());
         }
-        let (audio_clips_data, video_clips_data, ducking_configs, _project_sample_rate) = {
+        let end_ms = start_ms.checked_add(duration_ms).ok_or("Invalid audio mix range")?;
+        let clips = {
             let project = self.project.as_ref().ok_or("No project open")?;
-
-            let mut a_clips = Vec::new();
-            for track in project.timeline().tracks_of_type(TrackType::Audio) {
-                if !track.visible {
+            let mut clips = Vec::new();
+            for track in &project.timeline().tracks {
+                if !matches!(track.track_type, TrackType::Audio | TrackType::Video)
+                    || (track.track_type == TrackType::Audio && !track.visible)
+                {
                     continue;
                 }
                 for clip in &track.clips {
-                    if clip.start_ms >= start_ms + duration_ms || clip.end_ms() <= start_ms {
+                    if clip.start_ms >= end_ms || clip.end_ms() <= start_ms {
                         continue;
                     }
-                    a_clips.push((track.id.clone(), track.volume, track.visible, clip.clone()));
-                }
-            }
-
-            let mut v_clips = Vec::new();
-            for track in project.timeline().tracks_of_type(TrackType::Video) {
-                for clip in &track.clips {
-                    if clip.start_ms >= start_ms + duration_ms || clip.end_ms() <= start_ms {
+                    if track.track_type == TrackType::Video
+                        && project.find_media_asset(&clip.asset_id).is_some_and(|asset| asset.is_image())
+                    {
                         continue;
                     }
-                    v_clips.push((track.id.clone(), track.volume, track.visible, clip.clone()));
+                    clips.push((
+                        track.id.clone(),
+                        track.volume,
+                        track.visible,
+                        track.track_type == TrackType::Audio,
+                        clip.clone(),
+                    ));
                 }
             }
-
-            (
-                a_clips,
-                v_clips,
-                self.ducking_configs.clone(),
-                project.settings.sample_rate,
-            )
+            clips
         };
 
-        let mut sources: Vec<TrackAudioSource> = Vec::new();
-
-        for (track_id, track_volume, track_visible, clip) in audio_clips_data {
-            let clip_start = clip.start_ms;
-            let clip_end = clip.end_ms();
-
-            // Calculate the actual time range we need from this clip
-            let overlap_start = clip_start.max(start_ms);
-            let overlap_end = clip_end.min(start_ms + duration_ms);
-            let overlap_duration = overlap_end - overlap_start;
-
-            // Get the source audio. Note: get_audio_samples borrows self mutably,
-            // which is why we cloned audio_clips_data earlier and finished the
-            // immutable borrow of self.project.
-            let audio = self.get_audio_samples(&clip.asset_id)?;
-
-            // Calculate the offset within the source
-            let source_start = clip.trim_start_ms + (overlap_start - clip_start);
-            let segment = audio.segment(source_start, source_start + overlap_duration);
-
-            // Phase F.4: pull per-track mixer state (pan, solo, EQ)
-            let track_state = self.track_mixer_state.get(&track_id);
-            let pan = track_state.map(|s| s.pan).unwrap_or(0.0);
-            let solo = track_state.map(|s| s.solo).unwrap_or(false);
-            let eq_settings = self.track_eq_settings.get(&track_id).cloned();
-
-            sources.push(TrackAudioSource {
-                buffer: segment,
-                volume: track_volume,
-                offset_ms: overlap_start - start_ms,
-                envelope: VolumeEnvelope::default(),
-                muted: !track_visible,
-                pan,
-                solo,
-                eq_settings,
-            });
-        }
-
-        for (track_id, track_volume, track_visible, clip) in video_clips_data {
-            let clip_start = clip.start_ms;
-            let clip_end = clip.end_ms();
-
-            let overlap_start = clip_start.max(start_ms);
-            let overlap_end = clip_end.min(start_ms + duration_ms);
-            let overlap_duration = overlap_end - overlap_start;
-
-            // Video clips may have embedded audio
-            if let Ok(audio) = self.get_audio_samples(&clip.asset_id) {
-                let source_start = clip.trim_start_ms + (overlap_start - clip_start);
-                let segment = audio.segment(source_start, source_start + overlap_duration);
-
-                // Phase F.4: pull per-track mixer state for video tracks too
-                let track_state = self.track_mixer_state.get(&track_id);
-                let pan = track_state.map(|s| s.pan).unwrap_or(0.0);
-                let solo = track_state.map(|s| s.solo).unwrap_or(false);
-                let eq_settings = self.track_eq_settings.get(&track_id).cloned();
-
-                sources.push(TrackAudioSource {
-                    buffer: segment,
-                    volume: track_volume,
-                    offset_ms: overlap_start - start_ms,
-                    envelope: VolumeEnvelope::default(),
-                    muted: !track_visible,
-                    pan,
-                    solo,
-                    eq_settings,
-                });
+        let mixer = AudioMixer::new(sample_rate, channels);
+        let mut source_tracks = Vec::new();
+        let mut sources = Vec::new();
+        for (track_id, volume, visible, is_audio, clip) in clips {
+            match self.timeline_audio_source(&track_id, volume, visible, &clip, start_ms, end_ms) {
+                Ok(mut source) => {
+                    if source.buffer.sample_rate != sample_rate {
+                        source.buffer = mixer.resample(&source.buffer, sample_rate);
+                    }
+                    sources.push(source);
+                    source_tracks.push(track_id);
+                }
+                Err(error) if is_audio => return Err(error),
+                Err(_) => {} // A video clip can have no embedded audio.
             }
         }
 
-        // Mix all sources
-        let mixer = AudioMixer::new(sample_rate, channels);
-        for source in &mut sources {
-            source.buffer = mixer.resample(&source.buffer, sample_rate);
-        }
+        self.duck_background_audio(start_ms, end_ms, sample_rate, &source_tracks, &mut sources)?;
         let mixed = if sources.is_empty() {
             AudioBuffer::new(sample_rate, channels, duration_ms)
         } else {
@@ -1599,43 +1842,124 @@ impl EditorsProEngine {
                 self.analyze_samples_loudness(&mixed.samples, mixed.sample_rate, mixed.channels);
         }
 
-        // Apply ducking if configured
-        for (track_id, config) in &ducking_configs {
-            if config.enabled {
-                // Find the trigger track and its clips while project is borrowed.
-                // We clone the clips info so we can drop the project borrow before
-                // calling get_audio_samples.
-                let trigger_clips = {
-                    let project = self.project.as_ref().ok_or("No project open")?;
-                    project
-                        .timeline()
-                        .tracks
-                        .iter()
-                        .find(|t| &t.id == track_id)
-                        .map(|t| t.clips.clone())
-                };
+        Ok(mixed)
+    }
 
-                if let Some(trigger_clips) = trigger_clips {
-                    for clip in trigger_clips {
-                        let clip_start = clip.start_ms;
-                        let clip_end = clip.end_ms();
-                        if clip_start >= start_ms + duration_ms || clip_end <= start_ms {
-                            continue;
-                        }
-                        if let Ok(trigger_audio) = self.get_audio_samples(&clip.asset_id) {
-                            let source_start =
-                                clip.trim_start_ms + (clip_start.max(start_ms) - clip_start);
-                            let segment =
-                                trigger_audio.segment(source_start, source_start + duration_ms);
-                            let mut mixed_mut = mixed.clone();
-                            crate::audio::ducking::apply_ducking(&mut mixed_mut, &segment, config);
-                        }
+    fn timeline_audio_source(
+        &mut self,
+        track_id: &str,
+        volume: f32,
+        visible: bool,
+        clip: &Clip,
+        start_ms: u64,
+        end_ms: u64,
+    ) -> Result<TrackAudioSource, String> {
+        let overlap_start = start_ms.max(clip.start_ms);
+        let overlap_end = end_ms.min(clip.end_ms());
+        let volume = volume * clip.volume;
+        let muted = !visible || clip.muted;
+        let buffer = if muted || volume <= 0.0 {
+            AudioBuffer::new(44_100, 2, 0)
+        } else {
+            let source_start = clip.trim_start_ms + (overlap_start - clip.start_ms);
+            let audio = self.cached_audio_samples(&clip.asset_id)?;
+            audio.segment(source_start, source_start + (overlap_end - overlap_start))
+        };
+        let track_state = self.track_mixer_state.get(track_id);
+        Ok(TrackAudioSource {
+            buffer,
+            volume,
+            offset_ms: overlap_start - start_ms,
+            envelope: VolumeEnvelope::default(),
+            muted,
+            pan: track_state.map_or(0.0, |state| state.pan),
+            solo: track_state.is_some_and(|state| state.solo),
+            eq_settings: self.track_eq_settings.get(track_id).cloned(),
+        })
+    }
+
+    fn duck_background_audio(
+        &mut self,
+        start_ms: u64,
+        end_ms: u64,
+        sample_rate: u32,
+        track_ids: &[String],
+        sources: &mut [TrackAudioSource],
+    ) -> Result<(), String> {
+        let is_trigger = |id: &str| self.ducking_configs.get(id).is_some_and(|config| config.enabled);
+        let any_soloed = sources.iter().any(|source| source.solo);
+        if !self.ducking_configs.values().any(|config| config.enabled)
+            || !track_ids.iter().any(|id| !is_trigger(id))
+        {
+            return Ok(());
+        }
+
+        let configs: Vec<_> = self.ducking_configs.iter()
+            .filter(|(_, config)| config.enabled)
+            .map(|(id, config)| (id.clone(), config.clone()))
+            .collect();
+        let mixer = AudioMixer::new(sample_rate, 2);
+        let frame_at = |ms: u64| (u128::from(ms) * u128::from(sample_rate) / 1000) as usize;
+        let mut gains = vec![1.0; frame_at(end_ms - start_ms)];
+        for (id, config) in configs {
+            if any_soloed && !self.track_mixer_state.get(&id).is_some_and(|state| state.solo) {
+                continue;
+            }
+
+            // Align each analysis window to project time and include enough
+            // history for attack and release after a seek or export chunk.
+            let window = config.window_ms.clamp(1, 1000);
+            let history = config.attack_ms.min(5000) + config.release_ms.min(5000) + window;
+            let analysis_start = start_ms.saturating_sub(history) / window * window;
+            let analysis_end = end_ms.saturating_add(window - 1) / window * window;
+            let (volume, clips) = {
+                let project = self.project.as_ref().ok_or("No project open")?;
+                let Some(track) = project.timeline().find_track(&id) else { continue };
+                if !track.visible || track.volume <= 0.0 {
+                    continue;
+                }
+                let clips: Vec<_> = track.clips.iter()
+                    .filter(|clip| clip.start_ms < analysis_end && clip.end_ms() > analysis_start)
+                    .filter(|clip| !project.find_media_asset(&clip.asset_id).is_some_and(|asset| asset.is_image()))
+                    .cloned()
+                    .collect();
+                (track.volume, clips)
+            };
+
+            let mut trigger_sources = Vec::new();
+            for clip in &clips {
+                if let Ok(mut source) = self.timeline_audio_source(
+                    &id, volume, true, clip, analysis_start, analysis_end,
+                ) {
+                    if source.buffer.sample_rate != sample_rate {
+                        source.buffer = mixer.resample(&source.buffer, sample_rate);
                     }
+                    trigger_sources.push(source);
+                }
+            }
+            if trigger_sources.is_empty() {
+                continue;
+            }
+            let trigger = mixer.mix_sources(&trigger_sources, analysis_end - analysis_start);
+            crate::audio::ducking::merge_ducking_gain(
+                &mut gains, &trigger, start_ms - analysis_start, &config,
+            );
+        }
+
+        for (id, source) in track_ids.iter().zip(sources) {
+            if self.ducking_configs.get(id).is_some_and(|config| config.enabled) {
+                continue;
+            }
+            let offset = frame_at(source.offset_ms);
+            for (frame, gain) in source.buffer.samples.chunks_exact_mut(2)
+                .zip(gains.iter().skip(offset))
+            {
+                for sample in frame {
+                    *sample *= gain;
                 }
             }
         }
-
-        Ok(mixed)
+        Ok(())
     }
 
     /// Get waveform data for an audio asset
@@ -1644,7 +1968,7 @@ impl EditorsProEngine {
     /// controls how many data points are returned (typically matches
     /// the pixel width of the waveform display).
     pub fn get_waveform(&mut self, asset_id: &str, num_bins: u32) -> Result<WaveformData, String> {
-        let audio = self.get_audio_samples(asset_id)?;
+        let audio = self.cached_audio_samples(asset_id)?;
         let waveform =
             WaveformData::from_samples(&audio.samples, audio.sample_rate, audio.channels, num_bins);
         Ok(waveform)
@@ -1662,7 +1986,9 @@ impl EditorsProEngine {
     ) -> Result<(), String> {
         let project = self.project.as_ref().ok_or("No project open")?;
 
-        // Verify track exists
+        if !duck_level.is_finite() {
+            return Err("Ducking level must be finite".into());
+        }
         project
             .timeline()
             .find_track(&track_id)
@@ -1716,6 +2042,8 @@ impl EditorsProEngine {
                         trim_end_ms: c.trim_end_ms,
                         speed: c.speed(),
                         opacity: c.opacity,
+                        volume: c.volume,
+                        muted: c.muted,
                         properties: c.properties.clone(),
                         effects: c.effects.iter().map(EffectInfo::from_effect).collect(),
                         transition_in: c
@@ -1733,6 +2061,7 @@ impl EditorsProEngine {
                     id: t.id.clone(),
                     name: t.name.clone(),
                     track_type: format!("{}", t.track_type),
+                    is_overlay: t.is_overlay,
                     clips,
                     locked: t.locked,
                     visible: t.visible,
@@ -2426,6 +2755,8 @@ pub struct TrackInfo {
     pub id: String,
     pub name: String,
     pub track_type: String,
+    #[serde(default)]
+    pub is_overlay: bool,
     pub clip_count: usize,
     pub locked: bool,
     pub visible: bool,
@@ -2438,6 +2769,7 @@ impl TrackInfo {
             id: track.id.clone(),
             name: track.name.clone(),
             track_type: format!("{}", track.track_type),
+            is_overlay: track.is_overlay,
             clip_count: track.clips.len(),
             locked: track.locked,
             visible: track.visible,
@@ -2488,6 +2820,50 @@ impl ClipInfo {
     }
 }
 
+/// Snapshot submitted with an approved SmartEdit split batch.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SplitClipBatchRequest {
+    pub project_id: String,
+    pub track_id: String,
+    pub clip_id: String,
+    pub asset_id: String,
+    pub start_ms: u64,
+    pub duration_ms: u64,
+    pub trim_start_ms: u64,
+    pub trim_end_ms: u64,
+    pub speed: f32,
+    pub times_ms: Vec<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RollCutRequest {
+    pub left_id: String,
+    pub right_id: String,
+    pub expected_cut_ms: u64,
+    pub new_cut_ms: u64,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SlideClipRequest {
+    pub left_id: String,
+    pub clip_id: String,
+    pub right_id: String,
+    pub expected_start_ms: u64,
+    pub expected_duration_ms: u64,
+    pub new_start_ms: u64,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClipRangeEditRequest {
+    pub clip: SplitClipBatchRequest,
+    pub keep_start_ms: u64,
+    pub keep_end_ms: u64,
+}
+
 /// Full timeline state DTO for Flutter synchronization
 ///
 /// This DTO carries the complete timeline state (all tracks and clips)
@@ -2505,6 +2881,8 @@ pub struct TrackStateDto {
     pub id: String,
     pub name: String,
     pub track_type: String,
+    #[serde(default)]
+    pub is_overlay: bool,
     pub clips: Vec<ClipStateDto>,
     pub locked: bool,
     pub visible: bool,
@@ -2522,6 +2900,8 @@ pub struct ClipStateDto {
     pub trim_end_ms: u64,
     pub speed: f32,
     pub opacity: f32,
+    pub volume: f32,
+    pub muted: bool,
     #[serde(default)]
     pub properties: std::collections::HashMap<String, serde_json::Value>,
     pub effects: Vec<EffectInfo>,
@@ -2599,6 +2979,8 @@ pub struct TransitionInfo {
     pub id: String,
     pub transition_type: String,
     pub duration_ms: u64,
+    #[serde(default)]
+    pub easing: TransitionEasing,
     pub from_clip_id: String,
     pub to_clip_id: String,
 }
@@ -2609,6 +2991,7 @@ impl TransitionInfo {
             id: transition.id.clone(),
             transition_type: format!("{:?}", transition.transition_type),
             duration_ms: transition.duration_ms,
+            easing: transition.easing,
             from_clip_id: transition.from_clip_id.clone(),
             to_clip_id: transition.to_clip_id.clone(),
         }

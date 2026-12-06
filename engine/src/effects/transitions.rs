@@ -75,6 +75,26 @@ impl TransitionType {
         }
     }
 
+    pub fn is_rendered_on_timeline(&self) -> bool {
+        matches!(self, Self::Fade | Self::Dissolve | Self::WipeLeft | Self::WipeRight
+            | Self::WipeUp | Self::WipeDown | Self::SlideLeft | Self::SlideRight)
+    }
+
+    pub(crate) fn wipe_region(self, width: usize, height: usize, amount: f32)
+        -> Option<(std::ops::Range<usize>, std::ops::Range<usize>)>
+    {
+        let amount = amount.clamp(0.0, 1.0);
+        let columns = (width as f32 * amount).round() as usize;
+        let rows = (height as f32 * amount).round() as usize;
+        match self {
+            Self::WipeLeft => Some((0..columns, 0..height)),
+            Self::WipeRight => Some((width - columns..width, 0..height)),
+            Self::WipeUp => Some((0..width, 0..rows)),
+            Self::WipeDown => Some((0..width, height - rows..height)),
+            _ => None,
+        }
+    }
+
     pub fn all_transitions() -> Vec<TransitionType> {
         vec![
             TransitionType::Cut,
@@ -94,7 +114,7 @@ impl TransitionType {
 
     /// Parse from a string (case-insensitive)
     pub fn from_str_lossy(s: &str) -> Option<Self> {
-        match s.to_lowercase().as_str() {
+        match s.to_lowercase().replace(' ', "_").as_str() {
             "cut" => Some(TransitionType::Cut),
             "fade" => Some(TransitionType::Fade),
             "dissolve" => Some(TransitionType::Dissolve),
@@ -112,12 +132,26 @@ impl TransitionType {
     }
 }
 
+/// A transition can keep its original timing curve or use an explicit curve.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TransitionEasing {
+    #[default]
+    Auto,
+    Linear,
+    EaseIn,
+    EaseOut,
+    EaseInOut,
+}
+
 /// A transition between two clips
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Transition {
     pub id: String,
     pub transition_type: TransitionType,
     pub duration_ms: u64,
+    #[serde(default)]
+    pub easing: TransitionEasing,
     pub from_clip_id: String,
     pub to_clip_id: String,
 }
@@ -127,6 +161,7 @@ impl Transition {
         Self {
             id: uuid::Uuid::new_v4().to_string(),
             transition_type,
+            easing: TransitionEasing::Auto,
             duration_ms: if duration_ms == 0 { transition_type.default_duration_ms() } else { duration_ms },
             from_clip_id: from_clip_id.to_string(),
             to_clip_id: to_clip_id.to_string(),
@@ -142,6 +177,14 @@ impl Transition {
     /// Returns a value between 0.0 (fully from_clip) and 1.0 (fully to_clip)
     pub fn blend_at_progress(&self, progress: f32) -> f32 {
         let p = progress.clamp(0.0, 1.0);
+        use crate::timeline::speed_curve::EasingType;
+        match self.easing {
+            TransitionEasing::Auto => {}
+            TransitionEasing::Linear => return p,
+            TransitionEasing::EaseIn => return EasingType::EaseIn.apply(p),
+            TransitionEasing::EaseOut => return EasingType::EaseOut.apply(p),
+            TransitionEasing::EaseInOut => return EasingType::EaseInOut.apply(p),
+        }
         match self.transition_type {
             TransitionType::Cut => {
                 // Instant cut at 50% progress
@@ -213,51 +256,18 @@ impl Transition {
                 result
             }
 
-            TransitionType::WipeLeft => {
-                let split_x = (blend * width as f32) as u32;
-                let mut result = vec![0u8; total_pixels * 4];
-                result.par_chunks_exact_mut(4).enumerate().for_each(|(i, pixel)| {
-                    let x = i as u32 % width;
-                    let idx = i * 4;
-                    let src = if x < split_x { to_frame } else { from_frame };
-                    pixel.copy_from_slice(&src[idx..idx + 4]);
-                });
-                result
-            }
-
-            TransitionType::WipeRight => {
-                let split_x = ((1.0 - blend) * width as f32) as u32;
-                let mut result = vec![0u8; total_pixels * 4];
-                result.par_chunks_exact_mut(4).enumerate().for_each(|(i, pixel)| {
-                    let x = i as u32 % width;
-                    let idx = i * 4;
-                    let src = if x >= split_x { to_frame } else { from_frame };
-                    pixel.copy_from_slice(&src[idx..idx + 4]);
-                });
-                result
-            }
-
-            TransitionType::WipeUp => {
-                let split_y = (blend * height as f32) as u32;
-                let mut result = vec![0u8; total_pixels * 4];
-                result.par_chunks_exact_mut(4).enumerate().for_each(|(i, pixel)| {
-                    let y = (i as u32) / width;
-                    let idx = i * 4;
-                    let src = if y < split_y { to_frame } else { from_frame };
-                    pixel.copy_from_slice(&src[idx..idx + 4]);
-                });
-                result
-            }
-
-            TransitionType::WipeDown => {
-                let split_y = ((1.0 - blend) * height as f32) as u32;
-                let mut result = vec![0u8; total_pixels * 4];
-                result.par_chunks_exact_mut(4).enumerate().for_each(|(i, pixel)| {
-                    let y = (i as u32) / width;
-                    let idx = i * 4;
-                    let src = if y >= split_y { to_frame } else { from_frame };
-                    pixel.copy_from_slice(&src[idx..idx + 4]);
-                });
+            TransitionType::WipeLeft | TransitionType::WipeRight
+            | TransitionType::WipeUp | TransitionType::WipeDown => {
+                if total_pixels == 0 { return Vec::new(); }
+                let width = width as usize;
+                let (columns, rows) = self.transition_type
+                    .wipe_region(width, height as usize, blend).unwrap();
+                let mut result = from_frame.to_vec();
+                let stride = width * 4;
+                for row in rows {
+                    let range = row * stride + columns.start * 4..row * stride + columns.end * 4;
+                    result[range.clone()].copy_from_slice(&to_frame[range]);
+                }
                 result
             }
 

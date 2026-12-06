@@ -1,0 +1,1159 @@
+import 'dart:async';
+import 'dart:typed_data';
+
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:go_router/go_router.dart';
+
+import '../../../core/theme/app_theme.dart';
+import '../../editor/widgets/mobile_clip_tools.dart' show MobileEditAction;
+import '../data/openai_photo_suggestions.dart';
+import '../data/photo_edit_plan.dart';
+import '../data/photo_look_store.dart';
+import '../data/photo_project_repository.dart';
+import '../data/photo_recipe.dart';
+import '../data/photo_render_service.dart';
+
+class PhotoEditorScreen extends ConsumerStatefulWidget {
+  const PhotoEditorScreen({required this.id, super.key});
+
+  final String id;
+
+  @override
+  ConsumerState<PhotoEditorScreen> createState() => _PhotoEditorScreenState();
+}
+
+class _PhotoEditorScreenState extends ConsumerState<PhotoEditorScreen> {
+  late Future<PhotoProject> _project =
+      ref.read(photoProjectsProvider).open(widget.id);
+
+  @override
+  Widget build(BuildContext context) {
+    return FutureBuilder<PhotoProject>(
+      future: _project,
+      builder: (context, snapshot) {
+        final project = snapshot.data;
+        if (project != null) return _PhotoWorkspace(project: project);
+        return Scaffold(
+          appBar: AppBar(title: const Text('PhotoLab')),
+          body: Center(
+            child: snapshot.hasError
+                ? TextButton(
+                    child: const Text('Retry opening photo project'),
+                    onPressed: () => setState(() => _project =
+                        ref.read(photoProjectsProvider).open(widget.id)),
+                  )
+                : const CircularProgressIndicator(),
+          ),
+        );
+      },
+    );
+  }
+}
+
+enum _PhotoPanel { adjust, presets, masks, crop, retouch, suggest }
+
+class _PhotoWorkspace extends ConsumerStatefulWidget {
+  const _PhotoWorkspace({required this.project});
+
+  final PhotoProject project;
+
+  @override
+  ConsumerState<_PhotoWorkspace> createState() => _PhotoWorkspaceState();
+}
+
+class _PhotoWorkspaceState extends ConsumerState<_PhotoWorkspace> {
+  late PhotoRecipe _recipe = widget.project.recipe;
+  late PhotoRecipe _saved = widget.project.recipe;
+  final _undo = <PhotoRecipe>[];
+  final _redo = <PhotoRecipe>[];
+  _PhotoPanel _panel = _PhotoPanel.adjust;
+  int _maskSelection = 0;
+  Offset? _cloneSource;
+  double _cloneRadius = 0.025;
+
+  int get _activeMaskIndex => _recipe.masks.isEmpty
+      ? 0
+      : _maskSelection.clamp(0, _recipe.masks.length - 1);
+  PhotoMask? get _activeMask =>
+      _recipe.masks.isEmpty ? null : _recipe.masks[_activeMaskIndex];
+  PhotoRecipe? _sliderStart;
+  Timer? _previewTimer;
+  int _revision = 0;
+  bool _rendering = false;
+  bool _compare = false;
+  bool _busy = false;
+  Uint8List? _preview;
+  Uint8List? _original;
+  String? _previewError;
+  String? _status;
+  final _request = TextEditingController();
+  PhotoEditPlan? _proposal;
+  Uint8List? _proposalPreview;
+  String? _suggestionError;
+
+  @override
+  void initState() {
+    super.initState();
+    _requestPreview();
+  }
+
+  @override
+  void dispose() {
+    _previewTimer?.cancel();
+    _request.dispose();
+    super.dispose();
+  }
+
+  void _requestPreview() {
+    _revision++;
+    _previewTimer?.cancel();
+    _previewTimer = Timer(const Duration(milliseconds: 100), _renderPreview);
+  }
+
+  Future<void> _renderPreview() async {
+    if (_rendering || !mounted) return;
+    final revision = _revision;
+    final original = _compare;
+    final proposal = original ? null : _proposal;
+    final recipe =
+        original ? const PhotoRecipe() : proposal?.apply(_recipe) ?? _recipe;
+    if (original && _original != null) return;
+    _rendering = true;
+    try {
+      final pixels =
+          await ref.read(photoRendererProvider).preview(widget.project, recipe);
+      if (!mounted) return;
+      if (original) _original = pixels;
+      if (revision == _revision) {
+        setState(() {
+          if (proposal != null) {
+            _proposalPreview = pixels;
+          } else if (!original) {
+            _preview = pixels;
+          }
+          _previewError = null;
+        });
+      }
+    } catch (_) {
+      if (mounted && revision == _revision) {
+        setState(() => _previewError = 'Could not render the photo preview');
+      }
+    } finally {
+      _rendering = false;
+      if (mounted && revision != _revision) unawaited(_renderPreview());
+    }
+  }
+
+  void _remember(PhotoRecipe recipe) {
+    _undo.add(recipe);
+    if (_undo.length > 50) _undo.removeAt(0);
+    _redo.clear();
+  }
+
+  void _edit(PhotoRecipe recipe, {bool remember = true}) {
+    if (_busy || !recipe.isValid) return;
+    setState(() {
+      if (remember) _remember(_recipe);
+      _recipe = recipe;
+      _compare = false;
+      _previewError = null;
+      _status = null;
+      _proposal = null;
+      _proposalPreview = null;
+    });
+    _requestPreview();
+  }
+
+  void _history({required bool undo}) {
+    final from = undo ? _undo : _redo;
+    final to = undo ? _redo : _undo;
+    if (_busy || from.isEmpty) return;
+    to.add(_recipe);
+    _edit(from.removeLast(), remember: false);
+  }
+
+  Future<bool> _save({bool notify = true}) async {
+    if (_busy) return false;
+    if (_recipe == _saved) return true;
+    setState(() => _busy = true);
+    try {
+      await ref.read(photoProjectsProvider).save(widget.project.id, _recipe);
+      _saved = _recipe;
+      if (notify && mounted) _message('Photo project saved');
+      return true;
+    } catch (_) {
+      if (mounted)
+        _message(
+            'Could not save the photo project. Your edits are still open.');
+      return false;
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  Future<void> _leave() async {
+    if (!await _save(notify: false) || !mounted) return;
+    if (context.canPop()) {
+      context.pop();
+    } else {
+      context.go('/photo-lab');
+    }
+  }
+
+  Future<void> _export(PhotoExportFormat format) async {
+    if (!await _save(notify: false) || !mounted) return;
+    setState(() => _busy = true);
+    try {
+      final (width, height) = await ref.read(photoRendererProvider).export(
+            widget.project,
+            _recipe,
+            format,
+          );
+      if (mounted)
+        _message('Saved ${format.label} to Gallery · $width × $height');
+    } catch (_) {
+      if (mounted) _message('Could not save the image to Gallery.');
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  void _message(String message) => setState(() => _status = message);
+
+  Future<void> _suggest({bool cloud = false}) async {
+    final request = _request.text.trim();
+    if (request.isEmpty || _busy) return;
+    FocusScope.of(context).unfocus();
+    setState(() {
+      _busy = cloud;
+      _proposal = null;
+      _proposalPreview = null;
+      _compare = false;
+      _previewError = null;
+      _suggestionError = null;
+    });
+    try {
+      final plan = cloud
+          ? await ref
+              .read(openAiPhotoSuggestionsProvider)
+              .propose(request, _recipe)
+          : PhotoEditPlan.local(request, _recipe);
+      if (!mounted) return;
+      setState(() {
+        _proposal = plan;
+        _suggestionError = plan == null
+            ? 'Try brighter, warmer, cooler, or less saturation.'
+            : null;
+      });
+    } on PhotoSuggestionException catch (error) {
+      if (mounted) setState(() => _suggestionError = error.message);
+    } catch (_) {
+      if (mounted)
+        setState(() => _suggestionError = 'Could not get photo suggestions.');
+    } finally {
+      if (mounted) {
+        setState(() => _busy = false);
+        _requestPreview();
+      }
+    }
+  }
+
+  Future<void> _openAiSettings() async {
+    await context.push('/photo-ai-settings');
+    if (mounted) ref.invalidate(openAiPhotoModelProvider);
+  }
+
+  void _cancelSuggestion() {
+    setState(() {
+      _proposal = null;
+      _proposalPreview = null;
+      _previewError = null;
+    });
+    _requestPreview();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return PopScope(
+      canPop: false,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop) unawaited(_leave());
+      },
+      child: Scaffold(
+        appBar: AppBar(
+          automaticallyImplyLeading: false,
+          leading: IconButton(
+            tooltip: 'Back to PhotoLab',
+            onPressed: _busy ? null : _leave,
+            icon: const Icon(Icons.arrow_back),
+          ),
+          title: Text(widget.project.name,
+              maxLines: 1, overflow: TextOverflow.ellipsis),
+          actions: [
+            IconButton(
+              tooltip: 'Save photo project',
+              onPressed: _busy || _recipe == _saved ? null : _save,
+              icon: const Icon(Icons.save_outlined),
+            ),
+            PopupMenuButton<PhotoExportFormat>(
+              tooltip: 'Export photo',
+              enabled: !_busy && _proposal == null,
+              icon: const Icon(Icons.ios_share_outlined),
+              onSelected: _export,
+              itemBuilder: (_) => [
+                for (final format in PhotoExportFormat.values)
+                  PopupMenuItem(
+                      value: format,
+                      child: Text('Save ${format.label} to Gallery')),
+              ],
+            ),
+          ],
+        ),
+        body: SafeArea(
+          child: LayoutBuilder(builder: (context, constraints) {
+            final sideBySide = constraints.maxWidth >= 650 &&
+                (constraints.maxHeight < 540 || constraints.maxWidth > 900);
+            final preview = _buildPreview(context);
+            final controls = _buildControls(context);
+            if (sideBySide) {
+              return Row(children: [
+                Expanded(flex: 3, child: preview),
+                const VerticalDivider(width: 1),
+                Expanded(flex: 2, child: controls),
+              ]);
+            }
+            return Column(children: [
+              Expanded(flex: 5, child: preview),
+              const Divider(height: 1),
+              Expanded(flex: 3, child: controls),
+            ]);
+          }),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildPreview(BuildContext context) {
+    final pixels = _compare ? _original : _proposalPreview ?? _preview;
+    final activeMask =
+        _panel == _PhotoPanel.masks && !_compare ? _activeMask : null;
+    final retouch = _panel == _PhotoPanel.retouch && !_compare;
+    return ColoredBox(
+      color: Colors.black,
+      child: Column(
+        children: [
+          Expanded(
+            child: Center(
+              child: pixels != null
+                  ? retouch
+                      ? _positionedPreview(
+                          pixels, _cloneSource, _placeCloneSpot,
+                          radius: _cloneRadius)
+                      : activeMask != null
+                          ? _positionedPreview(
+                              pixels,
+                              Offset(activeMask.centerX, activeMask.centerY),
+                              (point) => _edit(_replaceActiveMask(
+                                  activeMask.copyWith(
+                                      centerX: point.dx, centerY: point.dy))))
+                          : InteractiveViewer(
+                              child: Image.memory(
+                                pixels,
+                                fit: BoxFit.contain,
+                                gaplessPlayback: true,
+                                semanticLabel: _compare
+                                    ? 'Original photo'
+                                    : _proposalPreview != null
+                                        ? 'Proposed photo edit'
+                                        : 'Edited photo',
+                              ),
+                            )
+                  : _previewError != null
+                      ? TextButton(
+                          onPressed: _requestPreview,
+                          child: Text(_previewError!))
+                      : const CircularProgressIndicator(),
+            ),
+          ),
+          if (_busy ||
+              (_proposal != null &&
+                  _proposalPreview == null &&
+                  _previewError == null))
+            const LinearProgressIndicator(),
+          if (_proposal != null && _previewError != null)
+            TextButton(onPressed: _requestPreview, child: Text(_previewError!)),
+          if (_status case final message?)
+            Material(
+              color: AppTheme.surfaceVariant,
+              child: SizedBox(
+                width: double.infinity,
+                child: Padding(
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+                  child: Semantics(
+                    liveRegion: true,
+                    child: Text(
+                      message,
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: Theme.of(context).textTheme.labelMedium,
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          Material(
+            color: AppTheme.surface,
+            child: Row(
+              children: [
+                IconButton(
+                  tooltip: 'Undo photo edit',
+                  onPressed: _undo.isEmpty || _busy
+                      ? null
+                      : () => _history(undo: true),
+                  icon: const Icon(Icons.undo),
+                ),
+                IconButton(
+                  tooltip: 'Redo photo edit',
+                  onPressed: _redo.isEmpty || _busy
+                      ? null
+                      : () => _history(undo: false),
+                  icon: const Icon(Icons.redo),
+                ),
+                Expanded(
+                  child: Align(
+                    alignment: Alignment.centerRight,
+                    child: TextButton(
+                      onPressed: () {
+                        setState(() {
+                          _compare = !_compare;
+                          _previewError = null;
+                        });
+                        _requestPreview();
+                      },
+                      child: Text(
+                        _compare ? 'Edited' : 'Original',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _positionedPreview(
+      Uint8List pixels, Offset? sourcePin, ValueChanged<Offset> onPoint,
+      {double? radius}) {
+    final crop = _recipe.crop;
+    final cropped = Size(
+        widget.project.width * crop.width, widget.project.height * crop.height);
+    final turned = _recipe.quarterTurns.isOdd
+        ? Size(cropped.height, cropped.width)
+        : cropped;
+    final u = ((sourcePin?.dx ?? 0) - crop.left) / crop.width;
+    final v = ((sourcePin?.dy ?? 0) - crop.top) / crop.height;
+    final (x, y) = switch (_recipe.quarterTurns) {
+      1 => (1 - v, u),
+      2 => (1 - u, 1 - v),
+      3 => (v, 1 - u),
+      _ => (u, v),
+    };
+    final pin = Offset(
+      _recipe.flipHorizontal ? 1 - x : x,
+      _recipe.flipVertical ? 1 - y : y,
+    );
+
+    return LayoutBuilder(builder: (context, constraints) {
+      final size =
+          applyBoxFit(BoxFit.contain, turned, constraints.biggest).destination;
+      if (size.isEmpty) return const SizedBox.shrink();
+      final photoShortEdge = widget.project.width < widget.project.height
+          ? widget.project.width
+          : widget.project.height;
+      final markerRadius = radius == null
+          ? 10.0
+          : radius * photoShortEdge * size.width / turned.width;
+      return InteractiveViewer(
+        child: Center(
+          child: GestureDetector(
+            onTapUp: _busy
+                ? null
+                : (details) {
+                    final point = details.localPosition;
+                    final x = (point.dx / size.width).clamp(0.0, 1.0);
+                    final y = (point.dy / size.height).clamp(0.0, 1.0);
+                    final u = _recipe.flipHorizontal ? 1 - x : x;
+                    final v = _recipe.flipVertical ? 1 - y : y;
+                    final (sourceX, sourceY) = switch (_recipe.quarterTurns) {
+                      1 => (v, 1 - u),
+                      2 => (1 - u, 1 - v),
+                      3 => (1 - v, u),
+                      _ => (u, v),
+                    };
+                    onPoint(Offset(
+                      (crop.left + sourceX * crop.width).clamp(0.0, 1.0),
+                      (crop.top + sourceY * crop.height).clamp(0.0, 1.0),
+                    ));
+                  },
+            child: SizedBox.fromSize(
+              size: size,
+              child: Stack(fit: StackFit.expand, children: [
+                Image.memory(pixels,
+                    fit: BoxFit.contain,
+                    gaplessPlayback: true,
+                    semanticLabel: 'Edited photo'),
+                if (sourcePin != null &&
+                    pin.dx >= 0 &&
+                    pin.dx <= 1 &&
+                    pin.dy >= 0 &&
+                    pin.dy <= 1)
+                  Positioned(
+                    left: size.width * pin.dx - markerRadius,
+                    top: size.height * pin.dy - markerRadius,
+                    child: IgnorePointer(
+                      child: radius == null
+                          ? const Icon(Icons.adjust,
+                              color: Colors.white,
+                              size: 20,
+                              shadows: [
+                                  Shadow(color: Colors.black, blurRadius: 4),
+                                ])
+                          : Container(
+                              width: markerRadius * 2,
+                              height: markerRadius * 2,
+                              decoration: BoxDecoration(
+                                shape: BoxShape.circle,
+                                border: Border.all(color: Colors.white),
+                              ),
+                            ),
+                    ),
+                  ),
+              ]),
+            ),
+          ),
+        ),
+      );
+    });
+  }
+
+  Widget _buildControls(BuildContext context) => Material(
+        color: AppTheme.surface,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            SizedBox(
+              height: 54,
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  for (final (panel, icon, label) in [
+                    (_PhotoPanel.adjust, Icons.tune, 'Adjust'),
+                    (_PhotoPanel.presets, Icons.palette_outlined, 'Presets'),
+                    (_PhotoPanel.masks, Icons.gradient, 'Masks'),
+                    (_PhotoPanel.crop, Icons.crop, 'Crop'),
+                    (_PhotoPanel.retouch, Icons.healing_outlined, 'Retouch'),
+                    (_PhotoPanel.suggest, Icons.auto_awesome, 'Suggest'),
+                  ])
+                    Expanded(
+                      child: Semantics(
+                        selected: _panel == panel,
+                        child: MobileEditAction(
+                          icon: icon,
+                          label: label,
+                          primary: _panel == panel,
+                          onPressed: () {
+                            final resumeEdit =
+                                panel == _PhotoPanel.retouch && _compare;
+                            setState(() {
+                              _panel = panel;
+                              _cloneSource = null;
+                              if (resumeEdit) _compare = false;
+                            });
+                            if (resumeEdit) _requestPreview();
+                          },
+                        ),
+                      ),
+                    ),
+                ],
+              ),
+            ),
+            const Divider(height: 1),
+            Expanded(
+              child: ListView(
+                key: ValueKey(_panel),
+                padding: const EdgeInsets.fromLTRB(12, 4, 12, 16),
+                children: switch (_panel) {
+                  _PhotoPanel.adjust => [
+                      _slider('Exposure', _recipe.exposure, -3, 3,
+                          (value) => _recipe.copyWith(exposure: value)),
+                      _slider('Contrast', _recipe.contrast, -1, 1,
+                          (value) => _recipe.copyWith(contrast: value)),
+                      _slider('Saturation', _recipe.saturation, -1, 1,
+                          (value) => _recipe.copyWith(saturation: value)),
+                      _slider('Warmth', _recipe.warmth, -1, 1,
+                          (value) => _recipe.copyWith(warmth: value)),
+                    ],
+                  _PhotoPanel.presets => _presetTools(),
+                  _PhotoPanel.masks => _maskTools(),
+                  _PhotoPanel.retouch => _retouchTools(),
+                  _PhotoPanel.suggest => _suggestionTools(),
+                  _PhotoPanel.crop => _cropTools(),
+                },
+              ),
+            ),
+            if (_panel == _PhotoPanel.suggest)
+              if (_proposal case final proposal?) _proposalActions(proposal),
+          ],
+        ),
+      );
+
+  void _placeCloneSpot(Offset point) {
+    if (_recipe.cloneSpots.length >= PhotoRecipe.maxCloneSpots) return;
+    final source = _cloneSource;
+    if (source == null) {
+      setState(() => _cloneSource = point);
+      return;
+    }
+    if ((source - point).distanceSquared < 0.000001) return;
+    _cloneSource = null;
+    _edit(_recipe.copyWith(cloneSpots: [
+      ..._recipe.cloneSpots,
+      PhotoCloneSpot(
+        sourceX: source.dx,
+        sourceY: source.dy,
+        targetX: point.dx,
+        targetY: point.dy,
+        radius: _cloneRadius,
+      ),
+    ]));
+  }
+
+  List<Widget> _retouchTools() {
+    final spots = _recipe.cloneSpots;
+    final full = spots.length >= PhotoRecipe.maxCloneSpots;
+    return [
+      Semantics(
+        liveRegion: true,
+        child: Text(full
+            ? 'Remove a clone spot to add another.'
+            : _cloneSource == null
+                ? 'Tap a clean area to sample from the original.'
+                : 'Tap the spot you want to cover.'),
+      ),
+      Row(
+        children: [
+          const Text('Radius'),
+          Expanded(
+            child: Slider(
+              value: _cloneRadius,
+              min: 0.005,
+              max: 0.06,
+              divisions: 22,
+              label: '${(_cloneRadius * 100).toStringAsFixed(1)}%',
+              semanticFormatterCallback: (value) =>
+                  '${(value * 100).toStringAsFixed(1)} percent of short edge',
+              onChanged: _busy || full
+                  ? null
+                  : (value) => setState(() => _cloneRadius = value),
+            ),
+          ),
+          if (_cloneSource != null)
+            IconButton(
+              onPressed:
+                  _busy ? null : () => setState(() => _cloneSource = null),
+              tooltip: 'Clear sample point',
+              icon: const Icon(Icons.close),
+            ),
+        ],
+      ),
+      for (var index = 0; index < spots.length; index++)
+        ListTile(
+          dense: true,
+          title: Text('Clone spot ${index + 1}'),
+          trailing: IconButton(
+            tooltip: 'Remove clone spot ${index + 1}',
+            onPressed: _busy
+                ? null
+                : () => _edit(_recipe.copyWith(
+                      cloneSpots: [...spots]..removeAt(index),
+                    )),
+            icon: const Icon(Icons.delete_outline),
+          ),
+        ),
+    ];
+  }
+
+  List<Widget> _maskTools() {
+    final mask = _activeMask;
+    final canAdd = !_busy && _recipe.masks.length < PhotoRecipe.maxMasks;
+    return [
+      Wrap(
+        spacing: 8,
+        children: [
+          for (final shape in PhotoMaskShape.values)
+            OutlinedButton(
+              onPressed: canAdd ? () => _addMask(shape) : null,
+              child: Text(
+                  shape == PhotoMaskShape.radial ? 'Add radial' : 'Add linear'),
+            ),
+        ],
+      ),
+      if (mask != null) ...[
+        Wrap(
+          spacing: 8,
+          children: [
+            for (final (index, layer) in _recipe.masks.indexed)
+              ChoiceChip(
+                label: Text(
+                    '${layer.shape == PhotoMaskShape.radial ? 'Radial' : 'Linear'} ${index + 1}'),
+                selected: index == _activeMaskIndex,
+                onSelected: _busy
+                    ? null
+                    : (selected) {
+                        if (selected) setState(() => _maskSelection = index);
+                      },
+              ),
+          ],
+        ),
+        const Padding(
+          padding: EdgeInsets.symmetric(vertical: 8),
+          child: Text('Tap the photo to move the selected mask.'),
+        ),
+        _slider('Mask exposure', mask.exposure, -3, 3,
+            (value) => _replaceActiveMask(mask.copyWith(exposure: value))),
+        _slider('Mask opacity', mask.opacity, 0, 1,
+            (value) => _replaceActiveMask(mask.copyWith(opacity: value))),
+        if (mask.shape == PhotoMaskShape.radial) ...[
+          _slider('Radius', mask.size, 0.05, 1,
+              (value) => _replaceActiveMask(mask.copyWith(size: value))),
+          _slider('Feather', mask.feather, 0, 1,
+              (value) => _replaceActiveMask(mask.copyWith(feather: value))),
+        ] else ...[
+          _slider('Gradient width', mask.size, 0.05, 1,
+              (value) => _replaceActiveMask(mask.copyWith(size: value))),
+          _slider('Gradient angle', mask.angle, -180, 180,
+              (value) => _replaceActiveMask(mask.copyWith(angle: value))),
+        ],
+        _slider('Original horizontal position', mask.centerX, 0, 1,
+            (value) => _replaceActiveMask(mask.copyWith(centerX: value))),
+        _slider('Original vertical position', mask.centerY, 0, 1,
+            (value) => _replaceActiveMask(mask.copyWith(centerY: value))),
+        TextButton(
+          onPressed: _busy
+              ? null
+              : () => _edit(_recipe.copyWith(
+                    masks: [..._recipe.masks]..removeAt(_activeMaskIndex),
+                  )),
+          child: const Text('Remove selected mask'),
+        ),
+      ],
+    ];
+  }
+
+  void _addMask(PhotoMaskShape shape) {
+    final crop = _recipe.crop;
+    _maskSelection = _recipe.masks.length;
+    _edit(_recipe.copyWith(masks: [
+      ..._recipe.masks,
+      PhotoMask(
+        shape: shape,
+        centerX: crop.left + crop.width / 2,
+        centerY: crop.top + crop.height / 2,
+      ),
+    ]));
+  }
+
+  PhotoRecipe _replaceActiveMask(PhotoMask mask) {
+    final masks = [..._recipe.masks];
+    masks[_activeMaskIndex] = mask;
+    return _recipe.copyWith(masks: masks);
+  }
+
+  List<Widget> _presetTools() => [
+        Padding(
+          padding: const EdgeInsets.symmetric(vertical: 8),
+          child: Text(
+            'Presets replace the current color adjustments.',
+            style: Theme.of(context).textTheme.bodySmall,
+          ),
+        ),
+        Wrap(
+          spacing: 8,
+          runSpacing: 4,
+          children: [
+            for (final look in PhotoLook.builtIn)
+              ChoiceChip(
+                label: Text(look.name),
+                selected: look.adjustments.values.entries
+                    .every((entry) => entry.key.read(_recipe) == entry.value),
+                onSelected: _busy
+                    ? null
+                    : (selected) {
+                        if (!selected) return;
+                        _edit(look.adjustments.apply(_recipe));
+                      },
+              ),
+          ],
+        ),
+        const Divider(),
+        ..._savedPresetTools(),
+      ];
+
+  List<Widget> _savedPresetTools() => [
+        Wrap(
+          spacing: 8,
+          children: [
+            OutlinedButton(
+              onPressed: _busy ? null : () => _addSavedPreset(importing: false),
+              child: const Text('Save current color'),
+            ),
+            OutlinedButton(
+              onPressed: _busy ? null : () => _addSavedPreset(importing: true),
+              child: const Text('Import preset'),
+            ),
+          ],
+        ),
+        ...ref.watch(savedPhotoLooksProvider).when(
+              loading: () => [const LinearProgressIndicator()],
+              error: (_, __) => [
+                TextButton(
+                  onPressed: () => ref.invalidate(savedPhotoLooksProvider),
+                  child: const Text('Retry saved presets'),
+                )
+              ],
+              data: (looks) => [
+                for (final look in looks)
+                  Material(
+                    color: Colors.transparent,
+                    child: ListTile(
+                      title: Text(look.name),
+                      onTap: _busy
+                          ? null
+                          : () => _edit(look.adjustments.apply(_recipe)),
+                      trailing: PopupMenuButton<String>(
+                        tooltip: 'Options for ${look.name}',
+                        enabled: !_busy,
+                        onSelected: (action) =>
+                            _manageSavedPreset(action, look),
+                        itemBuilder: (_) => const [
+                          PopupMenuItem(
+                              value: 'export',
+                              child: Text('Copy preset recipe')),
+                          PopupMenuItem(
+                              value: 'delete', child: Text('Delete preset')),
+                        ],
+                      ),
+                    ),
+                  ),
+              ],
+            ),
+      ];
+
+  Future<void> _addSavedPreset({required bool importing}) async {
+    var draft = '';
+    final value = await showDialog<String>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title:
+            Text(importing ? 'Import PhotoLab preset' : 'Save PhotoLab preset'),
+        content: SingleChildScrollView(
+          child: TextField(
+            autofocus: true,
+            minLines: importing ? 3 : 1,
+            maxLines: importing ? 6 : 1,
+            maxLength: importing ? 4096 : 64,
+            decoration: InputDecoration(
+                labelText: importing ? 'Paste preset recipe' : 'Preset name'),
+            onChanged: (value) => draft = value,
+          ),
+        ),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.pop(context),
+              child: const Text('Cancel')),
+          TextButton(
+            onPressed: () => Navigator.pop(context, draft.trim()),
+            child: Text(importing ? 'Import' : 'Save'),
+          ),
+        ],
+      ),
+    );
+    if (!mounted || value == null || _busy) return;
+    setState(() => _busy = true);
+    try {
+      final store = ref.read(photoLookStoreProvider);
+      if (importing) {
+        await store.importPreset(value);
+      } else {
+        await store.save(value, _recipe);
+      }
+      if (!mounted) return;
+      ref.invalidate(savedPhotoLooksProvider);
+      _message(importing ? 'Preset imported' : 'Preset saved');
+    } on FormatException catch (error) {
+      if (mounted) _message(error.message);
+    } catch (_) {
+      if (mounted) _message('Could not store the preset');
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  Future<void> _manageSavedPreset(String action, PhotoLook look) async {
+    try {
+      final store = ref.read(photoLookStoreProvider);
+      if (action == 'delete') {
+        await store.delete(look.id);
+        if (mounted) ref.invalidate(savedPhotoLooksProvider);
+      } else {
+        await Clipboard.setData(ClipboardData(text: store.exportPreset(look)));
+        if (mounted) _message('Preset recipe copied');
+      }
+    } catch (_) {
+      if (mounted)
+        _message(
+            'Could not ${action == 'delete' ? 'delete' : 'copy'} the preset');
+    }
+  }
+
+  List<Widget> _suggestionTools() {
+    final proposal = _proposal;
+    final model = ref.watch(openAiPhotoModelProvider).valueOrNull;
+    return [
+      TextField(
+        controller: _request,
+        maxLength: 200,
+        enabled: !_busy,
+        textInputAction: TextInputAction.done,
+        onSubmitted: (_) => _suggest(),
+        decoration: const InputDecoration(
+          labelText: 'Describe the photo change',
+          hintText: 'Make it brighter and warmer',
+        ),
+      ),
+      if (_suggestionError != null)
+        Text(_suggestionError!, style: Theme.of(context).textTheme.bodySmall),
+      if (proposal != null)
+        for (final change in proposal.values.entries)
+          ListTile(
+            contentPadding: EdgeInsets.zero,
+            title: Text(change.key.label),
+            subtitle: Text(
+              '${change.key.read(_recipe).toStringAsFixed(2)} to ${change.value.toStringAsFixed(2)}',
+            ),
+          ),
+      Wrap(
+        spacing: 8,
+        runSpacing: 8,
+        children: [
+          OutlinedButton(
+            onPressed: _busy ? null : _suggest,
+            child: const Text('Preview changes'),
+          ),
+          if (model != null)
+            OutlinedButton(
+              onPressed: _busy ? null : () => _suggest(cloud: true),
+              child: const Text('Preview with OpenAI'),
+            ),
+          TextButton(
+            onPressed: _busy ? null : _openAiSettings,
+            child: const Text('AI settings'),
+          ),
+        ],
+      ),
+    ];
+  }
+
+  Widget _proposalActions(PhotoEditPlan proposal) => Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+        child: Row(
+          children: [
+            Expanded(
+              child: TextButton(
+                onPressed: _cancelSuggestion,
+                child: const Text('Cancel',
+                    maxLines: 1, overflow: TextOverflow.ellipsis),
+              ),
+            ),
+            const SizedBox(width: 8),
+            Expanded(
+              child: Tooltip(
+                message: 'Apply changes',
+                child: FilledButton(
+                  onPressed: _busy || _proposalPreview == null
+                      ? null
+                      : () => _edit(proposal.apply(_recipe)),
+                  child: const Text('Apply',
+                      maxLines: 1, overflow: TextOverflow.ellipsis),
+                ),
+              ),
+            ),
+          ],
+        ),
+      );
+
+  List<Widget> _cropTools() {
+    final crop = _recipe.crop;
+    return [
+      Wrap(spacing: 6, children: [
+        for (final (label, ratio) in [
+          ('Original', null),
+          ('1:1', 1.0),
+          ('4:5', 0.8),
+          ('16:9', 16 / 9),
+          ('9:16', 9 / 16),
+        ])
+          OutlinedButton(
+            onPressed: _busy ? null : () => _chooseCrop(ratio),
+            child: Text(label),
+          ),
+      ]),
+      Row(children: [
+        IconButton(
+          icon: const Icon(Icons.rotate_right),
+          tooltip: 'Rotate 90° clockwise',
+          onPressed: _busy
+              ? null
+              : () => _edit(_recipe.copyWith(
+                    quarterTurns: (_recipe.quarterTurns + 1) % 4,
+                  )),
+        ),
+        IconButton(
+          icon: const Icon(Icons.flip),
+          tooltip: 'Flip horizontally',
+          isSelected: _recipe.flipHorizontal,
+          onPressed: _busy
+              ? null
+              : () => _edit(_recipe.copyWith(
+                    flipHorizontal: !_recipe.flipHorizontal,
+                  )),
+        ),
+        IconButton(
+          icon: const RotatedBox(quarterTurns: 1, child: Icon(Icons.flip)),
+          tooltip: 'Flip vertically',
+          isSelected: _recipe.flipVertical,
+          onPressed: _busy
+              ? null
+              : () => _edit(_recipe.copyWith(
+                    flipVertical: !_recipe.flipVertical,
+                  )),
+        ),
+      ]),
+      _slider(
+          'Crop width',
+          crop.width,
+          0.1,
+          1,
+          (value) => _recipe.copyWith(
+                  crop: PhotoCrop(
+                left: crop.left.clamp(0.0, 1 - value),
+                top: crop.top,
+                width: value,
+                height: crop.height,
+              ))),
+      _slider(
+          'Crop height',
+          crop.height,
+          0.1,
+          1,
+          (value) => _recipe.copyWith(
+                  crop: PhotoCrop(
+                left: crop.left,
+                top: crop.top.clamp(0.0, 1 - value),
+                width: crop.width,
+                height: value,
+              ))),
+      if (crop.width < 0.9999)
+        _slider(
+            'Horizontal position',
+            crop.left,
+            0,
+            1 - crop.width,
+            (value) => _recipe.copyWith(
+                    crop: PhotoCrop(
+                  left: value,
+                  top: crop.top,
+                  width: crop.width,
+                  height: crop.height,
+                ))),
+      if (crop.height < 0.9999)
+        _slider(
+            'Vertical position',
+            crop.top,
+            0,
+            1 - crop.height,
+            (value) => _recipe.copyWith(
+                    crop: PhotoCrop(
+                  left: crop.left,
+                  top: value,
+                  width: crop.width,
+                  height: crop.height,
+                ))),
+    ];
+  }
+
+  void _chooseCrop(double? ratio) {
+    if (ratio == null) {
+      _edit(_recipe.copyWith(crop: const PhotoCrop()));
+      return;
+    }
+    final sourceRatio = widget.project.width / widget.project.height;
+    final desired = _recipe.quarterTurns.isOdd ? 1 / ratio : ratio;
+    final width = (desired / sourceRatio).clamp(0.0, 1.0);
+    final height = (sourceRatio / desired).clamp(0.0, 1.0);
+    _edit(_recipe.copyWith(
+        crop: PhotoCrop(
+      left: (1 - width) / 2,
+      top: (1 - height) / 2,
+      width: width,
+      height: height,
+    )));
+  }
+
+  Widget _slider(
+    String name,
+    double value,
+    double min,
+    double max,
+    PhotoRecipe Function(double) recipe,
+  ) {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Row(children: [
+          Expanded(child: Text(name)),
+          Text(value.toStringAsFixed(2)),
+        ]),
+        Semantics(
+          label: name,
+          child: Slider(
+            value: value.clamp(min, max),
+            min: min,
+            max: max,
+            divisions: 120,
+            label: value.toStringAsFixed(2),
+            onChangeStart: _busy ? null : (_) => _sliderStart = _recipe,
+            onChanged:
+                _busy ? null : (value) => _edit(recipe(value), remember: false),
+            onChangeEnd: _busy
+                ? null
+                : (_) {
+                    final before = _sliderStart;
+                    _sliderStart = null;
+                    if (before != null && _recipe != before)
+                      setState(() => _remember(before));
+                  },
+          ),
+        ),
+      ],
+    );
+  }
+}

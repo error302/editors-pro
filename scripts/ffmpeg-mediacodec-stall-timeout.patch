@@ -1,0 +1,110 @@
+--- a/libavcodec/mediacodecenc.c
++++ b/libavcodec/mediacodecenc.c
+@@ -28,6 +28,7 @@
+ #include "libavutil/imgutils.h"
+ #include "libavutil/mem.h"
+ #include "libavutil/opt.h"
++#include "libavutil/time.h"
+ 
+ #include "avcodec.h"
+ #include "bsf.h"
+@@ -42,6 +43,7 @@
+ 
+ #define INPUT_DEQUEUE_TIMEOUT_US 8000
+ #define OUTPUT_DEQUEUE_TIMEOUT_US 8000
++#define CODEC_STALL_TIMEOUT_US 5000000
+ 
+ enum BitrateMode {
+     /* Constant quality mode */
+@@ -535,16 +537,27 @@
+         pts = av_rescale_q(frame->pts, avctx->time_base, AV_TIME_BASE_Q);
+     } else {
+         flags |= ff_AMediaCodec_getBufferFlagEndOfStream(codec);
++    }
++
++    if (ff_AMediaCodec_queueInputBuffer(codec, index, 0, input_size, pts, flags)) {
++        av_log(avctx, AV_LOG_ERROR, "MediaCodec rejected the input buffer\n");
++        return AVERROR_EXTERNAL;
++    }
++    if (!frame)
+         s->eof_sent = 1;
+-    }
+-
+-    ff_AMediaCodec_queueInputBuffer(codec, index, 0, input_size, pts, flags);
+     return 0;
++}
++
++static int mediacodec_stall(AVCodecContext *avctx)
++{
++    av_log(avctx, AV_LOG_ERROR, "MediaCodec made no encoding progress for five seconds\n");
++    return AVERROR(ETIMEDOUT);
+ }
+ 
+ static int mediacodec_encode(AVCodecContext *avctx, AVPacket *pkt)
+ {
+     MediaCodecEncContext *s = avctx->priv_data;
++    int64_t last_progress = av_gettime_relative();
+     int ret;
+ 
+     // Return on three case:
+@@ -552,6 +565,10 @@
+     // 2. Got a packet success
+     // 3. No AVFrame is available yet (don't return if get_frame return EOF)
+     while (1) {
++        int already_sent_eof = s->eof_sent;
++        if (av_gettime_relative() - last_progress >= CODEC_STALL_TIMEOUT_US)
++            return mediacodec_stall(avctx);
++
+         if (s->bsf) {
+             ret = av_bsf_receive_packet(s->bsf, pkt);
+             if (!ret)
+@@ -579,10 +596,13 @@
+         }
+ 
+         ret = mediacodec_send(avctx, s->frame->buf[0] ? s->frame : NULL);
+-        if (!ret)
++        if (!ret) {
++            if (!already_sent_eof)
++                last_progress = av_gettime_relative();
+             av_frame_unref(s->frame);
+-        else if (ret != AVERROR(EAGAIN))
++        } else if (ret != AVERROR(EAGAIN)) {
+             return ret;
++        }
+     }
+ 
+     return 0;
+@@ -591,6 +611,7 @@
+ static int mediacodec_send_dummy_frame(AVCodecContext *avctx)
+ {
+     MediaCodecEncContext *s = avctx->priv_data;
++    int64_t started = av_gettime_relative();
+     int ret;
+ 
+     s->frame->width = avctx->width;
+@@ -604,6 +625,8 @@
+ 
+     do {
+         ret = mediacodec_send(avctx, s->frame);
++        if (ret == AVERROR(EAGAIN) && av_gettime_relative() - started >= CODEC_STALL_TIMEOUT_US)
++            ret = mediacodec_stall(avctx);
+     } while (ret == AVERROR(EAGAIN));
+     av_frame_unref(s->frame);
+ 
+@@ -622,10 +645,16 @@
+ static int mediacodec_receive_dummy_pkt(AVCodecContext *avctx, AVPacket *pkt)
+ {
+     MediaCodecEncContext *s = avctx->priv_data;
++    int64_t started = av_gettime_relative();
+     int ret;
+ 
+     do {
+         ret = mediacodec_receive(avctx, pkt);
++        if (ret == AVERROR(EAGAIN)) {
++            if (av_gettime_relative() - started >= CODEC_STALL_TIMEOUT_US)
++                return mediacodec_stall(avctx);
++            av_usleep(1000);
++        }
+     } while (ret == AVERROR(EAGAIN));
+ 
+     if (ret < 0)

@@ -1,7 +1,11 @@
 import 'dart:async';
+import 'dart:io';
 
+import 'package:editors_pro/core/services/export_job_journal.dart';
+import 'package:editors_pro/core/services/export_service.dart';
 import 'package:editors_pro/features/export/providers/export_provider.dart';
 import 'package:editors_pro/src/rust/api/bridge_api.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
@@ -231,17 +235,103 @@ void main() {
   // ─── ExportNotifier ──────────────────────────────────────────────────
 
   group('ExportNotifier', () {
-    test('passes requested 120 fps through capability preflight and native export', () async {
+    test('only the current app-managed result can be discarded', () async {
+      final directory =
+          await Directory.systemTemp.createTemp('export-copy-test-');
+      addTearDown(() => directory.delete(recursive: true));
+      final journal = ExportJobJournal(exportsDirectory: () async => directory);
+      final custom = File('${directory.path}/export_500.mp4');
+
+      for (final requested in [null, custom.path]) {
+        final api = _FakeExportApi();
+        final notifier = ExportNotifier(engineApi: api, journal: journal);
+        addTearDown(notifier.dispose);
+        final export =
+            notifier.startExport(preset: '720p', outputPath: requested);
+        await api.dispatched.future.timeout(const Duration(seconds: 5));
+        final output = await File(api.outputPath!).writeAsString('rendered');
+        api.result.complete(BridgeExportResult(
+          success: true,
+          outputPath: output.path,
+          fileSizeHuman: '8 B',
+        ));
+        await export;
+        expect(
+            await notifier.discardLocalCopy('${directory.path}/export_501.mp4'),
+            isFalse);
+        expect(await notifier.discardLocalCopy(output.path), requested == null);
+        expect(await output.exists(), requested != null);
+        expect(notifier.state.isComplete, isTrue);
+        expect(notifier.state.localCopyRemoved, requested == null);
+        expect(notifier.state.outputPath,
+            requested == null ? isNull : output.path);
+      }
+    });
+
+    test('records a default export before dispatch and clears it on failure',
+        () async {
+      final directory =
+          await Directory.systemTemp.createTemp('export-dispatch-');
+      addTearDown(() => directory.delete(recursive: true));
+      final journal = ExportJobJournal(
+        exportsDirectory: () async => directory,
+        processId: 12,
+      );
+      final restarted = ExportJobJournal(
+        exportsDirectory: () async => directory,
+        processId: 13,
+      );
+      final api = _FakeExportApi();
+      final saveStarted = Completer<void>();
+      final saveResult = Completer<bool>();
+      final notifier = ExportNotifier(
+        engineApi: api,
+        journal: journal,
+        projectId: () => 'saved-project',
+        saveProject: () {
+          saveStarted.complete();
+          return saveResult.future;
+        },
+      );
+      addTearDown(notifier.dispose);
+      final export = notifier.startExport(preset: '720p', fps: 60);
+      await saveStarted.future.timeout(const Duration(seconds: 5));
+      expect(await restarted.readInterrupted(), isNull);
+      expect(api.events, isEmpty);
+      saveResult.complete(true);
+      await api.dispatched.future.timeout(const Duration(seconds: 5));
+
+      final pending = await restarted.readInterrupted();
+      expect(pending?.projectId, 'saved-project');
+      expect(pending?.preset, '720p');
+      expect(pending?.fps, 60);
+      api.result.complete(const BridgeExportResult(
+        success: false,
+        outputPath: '',
+        fileSizeHuman: '',
+        errorMessage: 'Encoding failed',
+      ));
+      await export;
+
+      expect(notifier.state.error, 'Encoding failed');
+      expect(await restarted.readInterrupted(), isNull);
+    });
+
+    test(
+        'passes requested 120 fps through capability preflight and native export',
+        () async {
       final api = _FakeExportApi();
       BridgeExportSettings? checked;
-      final notifier = ExportNotifier(engineApi: api, capabilityChecker: (settings) async {
-        checked = settings;
-        expect(api.events, isEmpty);
-      });
-      api.result.complete(const BridgeExportResult(success: true,
-          outputPath: '/tmp/120.mp4', fileSizeHuman: '1 MB'));
-      await notifier.startExport(preset: '720p', fps: 120,
-          outputPath: '/tmp/120.mp4');
+      final notifier = ExportNotifier(
+          engineApi: api,
+          capabilityChecker: (settings) async {
+            checked = settings;
+            expect(api.events, isEmpty);
+          });
+      api.result.complete(const BridgeExportResult(
+          success: true, outputPath: '/tmp/120.mp4', fileSizeHuman: '1 MB'));
+      await notifier.startExport(
+          preset: '720p', fps: 120, outputPath: '/tmp/120.mp4');
       expect(checked?.fps, 120);
       expect(api.settings?.fps, 120);
       expect(api.settings?.width, 1280);
@@ -249,28 +339,35 @@ void main() {
       notifier.dispose();
     });
 
-    test('unsupported 120 fps fails before native export preparation', () async {
+    test('unsupported 120 fps fails before native export preparation',
+        () async {
       final api = _FakeExportApi();
-      final notifier = ExportNotifier(engineApi: api, capabilityChecker: (_) async {
-        throw StateError('1080p at 120 fps is unsupported');
-      });
-      await notifier.startExport(preset: '1080p', fps: 120,
-          outputPath: '/tmp/120.mp4');
+      final notifier = ExportNotifier(
+          engineApi: api,
+          capabilityChecker: (_) async {
+            throw StateError('1080p at 120 fps is unsupported');
+          });
+      await notifier.startExport(
+          preset: '1080p', fps: 120, outputPath: '/tmp/120.mp4');
       expect(api.events, isEmpty);
       expect(notifier.state.error, contains('unsupported'));
       expect(notifier.state.isExporting, isFalse);
       notifier.dispose();
     });
 
-    test('canceling during capability preflight never starts native export', () async {
+    test('canceling during capability preflight never starts native export',
+        () async {
       final api = _FakeExportApi();
-      api.result.complete(const BridgeExportResult(success: false, outputPath: '',
-          fileSizeHuman: '', errorMessage: 'Export canceled'));
+      api.result.complete(const BridgeExportResult(
+          success: false,
+          outputPath: '',
+          fileSizeHuman: '',
+          errorMessage: 'Export canceled'));
       final checked = Completer<void>();
-      final notifier = ExportNotifier(engineApi: api,
-          capabilityChecker: (_) => checked.future);
-      final exporting = notifier.startExport(preset: '720p', fps: 120,
-          outputPath: '/tmp/120.mp4');
+      final notifier = ExportNotifier(
+          engineApi: api, capabilityChecker: (_) => checked.future);
+      final exporting = notifier.startExport(
+          preset: '720p', fps: 120, outputPath: '/tmp/120.mp4');
       await notifier.cancelExport();
       checked.complete();
       await Future<void>.delayed(Duration.zero);
@@ -284,15 +381,18 @@ void main() {
       for (final rate in [0.0, double.nan, double.infinity]) {
         final api = _FakeExportApi();
         final notifier = ExportNotifier(engineApi: api);
-        await notifier.startExport(preset: '720p', fps: rate,
-            outputPath: '/tmp/invalid.mp4');
+        await notifier.startExport(
+            preset: '720p', fps: rate, outputPath: '/tmp/invalid.mp4');
         expect(api.events, isEmpty);
         expect(notifier.state.hasError, isTrue);
         notifier.dispose();
       }
       final api = _FakeExportApi();
       final notifier = ExportNotifier(engineApi: api);
-      await notifier.startExport(preset: '720p', format: 'WebM', codec: 'VP9',
+      await notifier.startExport(
+          preset: '720p',
+          format: 'WebM',
+          codec: 'VP9',
           outputPath: '/tmp/invalid.webm');
       expect(api.events, isEmpty);
       expect(notifier.state.error, contains('WebM'));
@@ -322,6 +422,65 @@ void main() {
       expect(notifier.state.progress, equals(0));
       expect(notifier.state.outputPath, isNull);
       expect(notifier.state.fileSizeHuman, isNull);
+    });
+
+    test('reports an encoder failure and keeps retry and cancel distinct',
+        () async {
+      const channel = MethodChannel('com.editorspro/editors_pro/export');
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      final service = ExportForegroundService.instance;
+      final calls = <String>[];
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        calls.add(call.method);
+        return null;
+      });
+      service.androidPlatformOverride = true;
+      addTearDown(() async {
+        await service.cancel();
+        service.androidPlatformOverride = null;
+        messenger.setMockMethodCallHandler(channel, null);
+      });
+
+      final failingApi = _FakeExportApi();
+      final notifier = ExportNotifier(engineApi: failingApi);
+      addTearDown(notifier.dispose);
+      final firstExport = notifier.startExport(
+        preset: '720p',
+        outputPath: '/tmp/test-export.mp4',
+      );
+      await failingApi.dispatched.future;
+      const encoderError = 'The video encoder stopped responding.';
+      failingApi.result.complete(const BridgeExportResult(
+        success: false,
+        outputPath: '',
+        fileSizeHuman: '',
+        errorMessage: encoderError,
+      ));
+      await firstExport;
+      expect(notifier.state.error, encoderError);
+      expect(notifier.state.outputPath, isNull);
+      expect(service.isRunning, isFalse);
+      expect(calls, ['startExport', 'fail']);
+
+      final cancelingApi = _FakeExportApi();
+      final secondNotifier = ExportNotifier(engineApi: cancelingApi);
+      addTearDown(secondNotifier.dispose);
+      final secondExport = secondNotifier.startExport(
+        preset: '720p',
+        outputPath: '/tmp/test-export.mp4',
+      );
+      await cancelingApi.dispatched.future;
+      await secondNotifier.cancelExport();
+      cancelingApi.result.complete(const BridgeExportResult(
+        success: false,
+        outputPath: '',
+        fileSizeHuman: '',
+      ));
+      await secondExport;
+      expect(secondNotifier.state.error, 'Export canceled');
+      expect(service.isRunning, isFalse);
+      expect(calls, ['startExport', 'fail', 'startExport', 'cancel']);
     });
 
     test('prepares cancellation before an immediate cancel can arrive',
@@ -461,7 +620,9 @@ class _FakeExportApi extends EditorsProEngineApi {
 
   final events = <String>[];
   final result = Completer<BridgeExportResult>();
+  final dispatched = Completer<void>();
   BridgeExportSettings? settings;
+  String? outputPath;
 
   @override
   void prepareExport() => events.add('prepare');
@@ -477,7 +638,9 @@ class _FakeExportApi extends EditorsProEngineApi {
     required BridgeExportSettings settings,
   }) {
     events.add('export');
+    if (!dispatched.isCompleted) dispatched.complete();
     this.settings = settings;
+    this.outputPath = outputPath;
     return result.future;
   }
 }

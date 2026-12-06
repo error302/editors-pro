@@ -34,13 +34,20 @@ use super::{ExportResult, ExportSettings, ExportStage, VideoCodec};
 ///
 /// Chroma subsampling averages 2×2 pixel blocks for Cb/Cr planes.
 pub fn convert_rgba_to_yuv420p(rgba: &[u8], width: u32, height: u32) -> Result<Vec<u8>, String> {
+    if width == 0 || height == 0 || width % 2 != 0 || height % 2 != 0 {
+        return Err("YUV420P requires positive, even frame dimensions".into());
+    }
     let w = width as usize;
     let h = height as usize;
+    let rgba_size = w
+        .checked_mul(h)
+        .and_then(|pixels| pixels.checked_mul(4))
+        .ok_or("RGBA frame dimensions exceed the supported buffer size")?;
 
-    if rgba.len() < w * h * 4 {
+    if rgba.len() < rgba_size {
         return Err(format!(
             "RGBA data too short: expected {} bytes, got {}",
-            w * h * 4,
+            rgba_size,
             rgba.len()
         ));
     }
@@ -74,30 +81,20 @@ pub fn convert_rgba_to_yuv420p(rgba: &[u8], width: u32, height: u32) -> Result<V
             let mut r_sum = 0.0f32;
             let mut g_sum = 0.0f32;
             let mut b_sum = 0.0f32;
-            let mut count = 0;
-
             for dy in 0..2 {
                 for dx in 0..2 {
-                    let ry = row + dy;
-                    let cx = col + dx;
-                    if ry < h && cx < w {
-                        let idx = (ry * w + cx) * 4;
-                        r_sum += rgba[idx] as f32;
-                        g_sum += rgba[idx + 1] as f32;
-                        b_sum += rgba[idx + 2] as f32;
-                        count += 1;
-                    }
+                    let idx = ((row + dy) * w + col + dx) * 4;
+                    r_sum += rgba[idx] as f32;
+                    g_sum += rgba[idx + 1] as f32;
+                    b_sum += rgba[idx + 2] as f32;
                 }
             }
 
-            if count > 0 {
-                r_sum /= count as f32;
-                g_sum /= count as f32;
-                b_sum /= count as f32;
-            }
-
-            let cb = -0.148 * r_sum - 0.291 * g_sum + 0.439 * b_sum + 128.0;
-            let cr = 0.439 * r_sum - 0.368 * g_sum - 0.071 * b_sum + 128.0;
+            let r = r_sum / 4.0;
+            let g = g_sum / 4.0;
+            let b = b_sum / 4.0;
+            let cb = -0.148 * r - 0.291 * g + 0.439 * b + 128.0;
+            let cr = 0.439 * r - 0.368 * g - 0.071 * b + 128.0;
 
             let uv_idx = (row / 2) * (w / 2) + col / 2;
             cb_plane[uv_idx] = cb.clamp(0.0, 255.0) as u8;
@@ -1189,6 +1186,7 @@ pub struct MuxedEncoder {
     video_stream_index: Option<usize>,
     audio_encoder: AudioEncoder,
     frame_count: u64,
+    video_packets_written: u64,
     start_time: std::time::Instant,
 }
 
@@ -1236,6 +1234,7 @@ impl MuxedEncoder {
             video_stream_index: None,
             audio_encoder,
             frame_count: 0,
+            video_packets_written: 0,
             start_time: std::time::Instant::now(),
         })
     }
@@ -1353,6 +1352,7 @@ impl MuxedEncoder {
         self.video_stream_index = Some(video_stream_idx);
         self.start_time = std::time::Instant::now();
         self.frame_count = 0;
+        self.video_packets_written = 0;
 
         Ok(())
     }
@@ -1384,23 +1384,10 @@ impl MuxedEncoder {
         // Send frame to encoder
         video_encoder
             .send_frame(&frame)
-            .map_err(|e| format!("Video send frame error: {}", e))?;
+            .map_err(|error| Self::video_codec_error("send frame", error))?;
 
         // Receive and write encoded packets (interleaved with audio)
-        let output_time_base = octx
-            .stream(stream_index)
-            .ok_or("Output video stream not found")?
-            .time_base();
-        let encoder_time_base = video_encoder.time_base();
-        let mut packet = ffmpeg::Packet::empty();
-        while video_encoder.receive_packet(&mut packet).is_ok() {
-            packet.set_stream(stream_index);
-            if packet.duration() <= 0 { packet.set_duration(1); }
-            packet.rescale_ts(encoder_time_base, output_time_base);
-            packet
-                .write_interleaved(octx)
-                .map_err(|e| format!("Video write packet error: {}", e))?;
-        }
+        self.video_packets_written += Self::write_video_packets(stream_index, octx, video_encoder)?;
 
         self.frame_count += 1;
         Ok(())
@@ -1427,25 +1414,53 @@ impl MuxedEncoder {
 
         video_encoder
             .send_frame(&frame)
-            .map_err(|e| format!("Video send frame error: {}", e))?;
+            .map_err(|error| Self::video_codec_error("send frame", error))?;
 
-        let output_time_base = octx
-            .stream(stream_index)
-            .ok_or("Output video stream not found")?
-            .time_base();
-        let encoder_time_base = video_encoder.time_base();
-        let mut packet = ffmpeg::Packet::empty();
-        while video_encoder.receive_packet(&mut packet).is_ok() {
-            packet.set_stream(stream_index);
-            if packet.duration() <= 0 { packet.set_duration(1); }
-            packet.rescale_ts(encoder_time_base, output_time_base);
-            packet
-                .write_interleaved(octx)
-                .map_err(|e| format!("Video write packet error: {}", e))?;
-        }
+        self.video_packets_written += Self::write_video_packets(stream_index, octx, video_encoder)?;
 
         self.frame_count += 1;
         Ok(())
+    }
+
+    fn video_codec_error(operation: &str, error: ffmpeg::Error) -> String {
+        match error {
+            ffmpeg::Error::Other { errno: ffmpeg::sys::ETIMEDOUT } => {
+                "The video encoder stopped responding. Try exporting with a different codec.".to_string()
+            }
+            error => format!("Video encoder could not {operation}: {error}"),
+        }
+    }
+
+    fn write_video_packets(
+        stream_index: usize,
+        output: &mut ffmpeg::format::context::Output,
+        encoder: &mut ffmpeg::encoder::video::Encoder,
+    ) -> Result<u64, String> {
+        let output_time_base = output
+            .stream(stream_index)
+            .ok_or("Output video stream not found")?
+            .time_base();
+        let encoder_time_base = encoder.time_base();
+        let mut packet = ffmpeg::Packet::empty();
+        let mut written = 0;
+        loop {
+            match encoder.receive_packet(&mut packet) {
+                Ok(()) => {
+                    packet.set_stream(stream_index);
+                    if packet.duration() <= 0 {
+                        packet.set_duration(1);
+                    }
+                    packet.rescale_ts(encoder_time_base, output_time_base);
+                    packet.write_interleaved(output)
+                        .map_err(|error| format!("Video write packet error: {error}"))?;
+                    written += 1;
+                }
+                Err(ffmpeg::Error::Eof | ffmpeg::Error::Other { errno: ffmpeg::sys::EAGAIN }) => {
+                    return Ok(written);
+                }
+                Err(error) => return Err(Self::video_codec_error("receive a packet", error)),
+            }
+        }
     }
 
     /// Encode f32 interleaved audio samples and write them to the output.
@@ -1484,21 +1499,14 @@ impl MuxedEncoder {
 
         // Flush video encoder
         if let Some(video_encoder) = self.video_encoder.as_mut() {
-            let _ = video_encoder.send_eof();
-            let output_time_base = octx
-                .stream(video_stream_index)
-                .ok_or("Output video stream not found")?
-                .time_base();
-            let encoder_time_base = video_encoder.time_base();
-            let mut packet = ffmpeg::Packet::empty();
-            while video_encoder.receive_packet(&mut packet).is_ok() {
-                packet.set_stream(video_stream_index);
-                if packet.duration() <= 0 { packet.set_duration(1); }
-                packet.rescale_ts(encoder_time_base, output_time_base);
-                packet
-                    .write_interleaved(octx)
-                    .map_err(|e| format!("Video flush write error: {}", e))?;
+            match video_encoder.send_eof() {
+                Ok(()) | Err(ffmpeg::Error::Eof) => {}
+                Err(error) => return Err(Self::video_codec_error("signal end of stream", error)),
             }
+            self.video_packets_written += Self::write_video_packets(video_stream_index, octx, video_encoder)?;
+        }
+        if self.frame_count > 0 && self.video_packets_written == 0 {
+            return Err("Video encoder produced no frames".to_string());
         }
 
         // Flush audio encoder

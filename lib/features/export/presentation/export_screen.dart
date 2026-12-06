@@ -46,9 +46,12 @@ class _ExportScreenState extends ConsumerState<ExportScreen>
   String _selectedFormat = 'MP4';
   double _selectedFps = 30;
   bool _defaultsLoaded = false;
+  bool _reviewingInterruptedExport = false;
   String? _defaultsError;
   bool _isSavingToGallery = false;
   bool _savedToGallery = false;
+  bool _removingLocalCopy = false;
+  String? _gallerySourcePath;
   late AnimationController _pulseController;
 
   @override
@@ -66,6 +69,8 @@ class _ExportScreenState extends ConsumerState<ExportScreen>
     try {
       await ref.read(settingsProvider.notifier).ensureLoaded();
       if (!mounted) return;
+      final interrupted = await ref.read(interruptedExportProvider.future);
+      if (!mounted) return;
       final settings = ref.read(settingsProvider);
       final project = ref.read(currentProjectProvider);
       final matching = ExportPreset.all.where((preset) =>
@@ -78,6 +83,18 @@ class _ExportScreenState extends ConsumerState<ExportScreen>
                 : matching.first.name;
         _selectedFps = project?.fps ?? settings.defaultFps;
         _selectedCodec = settings.defaultCodec;
+        if (interrupted?.projectId == project?.id &&
+            interrupted?.projectId == widget.projectId) {
+          final saved = interrupted!;
+          if ((project != null && saved.preset == 'Project') ||
+              ExportPreset.all.any((preset) => preset.name == saved.preset)) {
+            _selectedPreset = saved.preset;
+          }
+          _selectedFps = saved.fps;
+          _selectedCodec = saved.codec;
+          _selectedFormat = saved.format;
+          _reviewingInterruptedExport = true;
+        }
         _defaultsLoaded = true;
       });
     } catch (_) {
@@ -165,6 +182,13 @@ class _ExportScreenState extends ConsumerState<ExportScreen>
 
             // ── Configuration (hidden while exporting / complete) ────
             if (!exportState.isExporting && !exportState.isComplete) ...[
+              if (_reviewingInterruptedExport) ...[
+                const Text(
+                  'The previous export was interrupted. Review the settings '
+                  'and export again.',
+                ),
+                const SizedBox(height: 16),
+              ],
               _buildSectionHeading(context, 'Resolution'),
               const SizedBox(height: 12),
               _buildPresetSelector(context, presets),
@@ -950,7 +974,22 @@ class _ExportScreenState extends ConsumerState<ExportScreen>
             const SizedBox(height: 12),
           ],
 
-          if (state.outputPath != null)
+          if (state.localCopyRemoved)
+            const Text('Saved to Gallery. Local copy removed.'),
+          if (state.managesOutput &&
+              _savedToGallery &&
+              state.outputPath != null &&
+              _gallerySourcePath == state.outputPath)
+            TextButton.icon(
+              onPressed: _removingLocalCopy
+                  ? null
+                  : () => _discardLocalCopy(state.outputPath!),
+              icon: const Icon(Icons.delete_outline),
+              label: Text(_removingLocalCopy
+                  ? 'Removing local copy…'
+                  : 'Remove local copy'),
+            ),
+          if (state.outputPath != null && !_removingLocalCopy)
             SocialSharePanel(filePath: state.outputPath!),
           const SizedBox(height: 12),
 
@@ -959,13 +998,16 @@ class _ExportScreenState extends ConsumerState<ExportScreen>
             width: double.infinity,
             height: 52,
             child: OutlinedButton.icon(
-              onPressed: () {
-                setState(() {
-                  _isSavingToGallery = false;
-                  _savedToGallery = false;
-                });
-                ref.read(exportProvider.notifier).reset();
-              },
+              onPressed: _isSavingToGallery || _removingLocalCopy
+                  ? null
+                  : () {
+                      setState(() {
+                        _isSavingToGallery = false;
+                        _savedToGallery = false;
+                        _gallerySourcePath = null;
+                      });
+                      ref.read(exportProvider.notifier).reset();
+                    },
               icon: const Icon(
                 Icons.refresh,
                 size: 20,
@@ -1099,8 +1141,10 @@ class _ExportScreenState extends ConsumerState<ExportScreen>
 
   void _startExport() {
     setState(() {
+      _reviewingInterruptedExport = false;
       _isSavingToGallery = false;
       _savedToGallery = false;
+      _gallerySourcePath = null;
     });
     ref.read(exportProvider.notifier).startExport(
           preset: _selectedPreset,
@@ -1132,6 +1176,7 @@ class _ExportScreenState extends ConsumerState<ExportScreen>
     setState(() {
       _isSavingToGallery = false;
       _savedToGallery = savedUri != null;
+      _gallerySourcePath = savedUri == null ? null : filePath;
     });
     ScaffoldMessenger.of(context)
       ..hideCurrentSnackBar()
@@ -1144,6 +1189,26 @@ class _ExportScreenState extends ConsumerState<ExportScreen>
           ),
         ),
       );
+  }
+
+  Future<void> _discardLocalCopy(String filePath) async {
+    if (_removingLocalCopy || filePath != _gallerySourcePath) return;
+    setState(() => _removingLocalCopy = true);
+    var removed = false;
+    try {
+      removed =
+          await ref.read(exportProvider.notifier).discardLocalCopy(filePath);
+    } catch (error) {
+      // Keep the completed export available if the private copy cannot be removed.
+      debugPrint('Could not remove local export copy: ${error.runtimeType}');
+    } finally {
+      if (mounted) setState(() => _removingLocalCopy = false);
+    }
+    if (!removed && mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Could not remove the local copy.')),
+      );
+    }
   }
 
   Future<void> _showCancelDialog(BuildContext context) async {

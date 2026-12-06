@@ -6,6 +6,7 @@
 use serde::{Deserialize, Serialize};
 
 use super::clip::Clip;
+use crate::effects::transitions::Transition;
 
 /// The type of media a track can contain
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -37,6 +38,9 @@ pub struct Track {
     pub name: String,
     /// What type of media this track holds
     pub track_type: TrackType,
+    /// Video track created by the Overlay action rather than base media import.
+    #[serde(default)]
+    pub is_overlay: bool,
     /// Clips arranged on this track in temporal order
     pub clips: Vec<Clip>,
     /// Whether the track is locked (prevents editing)
@@ -60,6 +64,7 @@ impl Track {
             id: uuid::Uuid::new_v4().to_string(),
             name,
             track_type,
+            is_overlay: false,
             clips: Vec::new(),
             locked: false,
             visible: true,
@@ -127,6 +132,48 @@ impl Track {
                 start_ms < clip_end && end_ms > c.start_ms
             })
             .collect()
+    }
+
+    /// Only touching clips on one video track share a transition boundary.
+    fn video_boundaries(&self) -> impl Iterator<Item = (&Clip, &Clip)> {
+        self.clips.windows(2).filter_map(|pair| {
+            let (outgoing, incoming) = (&pair[0], &pair[1]);
+            (self.track_type == TrackType::Video
+                && outgoing.effective_duration() > 0
+                && incoming.effective_duration() > 0
+                && outgoing.end_ms() == incoming.start_ms)
+                .then_some((outgoing, incoming))
+        })
+    }
+
+    pub(crate) fn transition_boundary(&self, clip_id: &str, direction: &str) -> Option<(&Clip, &Clip)> {
+        self.video_boundaries().find(|(outgoing, incoming)| match direction {
+            "in" => incoming.id == clip_id,
+            "out" => outgoing.id == clip_id,
+            _ => false,
+        })
+    }
+
+    pub(crate) fn transition_at(&self, time_ms: u64) -> Option<(&Clip, &Clip, &Transition, f32)> {
+        self.video_boundaries().find_map(|(outgoing, incoming)| {
+            let valid = |transition: &&Transition| {
+                transition.transition_type.is_rendered_on_timeline()
+                    && transition.from_clip_id == outgoing.id
+                    && transition.to_clip_id == incoming.id
+            };
+            let transition = outgoing.transition_out.as_ref().filter(valid)
+                .or_else(|| incoming.transition_in.as_ref().filter(valid))?;
+            // Each cut can use at most half of either clip, even with a
+            // transition on the other end of a short clip.
+            let duration = transition.duration_ms
+                .min(outgoing.effective_duration())
+                .min(incoming.effective_duration());
+            let start = incoming.start_ms - duration / 2;
+            let end = start + duration;
+            if !(start..end).contains(&time_ms) { return None; }
+            let progress = (time_ms - start) as f32 / duration as f32;
+            Some((outgoing, incoming, transition, progress))
+        })
     }
 
     /// Set the track volume, clamping to valid range

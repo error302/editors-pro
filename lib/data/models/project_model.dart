@@ -110,6 +110,7 @@ class TrackModel {
     this.visible = true,
     this.volume = 1.0,
     this.orderIndex = 0,
+    this.isOverlay = false,
   });
   final String id;
   final String name;
@@ -120,6 +121,7 @@ class TrackModel {
   final bool visible;
   final double volume;
   final int orderIndex;
+  final bool isOverlay;
 
   TrackModel copyWith({
     String? id,
@@ -140,6 +142,7 @@ class TrackModel {
       visible: visible ?? this.visible,
       volume: volume ?? this.volume,
       orderIndex: orderIndex ?? this.orderIndex,
+      isOverlay: isOverlay,
     );
   }
 }
@@ -221,6 +224,8 @@ class ClipModel {
     this.trimEndMs = 0,
     this.speed = 1.0,
     this.opacity = 1.0,
+    this.volume = 1.0,
+    this.muted = false,
     this.effects = const [],
     this.transitionIn,
     this.transitionOut,
@@ -235,6 +240,8 @@ class ClipModel {
   final int trimEndMs;
   final double speed;
   final double opacity;
+  final double volume;
+  final bool muted;
   final List<EffectModel> effects;
   final TransitionModel? transitionIn;
   final TransitionModel? transitionOut;
@@ -260,6 +267,8 @@ class ClipModel {
     int? trimEndMs,
     double? speed,
     double? opacity,
+    double? volume,
+    bool? muted,
     List<EffectModel>? effects,
     TransitionModel? transitionIn,
     TransitionModel? transitionOut,
@@ -275,6 +284,8 @@ class ClipModel {
       trimEndMs: trimEndMs ?? this.trimEndMs,
       speed: speed ?? this.speed,
       opacity: opacity ?? this.opacity,
+      volume: volume ?? this.volume,
+      muted: muted ?? this.muted,
       effects: effects ?? this.effects,
       transitionIn: transitionIn ?? this.transitionIn,
       transitionOut: transitionOut ?? this.transitionOut,
@@ -330,12 +341,14 @@ class TransitionModel {
     required this.durationMs,
     required this.fromClipId,
     required this.toClipId,
+    this.easing = 'auto',
   });
   final String id;
   final String transitionType;
   final int durationMs;
   final String fromClipId;
   final String toClipId;
+  final String easing;
 }
 
 /// Media asset data model

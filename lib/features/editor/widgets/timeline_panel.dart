@@ -28,18 +28,13 @@ const int _kMaxClipStartMs = 3600000;
 
 /// Timeline panel — shows tracks and clips with a playhead.
 ///
-/// CapCut-inspired design:
-/// - A compact toolbar with a synced time ruler and zoom controls.
-/// - Fixed track headers with type icon, name, and per-track toggles
-///   (visibility, lock, and mute/solo for audio).
-/// - A scrollable track area with flat tinted clips, 2px left accent
-///   borders, trim handles, drag feedback, and a red playhead with a
-///   triangle handle and time badge.
 class TimelinePanel extends ConsumerStatefulWidget {
-  const TimelinePanel({this.height, super.key});
+  const TimelinePanel(
+      {this.height, this.compact = false, this.onAddMedia, super.key});
 
-  /// The workspace allocates timeline space from its available height.
   final double? height;
+  final bool compact;
+  final VoidCallback? onAddMedia;
 
   @override
   ConsumerState<TimelinePanel> createState() => _TimelinePanelState();
@@ -56,6 +51,14 @@ class _TimelinePanelState extends ConsumerState<TimelinePanel> {
   /// Reflect successful engine solo changes; never indicate an unaccepted edit.
   final Set<String> _soloedTrackIds = <String>{};
   final Set<String> _pendingSoloTrackIds = <String>{};
+  double _gestureZoom = 1;
+  double get _headerWidth => widget.compact ? 64 : _kTrackHeaderWidth;
+
+  void _seekAt(double dx, double pixelsPerMs, int duration) {
+    final editor = ref.read(editorProvider.notifier);
+    if (ref.read(editorProvider).isPlaying) editor.togglePlayback();
+    editor.seekTo((dx / pixelsPerMs).round().clamp(0, duration));
+  }
 
   @override
   void dispose() {
@@ -121,9 +124,22 @@ class _TimelinePanelState extends ConsumerState<TimelinePanel> {
 
     final pixelsPerMs =
         AppConstants.timelinePixelsPerMs * editorState.zoomLevel;
+    ref.listen(editorProvider.select((state) => state.currentTimeMs),
+        (_, time) {
+      if (!widget.compact || !_horizontalScrollController.hasClients) return;
+      final position = _horizontalScrollController.position;
+      final x = time * pixelsPerMs;
+      if (x < position.pixels ||
+          x > position.pixels + position.viewportDimension) {
+        position.jumpTo(
+          (x - position.viewportDimension / 2)
+              .clamp(position.minScrollExtent, position.maxScrollExtent),
+        );
+      }
+    });
     final duration =
         editorState.durationMs > 0 ? editorState.durationMs : 30000;
-    final totalWidth = duration * pixelsPerMs;
+    final totalWidth = duration * pixelsPerMs + (widget.compact ? 48 : 0);
     final tracksHeight = tracks.length * AppTheme.trackHeight;
 
     final assetNames = <String, String>{
@@ -133,9 +149,12 @@ class _TimelinePanelState extends ConsumerState<TimelinePanel> {
 
     final hasTracks = tracks.isNotEmpty;
     return Container(
-      height: widget.height ?? (MediaQuery.sizeOf(context).height < 500
-          ? 120
-          : AppTheme.timelineMinHeight),
+      height: widget.height ??
+          (widget.compact
+              ? null
+              : (MediaQuery.sizeOf(context).height < 500
+                  ? 120
+                  : AppTheme.timelineMinHeight)),
       decoration: const BoxDecoration(
         color: AppTheme.surface,
         border: Border(top: BorderSide(color: AppTheme.border, width: 1)),
@@ -175,36 +194,22 @@ class _TimelinePanelState extends ConsumerState<TimelinePanel> {
                                         scrollDirection: Axis.horizontal,
                                         child: GestureDetector(
                                           behavior: HitTestBehavior.opaque,
-                                          onTapUp: (details) {
-                                            final timeMs =
-                                                (details.localPosition.dx /
-                                                        pixelsPerMs)
-                                                    .round()
-                                                    .clamp(0, duration);
-                                            ref
-                                                .read(editorProvider.notifier)
-                                                .seekTo(timeMs);
-                                          },
-                                          // Phase E.8: pinch-to-zoom gesture on the timeline.
-                                          // The onScaleUpdate callback fires for both pan
-                                          // and pinch gestures; we only act when the scale
-                                          // has changed by a meaningful threshold (>1%)
-                                          // to avoid jitter from sub-pixel noise.
+                                          onTapUp: (details) => _seekAt(
+                                            details.localPosition.dx,
+                                            pixelsPerMs,
+                                            duration,
+                                          ),
+                                          onScaleStart: (_) => _gestureZoom =
+                                              ref
+                                                  .read(editorProvider)
+                                                  .zoomLevel,
                                           onScaleUpdate: (details) {
-                                            if ((details.scale - 1.0).abs() <
-                                                0.01) {
-                                              return;
+                                            if (details.pointerCount > 1) {
+                                              ref
+                                                  .read(editorProvider.notifier)
+                                                  .setZoom(_gestureZoom *
+                                                      details.scale);
                                             }
-                                            final notifier = ref
-                                                .read(editorProvider.notifier);
-                                            final currentZoom =
-                                                editorState.zoomLevel;
-                                            // Scale >1 means zoom in, <1 means zoom out.
-                                            // Multiply rather than add so the gesture
-                                            // feels proportional to finger distance.
-                                            notifier.setZoom(
-                                              currentZoom * details.scale,
-                                            );
                                           },
                                           child: SizedBox(
                                             width: totalWidth,
@@ -220,42 +225,32 @@ class _TimelinePanelState extends ConsumerState<TimelinePanel> {
                                                   trackIndex: index,
                                                   zoomLevel:
                                                       editorState.zoomLevel,
-                                                  durationMs: duration,
+                                                  compact: widget.compact,
                                                   selectedClipId: editorState
                                                       .selectedClipId,
                                                   assetNames: assetNames,
                                                   waveformCache: _waveformCache,
-                                                  onClipTap: (clipId) => ref
-                                                      .read(
-                                                        editorProvider.notifier,
-                                                      )
-                                                      .selectClip(clipId),
-                                                  onClipDragUpdate:
-                                                      (clipId, newStartMs) {
-                                                    final current = ref.read(
-                                                      currentProjectProvider,
-                                                    );
-                                                    if (current == null) return;
+                                                  onClipTap: (clipId, timeMs) {
                                                     ref
-                                                        .read(
-                                                          projectProvider
-                                                              .notifier,
-                                                        )
-                                                        .updateClip(
-                                                          clipId,
-                                                          current.tracks
-                                                              .expand(
-                                                                (t) => t.clips,
-                                                              )
-                                                              .firstWhere(
-                                                                (c) =>
-                                                                    c.id ==
-                                                                    clipId,
-                                                              )
-                                                              .copyWith(
-                                                                startMs:
-                                                                    newStartMs,
-                                                              ),
+                                                        .read(editorProvider
+                                                            .notifier)
+                                                        .selectClip(clipId);
+                                                    if (timeMs != null) {
+                                                      _seekAt(
+                                                          timeMs * pixelsPerMs,
+                                                          pixelsPerMs,
+                                                          duration);
+                                                    }
+                                                  },
+                                                  onTrim: (clipId, timeMs,
+                                                      trimStart) {
+                                                    ref
+                                                        .read(editorProvider
+                                                            .notifier)
+                                                        .trimClipTo(
+                                                          clipId: clipId,
+                                                          timeMs: timeMs,
+                                                          trimStart: trimStart,
                                                         );
                                                   },
                                                   onClipDragEnd:
@@ -286,13 +281,14 @@ class _TimelinePanelState extends ConsumerState<TimelinePanel> {
                         ),
                         // Playhead overlay — spans the visible track area only.
                         Positioned(
-                          left: _kTrackHeaderWidth,
+                          left: _headerWidth,
                           top: 0,
                           right: 0,
                           bottom: 0,
                           child: ClipRect(
                             child: IgnorePointer(
                               child: _PlayheadIndicator(
+                                compact: widget.compact,
                                 currentTimeMs: editorState.currentTimeMs,
                                 pixelsPerMs: pixelsPerMs,
                                 scrollController: _horizontalScrollController,
@@ -324,7 +320,37 @@ class _TimelinePanelState extends ConsumerState<TimelinePanel> {
       ),
       child: Row(
         children: [
-          const SizedBox(width: _kTrackHeaderWidth),
+          SizedBox(
+            width: _headerWidth,
+            child: widget.compact
+                ? PopupMenuButton<String>(
+                    tooltip: 'Timeline zoom',
+                    icon: const Icon(Icons.zoom_in_map, size: 18),
+                    onSelected: (action) {
+                      final editor = ref.read(editorProvider.notifier);
+                      switch (action) {
+                        case 'in':
+                          editor.zoomIn();
+                        case 'out':
+                          editor.zoomOut();
+                        case 'fit':
+                          if (!_horizontalScrollController.hasClients) return;
+                          final position = _horizontalScrollController.position;
+                          final usable =
+                              math.max(1, position.viewportDimension - 48);
+                          editor.setZoom(usable /
+                              (duration * AppConstants.timelinePixelsPerMs));
+                          position.jumpTo(0);
+                      }
+                    },
+                    itemBuilder: (_) => const [
+                      PopupMenuItem(value: 'in', child: Text('Zoom in')),
+                      PopupMenuItem(value: 'out', child: Text('Zoom out')),
+                      PopupMenuItem(value: 'fit', child: Text('Fit timeline')),
+                    ],
+                  )
+                : null,
+          ),
           Expanded(
             child: ClipRect(
               child: AnimatedBuilder(
@@ -333,54 +359,69 @@ class _TimelinePanelState extends ConsumerState<TimelinePanel> {
                   final offset = _horizontalScrollController.hasClients
                       ? _horizontalScrollController.offset
                       : 0.0;
-                  return Stack(
-                    children: [
-                      Positioned(
-                        left: -offset,
-                        top: 0,
-                        bottom: 0,
-                        width: totalWidth,
-                        child: _TimeRuler(
-                          durationMs: duration,
-                          zoomLevel: state.zoomLevel,
-                          currentTimeMs: state.currentTimeMs,
+                  void scrub(double x) => _seekAt(
+                        x + offset,
+                        AppConstants.timelinePixelsPerMs * state.zoomLevel,
+                        state.durationMs,
+                      );
+                  return GestureDetector(
+                    behavior: HitTestBehavior.opaque,
+                    onTapUp: (details) => scrub(details.localPosition.dx),
+                    onHorizontalDragStart: (details) =>
+                        scrub(details.localPosition.dx),
+                    onHorizontalDragUpdate: (details) =>
+                        scrub(details.localPosition.dx),
+                    child: Stack(
+                      children: [
+                        Positioned(
+                          left: -offset,
+                          top: 0,
+                          bottom: 0,
+                          width: totalWidth,
+                          child: _TimeRuler(
+                            durationMs: duration,
+                            zoomLevel: state.zoomLevel,
+                            currentTimeMs: state.currentTimeMs,
+                          ),
                         ),
-                      ),
-                    ],
+                      ],
+                    ),
                   );
                 },
               ),
             ),
           ),
-          const SizedBox(width: 8),
-          _TimelineIconButton(
-            icon: AppIcons.zoomOut,
-            tooltip: 'Zoom out',
-            size: 14,
-            filled: true,
-            onTap: () => ref.read(editorProvider.notifier).zoomOut(),
-          ),
-          const SizedBox(width: 4),
-          SizedBox(
-            width: 46,
-            child: Text(
-              '${(state.zoomLevel * 100).round()}%',
-              textAlign: TextAlign.center,
-              style: context.textTheme.labelSmall?.copyWith(
-                fontFamily: 'monospace',
-                color: AppTheme.textSecondary,
+          if (!widget.compact) ...[
+            const SizedBox(width: 8),
+            _TimelineIconButton(
+              icon: AppIcons.zoomOut,
+              tooltip: 'Zoom out',
+              size: 14,
+              filled: true,
+              onTap: () => ref.read(editorProvider.notifier).zoomOut(),
+            ),
+            const SizedBox(width: 4),
+            SizedBox(
+              width: 46,
+              child: Text(
+                '${(state.zoomLevel * 100).round()}%',
+                textAlign: TextAlign.center,
+                style: context.textTheme.labelSmall?.copyWith(
+                  fontFamily: 'monospace',
+                  color: AppTheme.textSecondary,
+                ),
               ),
             ),
-          ),
-          const SizedBox(width: 4),
-          _TimelineIconButton(
-            icon: AppIcons.zoomIn,
-            tooltip: 'Zoom in',
-            size: 14,
-            filled: true,
-            onTap: () => ref.read(editorProvider.notifier).zoomIn(),
-          ),
-          const SizedBox(width: 8),
+            const SizedBox(width: 4),
+            _TimelineIconButton(
+              icon: AppIcons.zoomIn,
+              tooltip: 'Zoom in',
+              size: 14,
+              filled: true,
+              onTap: () => ref.read(editorProvider.notifier).zoomIn(),
+            ),
+            const SizedBox(width: 8),
+          ],
         ],
       ),
     );
@@ -388,36 +429,27 @@ class _TimelinePanelState extends ConsumerState<TimelinePanel> {
 
   /// Empty state shown when the project has no tracks yet.
   Widget _buildEmptyState() {
-    return Container(
-      color: AppTheme.surface,
-      alignment: Alignment.center,
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          const AppIcon(
-            AppIcons.timeline,
-            size: 32,
-            color: AppTheme.textDisabled,
-          ),
-          const SizedBox(height: 12),
-          Text(
-            'Add media to start editing',
-            style: context.textTheme.labelMedium?.copyWith(
-              color: AppTheme.textDisabled,
-            ),
-          ),
-        ],
-      ),
-    );
+    final onAddMedia = widget.onAddMedia;
+    if (onAddMedia != null) {
+      return Center(
+        child: TextButton.icon(
+          onPressed: onAddMedia,
+          icon: const Icon(Icons.add, size: 18),
+          label: const Text('Add your first clip'),
+        ),
+      );
+    }
+    return const Center(child: Text('Add media to start editing'));
   }
 
   Widget _buildTrackHeaders(List<TrackModel> tracks) {
     return SizedBox(
-      width: _kTrackHeaderWidth,
+      width: _headerWidth,
       child: Column(
         children: tracks.map((track) {
           return _TrackHeaderItem(
             track: track,
+            compact: widget.compact,
             color: _trackColor(track.trackType),
             isSoloed: _soloedTrackIds.contains(track.id),
             onSelect: () =>
@@ -606,24 +638,24 @@ class _TrackRow extends StatelessWidget {
     required this.track,
     required this.trackIndex,
     required this.zoomLevel,
-    required this.durationMs,
+    required this.compact,
     required this.selectedClipId,
     required this.assetNames,
     required this.waveformCache,
     required this.onClipTap,
-    required this.onClipDragUpdate,
+    required this.onTrim,
     required this.onClipDragEnd,
   });
 
   final TrackModel track;
   final int trackIndex;
   final double zoomLevel;
-  final int durationMs;
+  final bool compact;
   final String? selectedClipId;
   final Map<String, String> assetNames;
   final _LruCache<String, List<double>> waveformCache;
-  final ValueChanged<String> onClipTap;
-  final void Function(String clipId, int newStartMs) onClipDragUpdate;
+  final void Function(String clipId, int? timeMs) onClipTap;
+  final void Function(String clipId, int timeMs, bool trimStart) onTrim;
   final void Function(String clipId, int finalStartMs) onClipDragEnd;
 
   @override
@@ -638,17 +670,16 @@ class _TrackRow extends StatelessWidget {
       child: DecoratedBox(
         decoration: const BoxDecoration(
           color: AppTheme.surface,
-          border: Border(
-            bottom: BorderSide(color: AppTheme.border, width: 1),
-          ),
+          border: Border(bottom: BorderSide(color: AppTheme.border)),
         ),
         child: Stack(
           children: track.clips.map((clip) {
-            final left = clip.startMs * pixelsPerMs;
             final width = clip.durationMs * pixelsPerMs;
             final isSelected = clip.id == selectedClipId;
+            final canEdit = !track.locked && !clip.locked;
             return Positioned(
-              left: left,
+              key: ValueKey(clip.id),
+              left: clip.startMs * pixelsPerMs,
               top: 4,
               width: math.max(width, AppTheme.clipMinWidth),
               height: AppTheme.trackHeight - 8,
@@ -657,13 +688,25 @@ class _TrackRow extends StatelessWidget {
                 trackType: track.trackType,
                 clipName: assetNames[clip.assetId],
                 isSelected: isSelected,
-                zoomLevel: zoomLevel,
                 pixelsPerMs: pixelsPerMs,
-                onTap: () => onClipTap(clip.id),
-                onDragUpdate: (newStartMs) =>
-                    onClipDragUpdate(clip.id, newStartMs),
-                onDragEnd: (finalStartMs) =>
-                    onClipDragEnd(clip.id, finalStartMs),
+                onTap: (x) {
+                  final offset = (x / pixelsPerMs)
+                      .round()
+                      .clamp(0, math.max(0, clip.durationMs - 1))
+                      .toInt();
+                  onClipTap(clip.id, compact ? clip.startMs + offset : null);
+                },
+                onMove: canEdit && (!compact || isSelected)
+                    ? (start) {
+                        final snapped =
+                            _snapToClipEdges(clip, start, pixelsPerMs);
+                        if (snapped != clip.startMs)
+                          onClipDragEnd(clip.id, snapped);
+                      }
+                    : null,
+                onTrim: canEdit && isSelected
+                    ? (time, trimStart) => onTrim(clip.id, time, trimStart)
+                    : null,
                 waveformPeaks: waveformCache.get(clip.assetId),
               ),
             );
@@ -672,24 +715,38 @@ class _TrackRow extends StatelessWidget {
       ),
     );
   }
+
+  int _snapToClipEdges(ClipModel moving, int start, double pixelsPerMs) {
+    var nearest = start;
+    var bestDistance = 8 / pixelsPerMs;
+    for (final clip in track.clips) {
+      if (clip.id == moving.id) continue;
+      for (final target in [
+        clip.startMs + clip.durationMs,
+        clip.startMs - moving.durationMs,
+      ]) {
+        final distance = (target - start).abs();
+        if (target >= 0 && distance < bestDistance) {
+          nearest = target;
+          bestDistance = distance.toDouble();
+        }
+      }
+    }
+    return nearest;
+  }
 }
 
-/// A draggable clip widget on the timeline.
-///
-/// Supports horizontal drag to reposition a clip. The drag offset is
-/// reported continuously (via [onDragUpdate]) for responsive feedback,
-/// and the final position is committed to the engine (via [onDragEnd]).
+/// Gesture feedback stays local until the user releases the clip or handle.
 class _DraggableClipWidget extends StatefulWidget {
   const _DraggableClipWidget({
     required this.clip,
     required this.trackType,
     required this.clipName,
     required this.isSelected,
-    required this.zoomLevel,
     required this.pixelsPerMs,
     required this.onTap,
-    required this.onDragUpdate,
-    required this.onDragEnd,
+    required this.onMove,
+    required this.onTrim,
     this.waveformPeaks,
   });
 
@@ -697,11 +754,10 @@ class _DraggableClipWidget extends StatefulWidget {
   final TrackType trackType;
   final String? clipName;
   final bool isSelected;
-  final double zoomLevel;
   final double pixelsPerMs;
-  final VoidCallback onTap;
-  final void Function(int newStartMs) onDragUpdate;
-  final void Function(int finalStartMs) onDragEnd;
+  final ValueChanged<double> onTap;
+  final ValueChanged<int>? onMove;
+  final void Function(int timeMs, bool trimStart)? onTrim;
   final List<double>? waveformPeaks;
 
   @override
@@ -709,168 +765,143 @@ class _DraggableClipWidget extends StatefulWidget {
 }
 
 class _DraggableClipWidgetState extends State<_DraggableClipWidget> {
-  double _dragOffset = 0;
-  int _dragStartMs = 0;
-  bool _isDragging = false;
+  double _offset = 0;
+  bool? _trimmingStart;
+  bool _moving = false;
+
+  void _reset() => setState(() {
+        _offset = 0;
+        _moving = false;
+        _trimmingStart = null;
+      });
 
   @override
   Widget build(BuildContext context) {
-    final baseColor = _clipColor();
-    final clipWidth = widget.clip.durationMs *
-        AppConstants.timelinePixelsPerMs *
-        widget.zoomLevel;
-    final isAudio = widget.trackType == TrackType.audio;
+    final clip = widget.clip;
+    final label = widget.clipName ?? _trackTypeLabel(widget.trackType);
+    final width = clip.durationMs * widget.pixelsPerMs;
+    final color = _trackColor(widget.trackType);
+    final borderColor = widget.isSelected
+        ? AppTheme.primaryLight
+        : color.withValues(alpha: 0.55);
 
-    return GestureDetector(
-      onTap: widget.onTap,
-      onHorizontalDragStart: (_) {
-        setState(() {
-          _isDragging = true;
-          _dragOffset = 0;
-          _dragStartMs = widget.clip.startMs;
-        });
-      },
-      onHorizontalDragUpdate: (details) {
-        setState(() {
-          _dragOffset += details.delta.dx;
-        });
-        final newStart = (_dragStartMs + (_dragOffset / widget.pixelsPerMs))
-            .round()
-            .clamp(0, _kMaxClipStartMs);
-        widget.onDragUpdate(newStart);
-      },
-      onHorizontalDragEnd: (_) {
-        final newStart = (_dragStartMs + (_dragOffset / widget.pixelsPerMs))
-            .round()
-            .clamp(0, _kMaxClipStartMs);
-        widget.onDragEnd(newStart);
-        setState(() {
-          _isDragging = false;
-          _dragOffset = 0;
-        });
-      },
-      child: Opacity(
-        opacity: _isDragging ? 0.6 : 1.0,
-        child: Container(
-          decoration: BoxDecoration(
-            color: baseColor.withValues(alpha: 0.3),
-            borderRadius: BorderRadius.circular(AppTheme.radiusSmall),
-            border: Border.all(
-              color: widget.isSelected
-                  ? AppTheme.primary
-                  : baseColor.withValues(alpha: 0.4),
-              width: widget.isSelected ? 2 : 1,
+    return Semantics(
+      button: true,
+      selected: widget.isSelected,
+      label: label,
+      onTap: () => widget.onTap(width / 2),
+      child: GestureDetector(
+        excludeFromSemantics: true,
+        onTapUp: (details) => widget.onTap(details.localPosition.dx),
+        onHorizontalDragStart: widget.onMove == null
+            ? null
+            : (_) {
+                setState(() => _moving = true);
+              },
+        onHorizontalDragUpdate: widget.onMove == null
+            ? null
+            : (details) {
+                setState(() => _offset += details.delta.dx);
+              },
+        onHorizontalDragCancel: widget.onMove == null ? null : _reset,
+        onHorizontalDragEnd: widget.onMove == null
+            ? null
+            : (_) {
+                final start = (clip.startMs + _offset / widget.pixelsPerMs)
+                    .round()
+                    .clamp(0, _kMaxClipStartMs);
+                _reset();
+                if (start != clip.startMs) widget.onMove?.call(start);
+              },
+        child: Transform.translate(
+          offset: Offset(_moving ? _offset : 0, 0),
+          child: Container(
+            decoration: BoxDecoration(
+              color: color.withValues(alpha: 0.26),
+              borderRadius: BorderRadius.circular(5),
+              border: Border.all(
+                  color: borderColor, width: widget.isSelected ? 2 : 1),
             ),
-          ),
-          child: Stack(
-            children: [
-              // Waveform visualization for audio clips.
-              if (isAudio &&
-                  widget.waveformPeaks != null &&
-                  widget.waveformPeaks!.isNotEmpty)
-                Positioned.fill(
-                  child: ClipRRect(
-                    borderRadius: BorderRadius.circular(AppTheme.radiusSmall),
-                    child: AudioWaveformWidget(
-                      peaks: widget.waveformPeaks!,
-                      color: AppTheme.audioTrackColor.withValues(alpha: 0.6),
-                      width: math.max(clipWidth, AppTheme.clipMinWidth),
-                      height: AppTheme.trackHeight - 8,
+            child: Stack(
+              children: [
+                if (widget.waveformPeaks case final peaks?
+                    when peaks.isNotEmpty)
+                  Positioned.fill(
+                    child: ClipRRect(
+                      borderRadius: BorderRadius.circular(4),
+                      child: AudioWaveformWidget(
+                        peaks: peaks,
+                        color: color.withValues(alpha: 0.6),
+                        width: math.max(width, AppTheme.clipMinWidth),
+                        height: AppTheme.trackHeight - 8,
+                      ),
                     ),
                   ),
-                ),
-              // Label + duration.
-              Positioned(
-                left: 6,
-                right: 6,
-                top: 4,
-                bottom: 4,
-                child: clipWidth > 36
-                    ? Center(
-                        child: Text(
-                          _clipLabel(),
-                          style: context.textTheme.labelSmall?.copyWith(
-                            color: Colors.white,
-                            height: 1.1,
-                          ),
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                        ),
-                      )
-                    : const SizedBox.shrink(),
-              ),
-              // Trim handles.
-              if (widget.isSelected) ...[
-                const Positioned(
-                  left: 0,
-                  top: 0,
-                  bottom: 0,
-                  width: 4,
-                  child: _TrimHandle(left: true),
-                ),
-                const Positioned(
-                  right: 0,
-                  top: 0,
-                  bottom: 0,
-                  width: 4,
-                  child: _TrimHandle(left: false),
-                ),
+                if (width > 36)
+                  Positioned.fill(
+                    left: widget.isSelected ? 14 : 7,
+                    right: widget.isSelected ? 14 : 7,
+                    child: Align(
+                      alignment: Alignment.centerLeft,
+                      child: Text(
+                        label,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: context.textTheme.labelSmall
+                            ?.copyWith(color: Colors.white),
+                      ),
+                    ),
+                  ),
+                if (widget.onTrim != null && width >= 40) ...[
+                  _handle(true, width, borderColor),
+                  _handle(false, width, borderColor),
+                ],
               ],
-            ],
+            ),
           ),
         ),
       ),
     );
   }
 
-  Color _clipColor() {
-    switch (widget.trackType) {
-      case TrackType.video:
-        return AppTheme.videoTrackColor;
-      case TrackType.audio:
-        return AppTheme.audioTrackColor;
-      case TrackType.text:
-        return AppTheme.textTrackColor;
-      case TrackType.effect:
-        return AppTheme.effectTrackColor;
-    }
-  }
-
-  String _clipLabel() {
-    if (widget.clipName != null && widget.clipName!.isNotEmpty) {
-      return widget.clipName!;
-    }
-    switch (widget.trackType) {
-      case TrackType.video:
-        return 'Video';
-      case TrackType.audio:
-        return 'Audio';
-      case TrackType.text:
-        return 'Text';
-      case TrackType.effect:
-        return 'FX';
-    }
-  }
-}
-
-/// Trim handle shown on the left/right of a selected clip — a thin
-/// 4px rounded bar in [AppTheme.textSecondary].
-class _TrimHandle extends StatelessWidget {
-  const _TrimHandle({required this.left});
-
-  final bool left;
-
-  @override
-  Widget build(BuildContext context) {
-    const radius = Radius.circular(2);
-    return DecoratedBox(
-      decoration: BoxDecoration(
-        color: AppTheme.textSecondary,
-        borderRadius: BorderRadius.only(
-          topLeft: left ? radius : Radius.zero,
-          bottomLeft: left ? radius : Radius.zero,
-          topRight: left ? Radius.zero : radius,
-          bottomRight: left ? Radius.zero : radius,
+  Widget _handle(bool start, double width, Color color) {
+    final clip = widget.clip;
+    final offset = _trimmingStart == start ? _offset.abs() : 0.0;
+    return Positioned(
+      left: start ? offset : null,
+      right: start ? null : offset,
+      top: 0,
+      bottom: 0,
+      width: math.min(24, width / 3),
+      child: Tooltip(
+        message: start ? 'Drag to trim start' : 'Drag to trim end',
+        child: GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          onHorizontalDragStart: (_) => setState(() => _trimmingStart = start),
+          onHorizontalDragUpdate: (details) {
+            final limit = width * 0.9;
+            setState(() => _offset = (_offset + details.delta.dx)
+                .clamp(start ? 0.0 : -limit, start ? limit : 0.0));
+          },
+          onHorizontalDragCancel: _reset,
+          onHorizontalDragEnd: (_) {
+            final boundary =
+                start ? clip.startMs : clip.startMs + clip.durationMs;
+            final time = (boundary + _offset / widget.pixelsPerMs).round();
+            _reset();
+            if (time != boundary) widget.onTrim?.call(time, start);
+          },
+          child: Align(
+            alignment: start ? Alignment.centerLeft : Alignment.centerRight,
+            child: Container(
+              width: 6,
+              height: 25,
+              decoration: BoxDecoration(
+                color: color,
+                borderRadius: BorderRadius.circular(2),
+              ),
+            ),
+          ),
         ),
       ),
     );
@@ -881,11 +912,13 @@ class _TrimHandle extends StatelessWidget {
 /// at the top and a time badge that scrolls horizontally with the timeline.
 class _PlayheadIndicator extends StatelessWidget {
   const _PlayheadIndicator({
+    required this.compact,
     required this.currentTimeMs,
     required this.pixelsPerMs,
     required this.scrollController,
   });
 
+  final bool compact;
   final int currentTimeMs;
   final double pixelsPerMs;
   final ScrollController scrollController;
@@ -905,38 +938,39 @@ class _PlayheadIndicator extends StatelessWidget {
             // Vertical 2px line — starts below the badge and handle.
             Positioned(
               left: x - AppTheme.playheadWidth / 2,
-              top: 24,
+              top: compact ? 0 : 24,
               bottom: 0,
               child: Container(
                 width: AppTheme.playheadWidth,
                 color: AppTheme.playheadColor,
               ),
             ),
-            // Time badge above the playhead handle.
-            Positioned(
-              left: x - 22,
-              top: 0,
-              child: Container(
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 4,
-                  vertical: 1,
-                ),
-                decoration: BoxDecoration(
-                  color: AppTheme.playheadColor,
-                  borderRadius: BorderRadius.circular(3),
-                ),
-                child: Text(
-                  timeLabel,
-                  style: const TextStyle(
-                    color: Colors.white,
-                    fontSize: 10,
-                    fontWeight: FontWeight.w500,
-                    fontFamily: 'monospace',
-                    height: 1.2,
+            // The mobile transport already shows the timecode.
+            if (!compact)
+              Positioned(
+                left: x - 22,
+                top: 0,
+                child: Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 4,
+                    vertical: 1,
+                  ),
+                  decoration: BoxDecoration(
+                    color: AppTheme.playheadColor,
+                    borderRadius: BorderRadius.circular(3),
+                  ),
+                  child: Text(
+                    timeLabel,
+                    style: const TextStyle(
+                      color: Colors.white,
+                      fontSize: 10,
+                      fontWeight: FontWeight.w500,
+                      fontFamily: 'monospace',
+                      height: 1.2,
+                    ),
                   ),
                 ),
               ),
-            ),
             // Triangle handle (12×8) just below the time badge, pointing down.
             Positioned(
               left: x - 6,
@@ -984,6 +1018,7 @@ class _TriangleHandlePainter extends CustomPainter {
 class _TrackHeaderItem extends StatelessWidget {
   const _TrackHeaderItem({
     required this.track,
+    required this.compact,
     required this.color,
     required this.isSoloed,
     required this.onSelect,
@@ -994,6 +1029,7 @@ class _TrackHeaderItem extends StatelessWidget {
   });
 
   final TrackModel track;
+  final bool compact;
   final Color color;
   final bool isSoloed;
   final VoidCallback onSelect;
@@ -1006,6 +1042,64 @@ class _TrackHeaderItem extends StatelessWidget {
   Widget build(BuildContext context) {
     final isAudio = track.trackType == TrackType.audio;
     final muted = track.volume <= 0;
+
+    if (compact) {
+      return SizedBox(
+        height: AppTheme.trackHeight,
+        child: PopupMenuButton<VoidCallback>(
+          tooltip: '${track.name} track controls',
+          onSelected: (action) => action(),
+          itemBuilder: (_) => [
+            PopupMenuItem(value: onSelect, child: const Text('Select track')),
+            PopupMenuItem(
+                value: onToggleVisibility,
+                child: Text(track.visible ? 'Hide track' : 'Show track')),
+            PopupMenuItem(
+                value: onToggleLock,
+                child: Text(track.locked ? 'Unlock track' : 'Lock track')),
+            if (isAudio) ...[
+              PopupMenuItem(
+                  value: onToggleMute,
+                  child: Text(muted ? 'Unmute track' : 'Mute track')),
+              PopupMenuItem(
+                  value: onToggleSolo,
+                  child: Text(isSoloed ? 'Turn solo off' : 'Solo track')),
+            ],
+          ],
+          child: DecoratedBox(
+            decoration: const BoxDecoration(
+              color: AppTheme.surfaceVariant,
+              border: Border(
+                right: BorderSide(color: AppTheme.border),
+                bottom: BorderSide(color: AppTheme.border),
+              ),
+            ),
+            child: Column(
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: [
+                AppIcon(
+                  track.locked
+                      ? AppIcons.lock
+                      : _trackIconPath(track.trackType),
+                  size: 15,
+                  color: track.visible ? color : AppTheme.textDisabled,
+                ),
+                const SizedBox(height: 4),
+                Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 4),
+                  child: Text(
+                    track.name,
+                    overflow: TextOverflow.ellipsis,
+                    maxLines: 1,
+                    style: context.textTheme.labelSmall,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
+    }
 
     return Container(
       height: AppTheme.trackHeight,

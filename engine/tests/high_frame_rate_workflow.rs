@@ -28,9 +28,39 @@ fn number(frame: &FrameData) -> u32 {
 }
 
 #[test]
+fn slipping_a_video_changes_the_source_frames_without_moving_the_clip() {
+    use editors_pro_engine::{
+        api::EditorsProEngine, project::ProjectSettings, timeline::track::TrackType,
+    };
+    let directory = tempfile::tempdir().unwrap();
+    let source = fixture(directory.path(), "all_keyframes");
+    let mut engine = EditorsProEngine::new();
+    engine.initialize().unwrap();
+    engine.create_project("Slip source", Some(ProjectSettings {
+        width: 128, height: 72, fps: 120.0, ..Default::default()
+    })).unwrap();
+    let track = engine.add_track(TrackType::Video, Some("Motion".into())).unwrap();
+    let asset = engine.import_media(&source).unwrap();
+    let clip = engine.add_clip(&track.id, &asset.id, 200, 500).unwrap();
+    assert_eq!(number(&engine.get_frame(200).unwrap()), 0);
+    engine.slip_clip(&clip.id, 750).unwrap();
+    assert_eq!(number(&engine.get_frame(200).unwrap()), 90);
+    assert_eq!(engine.get_timeline_duration(), 700);
+    engine.undo().unwrap();
+    assert_eq!(number(&engine.get_frame(200).unwrap()), 0);
+    engine.redo().unwrap();
+    assert_eq!(number(&engine.get_frame(200).unwrap()), 90);
+    assert!(engine.slip_clip(&clip.id, 1_501).is_err());
+    assert_eq!(engine.get_timeline_duration(), 700);
+    assert_eq!(number(&engine.get_frame(200).unwrap()), 90);
+}
+
+#[test]
 fn timeline_720p_120fps_export_contains_240_distinct_source_frames_and_stereo_audio() {
     use editors_pro_engine::{
-        api::EditorsProEngine, audio::decoder::AudioDecoder, export_engine::ExportSettings,
+        api::{clear_export_cancel_request, request_export_cancel, EditorsProEngine},
+        audio::decoder::AudioDecoder,
+        export_engine::{ExportSettings, ExportStage},
         project::ProjectSettings, timeline::track::TrackType,
     };
     use ffmpeg_next as ff;
@@ -61,16 +91,57 @@ fn timeline_720p_120fps_export_contains_240_distinct_source_frames_and_stereo_au
     let song_asset = engine.import_media(song.to_str().unwrap()).unwrap();
     engine.add_clip(&video.id, &asset.id, 0, 2000).unwrap();
     engine.add_clip(&audio.id, &song_asset.id, 0, 2000).unwrap();
-    let output = directory.path().join("120fps.mp4");
+    let exports = directory.path().join("exports");
+    std::fs::create_dir(&exports).unwrap();
+    let output = exports.join("120fps.mp4");
+    let previous_output = b"Existing export";
+    std::fs::write(&output, previous_output).unwrap();
+
     let mut settings = ExportSettings::hd_720p();
     settings.fps = 120.0;
     settings.audio_sample_rate = 48_000;
-    assert!(
-        engine
-            .export_video(output.to_str().unwrap(), settings, &|_| {})
-            .unwrap()
-            .success
+    let mut small_export = settings.clone();
+    small_export.width = 640;
+    small_export.height = 360;
+    small_export.fps = 24.0;
+    let canceled = engine.export_video(
+        output.to_str().unwrap(),
+        small_export.clone(),
+        &|progress| {
+            if progress.stage == ExportStage::Finalizing {
+                assert_eq!(std::fs::read(&output).unwrap(), previous_output);
+                let staging_prefix = format!(".editors-pro-export-{}-", std::process::id());
+                let stage = std::fs::read_dir(&exports)
+                    .unwrap()
+                    .map(|entry| entry.unwrap())
+                    .find(|entry| entry.file_name().to_string_lossy().starts_with(&staging_prefix))
+                    .expect("Current process must own the export stage");
+                assert!(stage.path().join("120fps.mp4").is_file());
+                request_export_cancel();
+            }
+        },
     );
+    clear_export_cancel_request();
+    assert_eq!(canceled.unwrap_err(), "Export canceled");
+    assert_eq!(std::fs::read(&output).unwrap(), previous_output);
+    assert_eq!(std::fs::read_dir(&exports).unwrap().count(), 1);
+
+    let directory_destination = exports.join("destination-is-directory.mp4");
+    std::fs::create_dir(&directory_destination).unwrap();
+    let failed = engine
+        .export_video(directory_destination.to_str().unwrap(), small_export, &|_| {})
+        .unwrap_err();
+    assert!(failed.starts_with("Failed to publish export:"), "{failed}");
+    assert!(directory_destination.is_dir());
+    std::fs::remove_dir(directory_destination).unwrap();
+    assert_eq!(std::fs::read_dir(&exports).unwrap().count(), 1);
+
+    let result = engine
+        .export_video(output.to_str().unwrap(), settings, &|_| {})
+        .unwrap();
+    assert!(result.success);
+    assert_eq!(result.output_path, output.to_str().unwrap());
+    assert_eq!(std::fs::read_dir(&exports).unwrap().count(), 1);
     if let Some(retained) = std::env::var_os("EDITORS_PRO_QA_OUTPUT_DIR") {
         let retained = std::path::PathBuf::from(retained);
         std::fs::create_dir_all(&retained).unwrap();

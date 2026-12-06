@@ -155,11 +155,14 @@ fn would_overlap_no_overlap() {
 fn would_overlap_yes_overlap() {
     let mut track = Track::new("V1".into(), TrackType::Video, 0);
     let c1 = make_clip(0, 2000);
-    let c1_id = c1.id.clone();
     track.add_clip(c1);
+    let moved = make_clip(4000, 1000);
+    let moved_id = moved.id.clone();
+    track.add_clip(moved);
 
     // Overlap: new clip starts at 1500, existing ends at 2000
-    assert!(track.would_overlap(&c1_id, 1500, 1000));
+    assert!(track.would_overlap(&moved_id, 1500, 1000));
+    assert!(!track.would_overlap(&moved_id, 2000, 1000));
 }
 
 #[test]

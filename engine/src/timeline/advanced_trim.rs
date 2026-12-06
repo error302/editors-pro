@@ -80,10 +80,10 @@ pub struct ClipModification {
 /// video: single-track ripple only, upgrade to multi-track ripple with sync-lock if cross-track sync matters
 pub fn validate_trim(
     params: &AdvancedTrimParams,
-    clip_duration_ms: u64,
+    _clip_duration_ms: u64,
     clip_current_in_ms: i64,
     clip_current_out_ms: i64,
-    clip_current_start_ms: i64,
+    _clip_current_start_ms: i64,
     adjacent_clip_duration_ms: Option<u64>,
     adjacent_clip_current_in_ms: Option<i64>,
     adjacent_clip_current_out_ms: Option<i64>,
@@ -93,7 +93,8 @@ pub fn validate_trim(
         TrimMode::Ripple => {
             // Delta can be negative (clip gets shorter) as long as the clip
             // still has positive duration.
-            let new_duration = (clip_current_out_ms - clip_current_in_ms) + params.delta_ms;
+            let new_duration = i128::from(clip_current_out_ms) - i128::from(clip_current_in_ms)
+                + i128::from(params.delta_ms);
             if new_duration <= 0 {
                 return Err(format!(
                     "Ripple trim would make clip {} zero or negative duration (new duration: {} ms)",
@@ -109,12 +110,18 @@ pub fn validate_trim(
                 .ok_or_else(|| "Roll requires adjacent clip out-point".to_string())?;
 
             // This clip's new out-point = current out + delta
-            let new_out = clip_current_out_ms + params.delta_ms;
+            let new_out = clip_current_out_ms.checked_add(params.delta_ms)
+                .ok_or("Roll would overflow the primary out-point")?;
             if new_out <= clip_current_in_ms {
                 return Err("Roll would make primary clip zero or negative duration".into());
             }
-            // Adjacent clip's new in-point = current in - delta (mirror)
-            let new_adj_in = adj_in - params.delta_ms;
+            // Moving the cut later advances both the left out-point and
+            // the right in-point. The two clip durations change oppositely.
+            let new_adj_in = adj_in.checked_add(params.delta_ms)
+                .ok_or("Roll would overflow the adjacent in-point")?;
+            if new_adj_in < 0 {
+                return Err("Roll would move the adjacent in-point before its source".into());
+            }
             if new_adj_in >= adj_out {
                 return Err("Roll would make adjacent clip zero or negative duration".into());
             }
@@ -123,13 +130,14 @@ pub fn validate_trim(
         TrimMode::Slip => {
             // Slip changes in/out by delta. Source media must have enough headroom.
             // video: slip is unconstrained, upgrade to source media bounds check if user can slip past clip start/end
-            let new_in = clip_current_in_ms + params.delta_ms;
-            let new_out = clip_current_out_ms + params.delta_ms;
+            let new_in = clip_current_in_ms.checked_add(params.delta_ms)
+                .ok_or("Slip would overflow the in-point")?;
+            clip_current_out_ms.checked_add(params.delta_ms)
+                .ok_or("Slip would overflow the out-point")?;
             if new_in < 0 {
                 return Err("Slip would move in-point before source start".into());
             }
             // We don't know source duration here — the caller should also check.
-            let _ = new_out;
             Ok(())
         }
         TrimMode::Slide => {

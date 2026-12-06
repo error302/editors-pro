@@ -219,7 +219,13 @@ mod bench {
     #[test]
     fn test_all_effects_have_gpu_descriptors() {
         let gpu_effects = GpuFilterDispatcher::gpu_accelerated_effects();
-        assert_eq!(gpu_effects.len(), 11, "Should have 11 GPU-accelerated effects");
+        let expected = [
+            "blur", "brightness", "chroma_key", "contrast", "grayscale", "hue_rotate",
+            "invert", "saturation", "sepia", "sharpen", "temperature", "vignette",
+        ];
+        let mut advertised = gpu_effects.to_vec();
+        advertised.sort_unstable();
+        assert_eq!(advertised, expected);
 
         // Verify each effect can create a descriptor
         for &effect_name in gpu_effects {

@@ -10,6 +10,7 @@ pub mod cloud;
 pub mod decoder;
 pub mod effects;
 pub mod export_engine;
+pub mod photo_lab;
 pub mod pipeline;
 pub mod project;
 pub mod proxy;

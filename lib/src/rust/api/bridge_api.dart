@@ -92,6 +92,7 @@ class TrackInfo {
   final bool locked;
   final bool visible;
   final double volume;
+  final bool isOverlay;
 
   /// Phase F.5: clips on this track. The engine's TrackStateDto includes
   /// a clips list; this field parses it so Flutter can look up asset_ids.
@@ -104,6 +105,7 @@ class TrackInfo {
     this.locked = false,
     this.visible = true,
     this.volume = 1.0,
+    this.isOverlay = false,
     this.clips = const [],
   });
 
@@ -114,6 +116,7 @@ class TrackInfo {
         locked: json['locked'] as bool? ?? false,
         visible: json['visible'] as bool? ?? true,
         volume: (json['volume'] as num?)?.toDouble() ?? 1.0,
+        isOverlay: json['is_overlay'] as bool? ?? false,
         clips: (json['clips'] as List?)
                 ?.map((e) => ClipStateInfo.fromJson(e as Map<String, dynamic>))
                 .toList() ??
@@ -132,8 +135,12 @@ class ClipStateInfo {
   final int trimEndMs;
   final double speed;
   final double opacity;
+  final double volume;
+  final bool muted;
   final Map<String, dynamic> properties;
   final List<EffectInfo> effects;
+  final TransitionInfo? transitionIn;
+  final TransitionInfo? transitionOut;
 
   const ClipStateInfo({
     required this.id,
@@ -144,8 +151,12 @@ class ClipStateInfo {
     this.trimEndMs = 0,
     this.speed = 1.0,
     this.opacity = 1.0,
+    this.volume = 1.0,
+    this.muted = false,
     this.properties = const {},
     this.effects = const [],
+    this.transitionIn,
+    this.transitionOut,
   });
 
   factory ClipStateInfo.fromJson(Map<String, dynamic> json) => ClipStateInfo(
@@ -157,11 +168,21 @@ class ClipStateInfo {
         trimEndMs: (json['trim_end_ms'] as num?)?.toInt() ?? 0,
         speed: (json['speed'] as num?)?.toDouble() ?? 1.0,
         opacity: (json['opacity'] as num?)?.toDouble() ?? 1.0,
+        volume: (json['volume'] as num?)?.toDouble() ?? 1.0,
+        muted: json['muted'] as bool? ?? false,
         properties:
             Map<String, dynamic>.from(json['properties'] as Map? ?? const {}),
         effects: (json['effects'] as List? ?? const [])
             .map((e) => EffectInfo.fromJson(e as Map<String, dynamic>))
             .toList(),
+        transitionIn: switch (json['transition_in']) {
+          final Map<String, dynamic> info => TransitionInfo.fromJson(info),
+          _ => null,
+        },
+        transitionOut: switch (json['transition_out']) {
+          final Map<String, dynamic> info => TransitionInfo.fromJson(info),
+          _ => null,
+        },
       );
 }
 
@@ -558,20 +579,29 @@ class TransitionInfo {
   final String id;
   final String transitionType;
   final int durationMs;
+  final String easing;
   final String direction;
+  final String fromClipId;
+  final String toClipId;
 
   const TransitionInfo({
     required this.id,
     required this.transitionType,
     required this.durationMs,
+    this.easing = 'auto',
     required this.direction,
+    this.fromClipId = '',
+    this.toClipId = '',
   });
 
   factory TransitionInfo.fromJson(Map<String, dynamic> json) => TransitionInfo(
         id: json['id'] as String,
         transitionType: json['transition_type'] as String,
         durationMs: json['duration_ms'] as int,
-        direction: json['direction'] as String,
+        easing: json['easing'] as String? ?? 'auto',
+        direction: json['direction'] as String? ?? '',
+        fromClipId: json['from_clip_id'] as String? ?? '',
+        toClipId: json['to_clip_id'] as String? ?? '',
       );
 }
 
@@ -580,18 +610,24 @@ class TransitionTypeInfo {
   final String name;
   final String displayName;
   final String category;
+  final String icon;
+  final int defaultDurationMs;
 
   const TransitionTypeInfo({
     required this.name,
     required this.displayName,
     required this.category,
+    this.icon = 'transition',
+    this.defaultDurationMs = 500,
   });
 
   factory TransitionTypeInfo.fromJson(Map<String, dynamic> json) =>
       TransitionTypeInfo(
         name: json['name'] as String,
-        displayName: json['display_name'] as String,
-        category: json['category'] as String,
+        displayName: (json['display_name'] ?? json['name']) as String,
+        category: json['category'] as String? ?? 'Basic',
+        icon: json['icon'] as String? ?? 'transition',
+        defaultDurationMs: (json['default_duration_ms'] as num?)?.toInt() ?? 500,
       );
 }
 
@@ -1213,6 +1249,30 @@ class EditorsProEngineApi {
   // ─── Lifecycle ────────────────────────────────────────────────────
 
   /// Initialize the engine.
+  Future<(int, int)> probePhoto(String source) async {
+    final dimensions = await _call<Map<String, dynamic>>('probe_photo', {
+      'source': source,
+    });
+    return (dimensions['width'] as int, dimensions['height'] as int);
+  }
+
+  Future<(int, int)> renderPhoto({
+    required String source,
+    required String destination,
+    required Map<String, Object> recipe,
+    required String format,
+    int? previewSize,
+  }) async {
+    final dimensions = await _call<Map<String, dynamic>>('render_photo', {
+      'source': source,
+      'destination': destination,
+      'recipe': recipe,
+      'format': format,
+      if (previewSize != null) 'preview_size': previewSize,
+    });
+    return (dimensions['width'] as int, dimensions['height'] as int);
+  }
+
   Future<void> initialize() async {
     return await _call<void>('initialize', {});
   }
@@ -1248,6 +1308,14 @@ class EditorsProEngineApi {
     return await _call<void>('save_project', {'path': filePath});
   }
 
+  /// Return the duration from the same native operation that saves the timeline.
+  Future<int?> saveProjectAndGetDuration({required String filePath}) async {
+    return await _call<int?>('save_project', {
+      'path': filePath,
+      'include_duration': true,
+    });
+  }
+
   /// Load a project from an .epp file.
   Future<ProjectInfo> loadProject({required String filePath}) async {
     final result = await _call<dynamic>('load_project', {'path': filePath});
@@ -1276,6 +1344,33 @@ class EditorsProEngineApi {
   }
 
   /// Add a clip to a track.
+  Future<ClipInfo> addOverlay({required String assetId, required int startMs}) async {
+    final result = await _call<dynamic>('add_overlay', {
+      'asset_id': assetId,
+      'start_ms': startMs,
+    });
+    return ClipInfo.fromJson(result as Map<String, dynamic>);
+  }
+
+  Future<Map<String, double>> getOverlayLayout(String clipId, int timeMs) async {
+    final result = await _call<dynamic>('get_overlay_layout', {
+      'clip_id': clipId,
+      'time_ms': timeMs,
+    });
+    return (result as Map).map((key, value) =>
+        MapEntry(key as String, (value as num).toDouble()));
+  }
+
+  Future<void> setOverlayLayout(
+      String clipId, int timeMs, String property, double value) async {
+    await _call<dynamic>('set_overlay_layout', {
+      'clip_id': clipId,
+      'time_ms': timeMs,
+      'property': property,
+      'value': value,
+    });
+  }
+
   Future<ClipInfo> addClip({
     required String trackId,
     required String assetId,
@@ -1299,6 +1394,62 @@ class EditorsProEngineApi {
     });
     return value == null ? null : ClipInfo.fromJson(value as Map<String, dynamic>);
   }
+
+  Future<void> setClipAudio({
+    required String clipId,
+    double? volume,
+    bool? muted,
+  }) =>
+      _call<void>('set_clip_audio', {
+        'clip_id': clipId,
+        if (volume != null) 'volume': volume,
+        if (muted != null) 'muted': muted,
+      });
+
+  /// Swap the clip's media while keeping its timeline interval.
+  Future<void> replaceClipSource({
+    required String clipId,
+    required String assetId,
+  }) =>
+      _call<void>('replace_clip_source', {
+        'clip_id': clipId,
+        'asset_id': assetId,
+      });
+
+  /// Set the clip's source in-point while keeping its timeline interval.
+  Future<void> slipClip({required String clipId, required int sourceStartMs}) =>
+      _call<void>('slip_clip', {'clip_id': clipId, 'source_start_ms': sourceStartMs});
+
+  Future<void> rollCut({
+    required String leftId,
+    required String rightId,
+    required int expectedCutMs,
+    required int newCutMs,
+  }) =>
+      _call<void>('roll_cut', {
+        'left_id': leftId,
+        'right_id': rightId,
+        'expected_cut_ms': expectedCutMs,
+        'new_cut_ms': newCutMs,
+      });
+
+  /// Move the middle clip and adjust its two adjoining clips.
+  Future<void> slideClip({
+    required String leftId,
+    required String clipId,
+    required String rightId,
+    required int expectedStartMs,
+    required int expectedDurationMs,
+    required int newStartMs,
+  }) =>
+      _call<void>('slide_clip', {
+        'left_id': leftId,
+        'clip_id': clipId,
+        'right_id': rightId,
+        'expected_start_ms': expectedStartMs,
+        'expected_duration_ms': expectedDurationMs,
+        'new_start_ms': newStartMs,
+      });
 
   /// Replace the visual adjustment stack as one undo operation.
   Future<void> applyEffectRecipe({required String clipId, required String recipeJson}) =>
@@ -1331,6 +1482,43 @@ class EditorsProEngineApi {
       ClipInfo.fromJson(list[0] as Map<String, dynamic>),
       ClipInfo.fromJson(list[1] as Map<String, dynamic>),
     );
+  }
+
+  Future<List<ClipInfo>> splitClipBatch({
+    required String projectId,
+    required String trackId,
+    required String clipId,
+    required String assetId,
+    required int startMs,
+    required int durationMs,
+    required int trimStartMs,
+    required int trimEndMs,
+    required double speed,
+    required List<int> timesMs,
+    ({int startMs, int endMs})? keep,
+  }) async {
+    final clip = {
+      'project_id': projectId,
+      'track_id': trackId,
+      'clip_id': clipId,
+      'asset_id': assetId,
+      'start_ms': startMs,
+      'duration_ms': durationMs,
+      'trim_start_ms': trimStartMs,
+      'trim_end_ms': trimEndMs,
+      'speed': speed,
+      'times_ms': timesMs,
+    };
+    final result = keep == null
+        ? await _call<List<dynamic>>('split_clip_batch', clip)
+        : await _call<List<dynamic>>('edit_clip_range', {
+            'clip': clip,
+            'keep_start_ms': keep.startMs,
+            'keep_end_ms': keep.endMs,
+          });
+    return result
+        .map((item) => ClipInfo.fromJson(item as Map<String, dynamic>))
+        .toList(growable: false);
   }
 
   /// Move a clip to a new position on the timeline.
@@ -1725,12 +1913,14 @@ class EditorsProEngineApi {
     required String transitionType,
     required BigInt durationMs,
     required String direction,
+    String easing = 'auto',
   }) async {
     final result = await _call<dynamic>('add_transition', {
       'clip_id': clipId,
       'transition_type': transitionType,
       'duration_ms': durationMs.toString(),
       'direction': direction,
+      'easing': easing,
     });
     return TransitionInfo.fromJson(result as Map<String, dynamic>);
   }
@@ -2633,6 +2823,7 @@ Future<String> replaceSky({
 /// See persona/skills/beat-sync-cut/SKILL.md.
 Future<Map<String, dynamic>> detectBeats({
   required String samplesBase64,
+  int? channels,
   int sampleRate = 44100,
   int windowSize = 1024,
   int hopSize = 512,
@@ -2641,6 +2832,7 @@ Future<Map<String, dynamic>> detectBeats({
 }) async {
   final result = await RustLib.instance.api._call<dynamic>('detect_beats', {
     'samples': samplesBase64,
+    if (channels != null) 'channels': channels,
     'sample_rate': sampleRate,
     'window_size': windowSize,
     'hop_size': hopSize,

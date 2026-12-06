@@ -102,7 +102,8 @@ impl GpuFilterDispatcher {
             }
             "blur" => {
                 let radius = param_value(params, "radius").unwrap_or(5.0);
-                let sigma = param_value(params, "sigma").unwrap_or(radius / 2.0);
+                let sigma = params.iter().find(|param| param.name == "sigma")
+                    .map_or(radius / 2.0, |param| param.value);
                 // Horizontal pass first (direction=0)
                 Some(GpuFilterDescriptor::new(
                     "blur",
@@ -158,17 +159,19 @@ impl GpuFilterDispatcher {
                 ))
             }
             "chroma_key" => {
-                let target_hue = param_value(params, "target_hue").unwrap_or(120.0);
-                let hue_tolerance = param_value(params, "hue_tolerance").unwrap_or(30.0);
-                let saturation_tolerance = param_value(params, "saturation_tolerance").unwrap_or(0.4);
-                let softness = param_value(params, "softness").unwrap_or(0.15);
-                let spill_suppression = param_value(params, "spill_suppression").unwrap_or(0.5);
+                let config = super::chroma_key::ChromaKeyConfig::from_parameters(params);
                 // chroma_key shader uses its own uniform layout:
                 //   Params: target_hue, hue_tolerance, saturation_tolerance, softness
                 //   SpillParams: spill_suppression, pad1, pad2, pad3
                 Some(GpuFilterDescriptor::new(
                     "chroma_key",
-                    vec![target_hue, hue_tolerance, saturation_tolerance, softness, spill_suppression],
+                    vec![
+                        config.target_hue,
+                        config.hue_tolerance,
+                        config.saturation_tolerance,
+                        config.softness,
+                        config.spill_suppression,
+                    ],
                 ))
             }
             _ => None,
@@ -231,7 +234,7 @@ mod tests {
     use super::*;
 
     fn make_param(name: &str, value: f32) -> EffectParameter {
-        EffectParameter::new(name, name, value, -10.0, 10.0, 0.01)
+        EffectParameter::new(name, name, value, -360.0, 360.0, 0.01)
     }
 
     #[test]
@@ -375,9 +378,14 @@ mod tests {
 
     #[test]
     fn test_chroma_key_descriptor_defaults() {
-        let desc = GpuFilterDispatcher::create_descriptor("chroma_key", &[]).unwrap();
-        assert_eq!(desc.shader_name, "chroma_key");
-        assert_eq!(desc.params[0], 120.0); // default target_hue (green)
+        let desc = GpuFilterDispatcher::create_descriptor(
+            "chroma_key",
+            &[make_param("target_hue", 240.0)],
+        ).unwrap();
+        assert_eq!(desc.params, vec![240.0, 30.0, 0.4, 0.15, 0.5]);
+
+        let blur = GpuFilterDispatcher::create_descriptor("blur", &[make_param("radius", 6.0)]).unwrap();
+        assert_eq!(blur.params[1], 3.0);
     }
 
     #[test]

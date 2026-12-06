@@ -173,53 +173,116 @@ impl Timeline {
 
     /// Split a clip at the given timestamp
     pub fn split_clip(&mut self, clip_id: &str, time_ms: u64) -> Result<(Clip, Clip), String> {
-        // Find the track containing the clip
-        let track_id = self
-            .tracks
-            .iter()
-            .find(|t| t.find_clip(clip_id).is_some())
-            .map(|t| t.id.clone())
-            .ok_or_else(|| format!("Clip {} not found", clip_id))?;
+        let [left, right]: [Clip; 2] = self.split_clip_many(clip_id, &[time_ms])?
+            .try_into().map_err(|_| "Split did not produce two clips")?;
+        Ok((left, right))
+    }
 
-        // Get the original clip data
-        let original = self
-            .find_clip(clip_id)
-            .map(|(_, c)| c.clone())
-            .ok_or_else(|| format!("Clip {} not found", clip_id))?;
+    pub(crate) fn split_clip_many(&mut self, clip_id: &str, times_ms: &[u64]) -> Result<Vec<Clip>, String> {
+        self.replace_clip_range(clip_id, None, times_ms)
+    }
 
-        let track = self.find_track(&track_id).ok_or("Track not found")?;
-        if track.locked { return Err("Track is locked".into()); }
+    pub(crate) fn replace_clip_range(
+        &mut self,
+        clip_id: &str,
+        keep: Option<(u64, u64)>,
+        times_ms: &[u64],
+    ) -> Result<Vec<Clip>, String> {
+        let (track, original) = self.find_clip(clip_id)
+            .ok_or_else(|| format!("Clip {} not found", clip_id))?;
+        if track.locked || original.is_edit_locked() {
+            return Err("Track or clip is locked".into());
+        }
+        let track_id = track.id.clone();
         for clip in self.tracks.iter().flat_map(|t| &t.clips) { clip.checked_end_ms()?; }
-        let (left_clip, right_clip) = original.split_at(time_ms)?;
 
-        let left_clone = left_clip.clone();
-        let right_clone = right_clip.clone();
+        let end = original.checked_end_ms()?;
+        let (keep_start, keep_end) = keep.unwrap_or((original.start_ms, end));
+        if keep_start < original.start_ms || keep_end > end || keep_start >= keep_end {
+            return Err("Choose a positive range within the reviewed clip".into());
+        }
+        let keep_in = keep_start == original.start_ms;
+        let keep_out = keep_end == end;
+        if times_ms.is_empty() && keep_in && keep_out {
+            return Err("The proposed edit does not change the clip".into());
+        }
+        if times_ms.len() > 8 || times_ms.windows(2).any(|pair| pair[0] >= pair[1])
+            || times_ms.iter().any(|time| *time <= keep_start || *time >= keep_end)
+        {
+            return Err("Choose up to eight increasing split times inside the retained range".into());
+        }
+        let speed = original.constant_speed_for_edit()?;
+        original.trim_start_ms
+            .checked_add(Clip::source_delta(original.duration_ms, speed)?)
+            .and_then(|value| value.checked_add(original.trim_end_ms))
+            .ok_or("Source trim overflow")?;
 
-        // Validate first, then replace in one track publication. No fallible
-        // source-range operation occurs after the original is removed.
+        // Source edges are measured from the original. Fractional-speed
+        // rounding cannot accumulate across trims and cuts.
+        let boundaries: Vec<_> = std::iter::once(keep_start)
+            .chain(times_ms.iter().copied())
+            .chain(std::iter::once(keep_end))
+            .collect();
+        let mut pieces = Vec::with_capacity(times_ms.len() + 1);
+        for edge in boundaries.windows(2) {
+            let mut piece = if times_ms.is_empty() {
+                original.clone()
+            } else {
+                original.independent_copy()
+            };
+            piece.start_ms = edge[0];
+            piece.duration_ms = edge[1] - edge[0];
+            piece.trim_start_ms += Clip::source_delta(edge[0] - original.start_ms, speed)?;
+            piece.trim_end_ms += Clip::source_delta(end - edge[1], speed)?;
+            if edge[0] != original.start_ms {
+                piece.transition_in = None;
+            }
+            if edge[1] != end {
+                piece.transition_out = None;
+            }
+            pieces.push(piece);
+        }
+        let first = &pieces[0];
+        let last = pieces.last().ok_or("Split did not produce a final clip")?;
+
+        // Validate linked neighbors before publishing a replacement track.
         let mut candidate = track.clone();
         for neighbor in &mut candidate.clips {
             if neighbor.id == original.id { continue; }
-            for link in [&mut neighbor.transition_in, &mut neighbor.transition_out].into_iter().flatten() {
+            let locked = neighbor.is_edit_locked();
+            for slot in [&mut neighbor.transition_in, &mut neighbor.transition_out] {
+                let Some(link) = slot else { continue };
                 if link.from_clip_id != original.id && link.to_clip_id != original.id { continue; }
-                if neighbor.properties.get("locked").and_then(serde_json::Value::as_bool) == Some(true) {
+                let detach = (link.from_clip_id == original.id && !keep_out)
+                    || (link.to_clip_id == original.id && !keep_in);
+                // A trim-only plan keeps the clip ID. A retained boundary
+                // already points to the correct clip and needs no edit.
+                if !detach && times_ms.is_empty() {
+                    continue;
+                }
+                if locked {
                     return Err("A linked neighboring clip is locked".into());
                 }
-                if link.from_clip_id == original.id { link.from_clip_id = right_clone.id.clone(); }
-                if link.to_clip_id == original.id { link.to_clip_id = left_clone.id.clone(); }
-                if let Some(boundary) = [&left_clone.transition_in, &right_clone.transition_out]
+                if detach {
+                    *slot = None;
+                    continue;
+                }
+                if link.from_clip_id == original.id { link.from_clip_id = last.id.clone(); }
+                if link.to_clip_id == original.id { link.to_clip_id = first.id.clone(); }
+                if let Some(boundary) = [&first.transition_in, &last.transition_out]
                     .into_iter().flatten().find(|b| b.from_clip_id == link.from_clip_id && b.to_clip_id == link.to_clip_id) {
                     link.id = boundary.id.clone();
                 }
             }
         }
         candidate.remove_clip(clip_id);
-        candidate.add_clip(left_clip);
-        candidate.add_clip(right_clip);
+        for piece in &pieces {
+            candidate.add_clip(piece.clone());
+        }
         *self.find_track_mut(&track_id).ok_or("Track not found")? = candidate;
         self.recalculate_duration();
 
-        Ok((left_clone, right_clone))
+        Ok(pieces)
     }
 
     /// Recalculate the total timeline duration based on all clips

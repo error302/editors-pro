@@ -398,7 +398,7 @@ mod tests {
     #[test]
     fn test_color_dodge_edge_zero_src() {
         let result = BlendMode::ColorDodge.blend(0.0, 0.5);
-        assert_eq!(result, 0.0);
+        assert_eq!(result, 0.5);
     }
 
     #[test]

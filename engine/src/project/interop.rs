@@ -182,6 +182,7 @@ pub fn export_fcpxml(timeline: &InteropTimeline) -> String {
 ///
 /// video: OpenTimelineIO 0.17, upgrade to 0.18 when the spec finalizes
 pub fn export_otio(timeline: &InteropTimeline) -> String {
+    let rate = f64::from(timeline.frame_rate_num) / f64::from(timeline.frame_rate_den);
     let mut out = String::new();
     out.push_str("{\n");
     out.push_str("  \"OTIO_SCHEMA\": \"Timeline.1\",\n");
@@ -207,11 +208,6 @@ pub fn export_otio(timeline: &InteropTimeline) -> String {
 
     let n = sorted_clips.len();
     for (i, clip) in sorted_clips.iter().enumerate() {
-        let duration_frames = ms_to_frames(
-            clip.timeline_end_ms - clip.timeline_start_ms,
-            timeline.frame_rate_num,
-            timeline.frame_rate_den,
-        );
         let src_start_frames = ms_to_frames(
             clip.source_in_ms,
             timeline.frame_rate_num,
@@ -228,10 +224,8 @@ pub fn export_otio(timeline: &InteropTimeline) -> String {
         out.push_str(&format!("            \"name\": {},\n", serde_json::to_string(&clip.name).unwrap()));
         out.push_str("            \"source_range\": {\n");
         out.push_str("              \"OTIO_SCHEMA\": \"TimeRange.1\",\n");
-        out.push_str(&format!("              \"start_time\": {{ \"OTIO_SCHEMA\": \"RationalTime.1\", \"value\": {}, \"rate\": {}/{} }},\n",
-            src_start_frames, timeline.frame_rate_num, timeline.frame_rate_den));
-        out.push_str(&format!("              \"duration\": {{ \"OTIO_SCHEMA\": \"RationalTime.1\", \"value\": {}, \"rate\": {}/{} }}\n",
-            src_duration_frames, timeline.frame_rate_num, timeline.frame_rate_den));
+        out.push_str(&format!("              \"start_time\": {{ \"OTIO_SCHEMA\": \"RationalTime.1\", \"value\": {src_start_frames}, \"rate\": {rate} }},\n"));
+        out.push_str(&format!("              \"duration\": {{ \"OTIO_SCHEMA\": \"RationalTime.1\", \"value\": {src_duration_frames}, \"rate\": {rate} }}\n"));
         out.push_str("            },\n");
         out.push_str("            \"media_reference\": {\n");
         out.push_str("              \"OTIO_SCHEMA\": \"ExternalReference.1\",\n");
@@ -337,7 +331,14 @@ mod tests {
         assert!(json.starts_with("{"));
         assert!(json.contains("\"OTIO_SCHEMA\": \"Timeline.1\""));
         // Parse to verify it's valid JSON
-        let _: serde_json::Value = serde_json::from_str(&json).expect("OTIO output must be valid JSON");
+        let parsed: serde_json::Value = serde_json::from_str(&json).expect("OTIO output must be valid JSON");
+        let clip = &parsed["tracks"]["children"][0]["children"][1];
+        let range = &clip["source_range"];
+        let rate = 24000.0 / 1001.0;
+        assert!((range["start_time"]["rate"].as_f64().unwrap() - rate).abs() < 1e-12);
+        assert!((range["duration"]["rate"].as_f64().unwrap() - rate).abs() < 1e-12);
+        assert_eq!(range["start_time"]["value"], 12);
+        assert_eq!(range["duration"]["value"], 48);
     }
 
     #[test]

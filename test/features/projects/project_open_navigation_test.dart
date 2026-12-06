@@ -1,6 +1,8 @@
 import 'dart:async';
 
 import 'package:editors_pro/core/services/engine_service.dart';
+import 'package:editors_pro/core/services/export_job_journal.dart';
+import 'package:editors_pro/features/export/providers/export_provider.dart';
 import 'package:editors_pro/data/models/project_model.dart';
 import 'package:editors_pro/features/projects/presentation/project_home_screen.dart';
 import 'package:editors_pro/features/projects/providers/project_provider.dart';
@@ -22,6 +24,43 @@ const _savedProject = ProjectModel(
 );
 
 void main() {
+  testWidgets('recovery opens export only after loading the owning project',
+      (tester) async {
+    EngineService.instance.dispose();
+    late _DelayedProjectNotifier notifier;
+    final router = GoRouter(routes: [
+      GoRoute(path: '/', builder: (_, __) => const ProjectHomeScreen()),
+      GoRoute(
+        path: '/export/:projectId',
+        builder: (_, state) => Scaffold(
+          body: Text('Export ${state.pathParameters['projectId']}'),
+        ),
+      ),
+    ]);
+    addTearDown(router.dispose);
+    await tester.pumpWidget(ProviderScope(
+      overrides: [
+        projectProvider.overrideWith((ref) => notifier = _DelayedProjectNotifier(ref)),
+        interruptedExportProvider.overrideWith((ref) => const InterruptedExport(
+          projectId: 'saved-project',
+          outputName: 'export_100.mp4',
+          preset: '720p',
+          codec: 'H.264',
+          format: 'MP4',
+          fps: 30,
+        )),
+      ],
+      child: MaterialApp.router(routerConfig: router),
+    ));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Export interrupted'));
+    await tester.pump();
+    expect(find.byType(ProjectHomeScreen), findsOneWidget);
+    notifier.opened.complete(true);
+    await tester.pumpAndSettle();
+    expect(find.text('Export saved-project'), findsOneWidget);
+  });
+
   testWidgets('Edit navigates after loading disposes the tapped project card', (tester) async {
     EngineService.instance.dispose();
     late _DelayedProjectNotifier notifier;

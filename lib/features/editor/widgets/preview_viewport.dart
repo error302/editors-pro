@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:collection';
 import 'dart:developer' as developer;
+import 'dart:ui' show FontFeature;
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
@@ -26,7 +27,9 @@ enum SafeZoneType { actionSafe, titleSafe, centerCross, thirds, centerMarker }
 /// - Debounced scrub rendering during manual seek
 /// - Frame prefetch during idle for smoother playback startup
 class PreviewViewport extends ConsumerStatefulWidget {
-  const PreviewViewport({super.key, this.frameLoader});
+  const PreviewViewport({super.key, this.frameLoader, this.compact = false});
+
+  final bool compact;
 
   /// Tests can exercise caching and mutation refresh without loading native code.
   @visibleForTesting
@@ -224,7 +227,7 @@ class _PreviewViewportState extends ConsumerState<PreviewViewport> {
       child: Column(
         children: [
           // Overlay toggle toolbar (above preview)
-          _buildOverlayToolbar(context, editorState),
+          if (!widget.compact) _buildOverlayToolbar(context, editorState),
 
           // Preview area
           Expanded(
@@ -254,7 +257,8 @@ class _PreviewViewportState extends ConsumerState<PreviewViewport> {
                       _buildTransformHandles(context, editorState),
 
                       // Playback controls overlay
-                      if (!editorState.isPlaying &&
+                      if (!widget.compact &&
+                          !editorState.isPlaying &&
                           editorState.selectedClipId == null)
                         Center(
                           child: GestureDetector(
@@ -324,8 +328,87 @@ class _PreviewViewportState extends ConsumerState<PreviewViewport> {
           ),
 
           // Scrub bar below preview
-          _buildScrubBar(context, editorState),
+          if (widget.compact)
+            _buildMobileTransport(context, editorState)
+          else
+            _buildScrubBar(context, editorState),
         ],
+      ),
+    );
+  }
+
+  Widget _buildMobileTransport(BuildContext context, EditorState state) {
+    final editor = ref.read(editorProvider.notifier);
+    final hasMedia = state.durationMs > 0 && !state.isImporting;
+    void step(int direction) {
+      if (state.isPlaying) editor.togglePlayback();
+      editor.seekTo(_stepFrame(state.currentTimeMs, direction));
+    }
+
+    return Material(
+      color: AppTheme.surface,
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 4),
+        child: Row(
+          children: [
+            Expanded(
+              child: Semantics(
+                label: 'Playhead time',
+                child: Text(
+                  Duration(milliseconds: state.currentTimeMs).formatted,
+                  textAlign: TextAlign.center,
+                  overflow: TextOverflow.ellipsis,
+                  style: context.textTheme.labelMedium?.copyWith(
+                    fontFeatures: const [FontFeature.tabularFigures()],
+                  ),
+                ),
+              ),
+            ),
+            IconButton(
+              tooltip: 'Previous frame',
+              onPressed:
+                  hasMedia && state.currentTimeMs > 0 ? () => step(-1) : null,
+              icon: const Icon(Icons.skip_previous, size: 20),
+            ),
+            IconButton.filledTonal(
+              tooltip: state.isPlaying ? 'Pause' : 'Play',
+              onPressed: hasMedia ? editor.togglePlayback : null,
+              icon: Icon(state.isPlaying ? Icons.pause : Icons.play_arrow,
+                  size: 22),
+            ),
+            IconButton(
+              tooltip: 'Next frame',
+              onPressed: hasMedia && state.currentTimeMs < state.durationMs
+                  ? () => step(1)
+                  : null,
+              icon: const Icon(Icons.skip_next, size: 20),
+            ),
+            Expanded(
+              child: Semantics(
+                label: 'Project duration',
+                child: Text(
+                  Duration(milliseconds: state.durationMs).formatted,
+                  textAlign: TextAlign.center,
+                  overflow: TextOverflow.ellipsis,
+                  style: context.textTheme.labelSmall?.copyWith(
+                    color: AppTheme.textSecondary,
+                    fontFeatures: const [FontFeature.tabularFigures()],
+                  ),
+                ),
+              ),
+            ),
+            GestureDetector(
+              onLongPress: _showSafeZonePicker,
+              child: IconButton(
+                tooltip: 'Safe zones',
+                isSelected: _showSafeZones,
+                onPressed: () =>
+                    setState(() => _showSafeZones = !_showSafeZones),
+                icon: const Icon(Icons.crop_free, size: 17),
+              ),
+            ),
+          ],
+        ),
       ),
     );
   }

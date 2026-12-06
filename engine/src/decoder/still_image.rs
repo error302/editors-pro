@@ -42,24 +42,7 @@ fn validate_dimensions(width: u32, height: u32) -> Result<(), String> {
 }
 
 pub fn decode(path: &str) -> Result<FrameData, String> {
-    let mut reader = ImageReader::open(path)
-        .map_err(|error| format!("Could not open image: {error}"))?
-        .with_guessed_format()
-        .map_err(|error| format!("Could not identify image format: {error}"))?;
-
-    let mut limits = Limits::default();
-    limits.max_image_width = Some(MAX_IMAGE_DIMENSION);
-    limits.max_image_height = Some(MAX_IMAGE_DIMENSION);
-    limits.max_alloc = Some(MAX_DECODE_ALLOCATION);
-    reader.limits(limits);
-
-    let mut decoder = reader
-        .into_decoder()
-        .map_err(|error| format!("Could not read image: {error}"))?;
-    let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
-    let mut image = image::DynamicImage::from_decoder(decoder)
-        .map_err(|error| format!("Could not decode image: {error}"))?;
-    image.apply_orientation(orientation);
+    let mut image = load_oriented(path, None)?;
     if image.width() > MAX_FRAME_DIMENSION || image.height() > MAX_FRAME_DIMENSION {
         image = image.thumbnail(MAX_FRAME_DIMENSION, MAX_FRAME_DIMENSION);
     }
@@ -74,6 +57,38 @@ pub fn decode(path: &str) -> Result<FrameData, String> {
         is_keyframe: true,
         pooled: false,
     })
+}
+
+pub(crate) fn load_oriented(
+    path: &str,
+    max_pixels: Option<u64>,
+) -> Result<image::DynamicImage, String> {
+    let mut reader = ImageReader::open(path)
+        .map_err(|error| format!("Could not open image: {error}"))?
+        .with_guessed_format()
+        .map_err(|error| format!("Could not identify image format: {error}"))?;
+
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(MAX_IMAGE_DIMENSION);
+    limits.max_image_height = Some(MAX_IMAGE_DIMENSION);
+    limits.max_alloc = Some(MAX_DECODE_ALLOCATION);
+    reader.limits(limits);
+
+    let mut decoder = reader
+        .into_decoder()
+        .map_err(|error| format!("Could not read image: {error}"))?;
+    let (width, height) = decoder.dimensions();
+    validate_dimensions(width, height)?;
+    if let Some(limit) = max_pixels {
+        if u64::from(width) * u64::from(height) > limit {
+            return Err(format!("The photo exceeds the {limit} pixel limit"));
+        }
+    }
+    let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
+    let mut image = image::DynamicImage::from_decoder(decoder)
+        .map_err(|error| format!("Could not decode image: {error}"))?;
+    image.apply_orientation(orientation);
+    Ok(image)
 }
 
 #[cfg(test)]

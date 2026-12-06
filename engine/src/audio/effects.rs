@@ -125,7 +125,7 @@ mod tests {
 
     #[test]
     fn test_eq_chain_passthrough() {
-        // EQ with all bands at 0 dB gain should be ~identity
+        // The passband retains a 1 kHz tone after the filters settle.
         let settings = EqSettings {
             enabled: true,
             high_pass_hz: 20.0,
@@ -141,13 +141,14 @@ mod tests {
                 EqBand { frequency: 10000.0, gain_db: 0.0, q: 1.0, enabled: false },
             ],
         };
-        let samples = vec![0.3f32, -0.2, 0.5, -0.4, 0.1];
+        let samples: Vec<f32> = (0..4410)
+            .map(|i| 0.5 * (std::f32::consts::TAU * 1000.0 * i as f32 / 44100.0).sin())
+            .collect();
         let result = apply_eq_chain(&samples, 44100, &settings);
         assert_eq!(result.len(), samples.len());
-        // Should be near-passthrough (HPF at 20 Hz + LPF at 20 kHz + all bands disabled)
-        for (orig, filtered) in samples.iter().zip(result.iter()) {
-            assert!((orig - filtered).abs() < 0.05, "expected near-passthrough, got {} vs {}", orig, filtered);
-        }
+        let energy = |samples: &[f32]| samples[2205..].iter().map(|x| x * x).sum::<f32>();
+        let gain = (energy(&result) / energy(&samples)).sqrt();
+        assert!((gain - 1.0).abs() < 0.01, "unexpected passband gain: {gain}");
     }
 }
 
@@ -285,46 +286,39 @@ pub struct EqSettings {
 ///
 /// video: 8-band cascade only, upgrade to 32-band if surgical repair is needed
 pub fn apply_eq_chain(samples: &[f32], sample_rate: u32, settings: &EqSettings) -> Vec<f32> {
-    if !settings.enabled || samples.is_empty() {
-        return samples.to_vec();
+    let mut output = samples.to_vec();
+    apply_interleaved_eq(&mut output, 1, sample_rate, settings);
+    output
+}
+
+/// Apply the EQ in place, with separate filter history for each PCM channel.
+pub fn apply_interleaved_eq(samples: &mut [f32], channels: usize, sample_rate: u32, settings: &EqSettings) {
+    if !settings.enabled || samples.is_empty() || channels == 0 || sample_rate == 0 {
+        return;
     }
 
-    // Build the cascade of biquads
-    let mut cascade: Vec<(BiquadCoeffs, BiquadState)> = Vec::new();
-
-    // 1. High-pass filter
-    cascade.push((
-        BiquadCoeffs::high_pass(settings.high_pass_hz, sample_rate as f32, 0.707),
-        BiquadState::default(),
-    ));
+    let mut cascade = vec![BiquadCoeffs::high_pass(settings.high_pass_hz, sample_rate as f32, 0.707)];
 
     // 2. Each enabled peaking band
     for band in &settings.bands {
         if band.enabled && band.gain_db.abs() > 0.001 {
-            cascade.push((
-                BiquadCoeffs::peaking(band.frequency, sample_rate as f32, band.gain_db, band.q),
-                BiquadState::default(),
-            ));
+            cascade.push(BiquadCoeffs::peaking(band.frequency, sample_rate as f32, band.gain_db, band.q));
         }
     }
 
     // 3. Low-pass filter (only if below Nyquist/2)
     let nyquist = sample_rate as f32 / 2.0;
     if settings.low_pass_hz < nyquist * 0.95 {
-        cascade.push((
-            BiquadCoeffs::low_pass(settings.low_pass_hz, sample_rate as f32, 0.707),
-            BiquadState::default(),
-        ));
+        cascade.push(BiquadCoeffs::low_pass(settings.low_pass_hz, sample_rate as f32, 0.707));
     }
 
-    // Apply cascade
-    let mut output = samples.to_vec();
-    for (coeffs, state) in cascade.iter_mut() {
-        let mut new_output = Vec::with_capacity(output.len());
-        for &x in &output {
-            new_output.push(coeffs.process(state, x));
+    let mut states = vec![BiquadState::default(); channels.min(samples.len())];
+    for coeffs in cascade {
+        states.fill(BiquadState::default());
+        for frame in samples.chunks_mut(channels) {
+            for (sample, state) in frame.iter_mut().zip(&mut states) {
+                *sample = coeffs.process(state, *sample);
+            }
         }
-        output = new_output;
     }
-    output
 }

@@ -143,6 +143,9 @@ pub unsafe extern "C" fn editors_pro_dispatch(
 
     // Acquire engine lock and dispatch.
     let result = std::panic::catch_unwind(|| {
+        if let Some(response) = dispatch_photo(method_str, &args) {
+            return response;
+        }
         if let Some(response) = dispatch_saved_project(method_str, &args) {
             return response;
         }
@@ -165,6 +168,32 @@ pub unsafe extern "C" fn editors_pro_dispatch(
     };
 
     leak_cstring(&json_str)
+}
+
+fn dispatch_photo(method: &str, args: &serde_json::Value) -> Option<String> {
+    use crate::photo_lab::{self, PhotoFormat, PhotoRecipe};
+
+    if !matches!(method, "probe_photo" | "render_photo") {
+        return None;
+    }
+    let Some(source) = args.get("source").and_then(serde_json::Value::as_str) else {
+        return Some(to_json_err("Missing photo source"));
+    };
+    if method == "probe_photo" {
+        return Some(to_json_string(photo_lab::probe(source)));
+    }
+    #[derive(serde::Deserialize)]
+    struct RenderPhoto {
+        destination: String,
+        recipe: PhotoRecipe,
+        format: PhotoFormat,
+        preview_size: Option<u32>,
+    }
+    let request = serde_json::from_value::<RenderPhoto>(args.clone())
+        .map_err(|error| format!("Invalid photo render arguments: {error}"));
+    Some(to_json_string(request.and_then(|request| {
+        photo_lab::render(source, &request.destination, request.recipe, request.format, request.preview_size)
+    })))
 }
 
 /// Set the export cancellation signal without waiting for the engine mutex.
@@ -286,6 +315,71 @@ fn dispatch_method(
             };
             to_json_string(apply())
         }
+        "apply_effect_recipe" => {
+            let apply = || -> Result<(), String> {
+                let clip_id = args.get("clip_id").and_then(serde_json::Value::as_str)
+                    .ok_or("missing 'clip_id'")?;
+                let recipe = args.get("recipe_json").and_then(serde_json::Value::as_str)
+                    .ok_or("missing 'recipe_json'")?;
+                api.apply_effect_recipe(clip_id, recipe)
+            };
+            to_json_string(apply())
+        }
+        "edit_clip" => {
+            use crate::timeline::edit::ClipEditOperation;
+            let edit = || {
+                let clip_id = args.get("clip_id").and_then(serde_json::Value::as_str)
+                    .ok_or("missing 'clip_id'")?;
+                let time = || {
+                    args.get("time_ms")
+                        .and_then(|value| value.as_u64().or_else(|| value.as_str()?.parse().ok()))
+                        .ok_or("missing or invalid 'time_ms'")
+                };
+                let operation = match args.get("operation").and_then(serde_json::Value::as_str) {
+                    Some("duplicate") => ClipEditOperation::Duplicate,
+                    Some("ripple_delete") => ClipEditOperation::RippleDelete,
+                    Some("trim_in") => ClipEditOperation::TrimIn { time_ms: time()? },
+                    Some("trim_out") => ClipEditOperation::TrimOut { time_ms: time()? },
+                    Some("ripple_trim_out") => ClipEditOperation::RippleTrimOut { time_ms: time()? },
+                    _ => return Err("Unsupported clip edit operation".into()),
+                };
+                api.edit_clip(clip_id, operation)
+            };
+            to_json_string(edit())
+        }
+        "set_clip_audio" => {
+            let update = || {
+                let clip_id = args.get("clip_id").and_then(serde_json::Value::as_str)
+                    .ok_or("missing 'clip_id'")?;
+                let volume = args.get("volume").map(|value| value.as_f64()
+                    .map(|value| value as f32).ok_or("invalid clip volume")).transpose()?;
+                let muted = args.get("muted").map(|value|
+                    value.as_bool().ok_or("invalid clip mute state")).transpose()?;
+                api.set_clip_audio(clip_id, volume, muted)
+            };
+            to_json_string(update())
+        }
+        "replace_clip_source" => {
+            let replace = || {
+                let clip_id = args.get("clip_id").and_then(serde_json::Value::as_str)
+                    .ok_or("missing 'clip_id'")?;
+                let asset_id = args.get("asset_id").and_then(serde_json::Value::as_str)
+                    .ok_or("missing 'asset_id'")?;
+                api.replace_clip_source(clip_id, asset_id)
+            };
+            to_json_string(replace())
+        }
+        "slip_clip" => {
+            let slip = || {
+                let clip_id = args.get("clip_id").and_then(serde_json::Value::as_str)
+                    .ok_or("missing 'clip_id'")?;
+                let source_start_ms = args.get("source_start_ms").and_then(|value|
+                    value.as_u64().or_else(|| value.as_str()?.parse().ok())
+                ).ok_or("missing or invalid 'source_start_ms'")?;
+                api.slip_clip(clip_id, source_start_ms)
+            };
+            to_json_string(slip())
+        }
         // ─── Lifecycle ────────────────────────────────────────────────────
         "initialize" => to_json_string::<()>(api.initialize()),
         "get_engine_version" => to_json_ok(&crate::engine_version().to_string()),
@@ -319,7 +413,12 @@ fn dispatch_method(
                 Some(p) => p.to_string(),
                 None => return to_json_err("missing 'path'"),
             };
-            to_json_string::<()>(api.save_project(path))
+            let saved = api.save_project(path);
+            if args.get("include_duration").and_then(|value| value.as_bool()) == Some(true) {
+                to_json_string(saved.map(|()| api.get_timeline_duration()))
+            } else {
+                to_json_string::<()>(saved)
+            }
         }
         "load_project" => {
             let path = match args.get("path").and_then(|v| v.as_str()) {
@@ -364,6 +463,33 @@ fn dispatch_method(
                 .map(|s| s.to_string());
             to_json_string(api.add_track(track_type, name))
         }
+        "get_overlay_layout" | "set_overlay_layout" => {
+            let Some(clip_id) = args.get("clip_id").and_then(|value| value.as_str()) else {
+                return to_json_err("Missing overlay clip ID");
+            };
+            let Some(time_ms) = args.get("time_ms").and_then(|value| value.as_u64()) else {
+                return to_json_err("Invalid overlay layout time");
+            };
+            if method == "get_overlay_layout" {
+                return to_json_string(api.get_overlay_layout(clip_id, time_ms));
+            }
+            let Some(property) = args.get("property").and_then(|value| value.as_str()) else {
+                return to_json_err("Missing overlay layout property");
+            };
+            let Some(value) = args.get("value").and_then(|value| value.as_f64()) else {
+                return to_json_err("Missing overlay layout value");
+            };
+            to_json_string(api.set_overlay_layout(clip_id, time_ms, property, value as f32))
+        }
+        "add_overlay" => {
+            let Some(asset_id) = args.get("asset_id").and_then(|value| value.as_str()) else {
+                return to_json_err("Missing overlay asset ID");
+            };
+            let Some(start_ms) = args.get("start_ms").and_then(|value| value.as_u64()) else {
+                return to_json_err("Missing or invalid overlay time");
+            };
+            to_json_string(api.add_overlay(asset_id, start_ms))
+        }
         "add_clip" => {
             let track_id = match args.get("track_id").and_then(|v| v.as_str()) {
                 Some(t) => t.to_string(),
@@ -393,6 +519,30 @@ fn dispatch_method(
             };
             let time_ms = parse_u64(args, "time_ms");
             to_json_string(api.split_clip(clip_id, time_ms))
+        }
+        "split_clip_batch" => {
+            match serde_json::from_value::<super::SplitClipBatchRequest>(args.clone()) {
+                Ok(request) => to_json_string(api.split_clip_batch(request)),
+                Err(_) => to_json_err("Invalid split batch"),
+            }
+        }
+        "edit_clip_range" => {
+            match serde_json::from_value::<super::ClipRangeEditRequest>(args.clone()) {
+                Ok(request) => to_json_string(api.edit_clip_range(request)),
+                Err(_) => to_json_err("Invalid reviewed clip range"),
+            }
+        }
+        "roll_cut" => {
+            match serde_json::from_value::<super::RollCutRequest>(args.clone()) {
+                Ok(request) => to_json_string(api.roll_cut(request)),
+                Err(_) => to_json_err("Invalid roll cut"),
+            }
+        }
+        "slide_clip" => {
+            match serde_json::from_value::<super::SlideClipRequest>(args.clone()) {
+                Ok(request) => to_json_string(api.slide_clip(request)),
+                Err(_) => to_json_err("Invalid clip slide"),
+            }
         }
         "remove_clip" => {
             let clip_id = match args.get("clip_id").and_then(|v| v.as_str()) {
@@ -680,7 +830,16 @@ fn dispatch_method(
                 Some(d) => d.to_string(),
                 None => return to_json_err("missing 'direction'"),
             };
-            to_json_string(api.add_transition(clip_id, transition_type, duration_ms, direction))
+            let easing = match args.get("easing") {
+                None => Default::default(),
+                Some(value) => match serde_json::from_value(value.clone()) {
+                    Ok(easing) => easing,
+                    Err(_) => return to_json_err("Unknown transition easing"),
+                },
+            };
+            to_json_string(api.add_transition_with_easing(
+                clip_id, transition_type, duration_ms, direction, easing,
+            ))
         }
         "get_clip_transition" => {
             let clip_id = match args.get("clip_id").and_then(|v| v.as_str()) {
@@ -1116,8 +1275,19 @@ fn dispatch_method(
             let min_interval_ms = args.get("min_interval_ms").and_then(|v| v.as_u64()).unwrap_or(200) as u32;
             match base64_decode_f32_samples(samples_b64) {
                 Some(samples) => {
+                    let channels = match args.get("channels") {
+                        Some(value) => match value.as_u64().and_then(|count| usize::try_from(count).ok()) {
+                            Some(count) if count > 0 && samples.len() % count == 0 => count,
+                            _ => return to_json_err("PCM samples must contain whole channel frames"),
+                        },
+                        // Older clients omitted the channel count.
+                        None => if samples.len() % 2 == 0 { 2 } else { 1 },
+                    };
+                    if sample_rate == 0 || window_size < 2 || hop_size == 0 {
+                        return to_json_err("Beat detection requires a positive sample rate and hop, and a window of at least two samples");
+                    }
                     let params = crate::analysis::beat_detect::BeatDetectParams {
-                        window_size, hop_size, sample_rate, min_strength, min_interval_ms,
+                        window_size, hop_size, sample_rate, channels, min_strength, min_interval_ms,
                     };
                     to_json_ok(&crate::analysis::beat_detect::detect_beats(&samples, &params))
                 }
@@ -1177,6 +1347,9 @@ fn dispatch_method(
                     Err(e) => return to_json_err(format!("timeline parse error: {}", e)),
                 };
             let format_str = args.get("format").and_then(|v| v.as_str()).unwrap_or("edl");
+            if timeline.frame_rate_num == 0 || timeline.frame_rate_den == 0 {
+                return to_json_err("Timeline frame rate must be positive");
+            }
             let format = match format_str {
                 "edl" => crate::project::interop::InteropFormat::Edl,
                 "fcpxml" => crate::project::interop::InteropFormat::Fcpxml,
@@ -1571,6 +1744,34 @@ mod tests {
             .to_string();
         unsafe { editors_pro_free_string(raw) };
         assert!(s.contains(r#""ok":true"#), "got: {}", s);
+    }
+
+    #[test]
+    fn test_dispatch_beat_channels() {
+        let method = CString::new("detect_beats").unwrap();
+        let check = |channels: Option<usize>| {
+            let mut request = serde_json::json!({
+                "samples": base64_encode_bytes(&[0; 64]),
+                "sample_rate": 16,
+                "window_size": 4,
+                "hop_size": 2
+            });
+            if let Some(count) = channels {
+                request["channels"] = serde_json::json!(count);
+            }
+            let args = CString::new(request.to_string()).unwrap();
+            let raw = unsafe { editors_pro_dispatch(method.as_ptr(), args.as_ptr()) };
+            assert!(!raw.is_null());
+            let decoded = serde_json::from_slice::<serde_json::Value>(
+                unsafe { CStr::from_ptr(raw) }.to_bytes(),
+            );
+            unsafe { editors_pro_free_string(raw) };
+            decoded.unwrap()
+        };
+        assert_eq!(check(Some(1))["data"]["duration_ms"], 1000);
+        assert_eq!(check(Some(2))["data"]["duration_ms"], 500);
+        assert_eq!(check(None)["data"]["duration_ms"], 500);
+        assert_eq!(check(Some(3))["ok"], false);
     }
 
     /// End-to-end smoke test: dispatch an unknown method and verify we get

@@ -151,7 +151,9 @@ impl SyncManager {
             return Err("Sync already in progress".to_string());
         }
 
-        // Check authentication
+        if !self.state.projects.contains_key(project_id) {
+            return Err(format!("Project {project_id} is not tracked for sync"));
+        }
         if !self.provider.is_authenticated() {
             return Ok(SyncResult::err(
                 project_id.to_string(),
@@ -436,8 +438,10 @@ mod tests {
     #[test]
     fn test_sync_untracked_project() {
         let mut mgr = make_manager();
-        let result = mgr.sync_project("unknown");
-        assert!(result.is_err());
+        let error = mgr.sync_project("unknown").unwrap_err();
+        assert_eq!(error, "Project unknown is not tracked for sync");
+        assert_eq!(mgr.state().last_sync_attempt, None);
+        assert!(!mgr.is_syncing());
     }
 
     #[test]

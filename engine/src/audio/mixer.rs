@@ -6,6 +6,11 @@
 
 use serde::{Deserialize, Serialize};
 
+fn sample_index(time_ms: u64, sample_rate: u32, channels: u32) -> usize {
+    let frames = u128::from(time_ms) * u128::from(sample_rate) / 1000;
+    usize::try_from(frames * u128::from(channels)).unwrap_or(usize::MAX)
+}
+
 /// Audio sample data in interleaved f32 format
 #[derive(Debug, Clone)]
 pub struct AudioBuffer {
@@ -18,8 +23,7 @@ pub struct AudioBuffer {
 
 impl AudioBuffer {
     pub fn new(sample_rate: u32, channels: u32, duration_ms: u64) -> Self {
-        let sample_count =
-            (sample_rate as f64 * channels as f64 * duration_ms as f64 / 1000.0) as usize;
+        let sample_count = sample_index(duration_ms, sample_rate, channels);
         Self {
             samples: vec![0.0; sample_count],
             sample_rate,
@@ -41,16 +45,18 @@ impl AudioBuffer {
     ///
     /// Returns a slice of interleaved samples for the given time range.
     pub fn samples_at_time(&self, time_ms: u64, duration_ms: u64) -> &[f32] {
-        let start_sample =
-            (time_ms as f64 * self.sample_rate as f64 * self.channels as f64 / 1000.0) as usize;
-        let sample_count =
-            (duration_ms as f64 * self.sample_rate as f64 * self.channels as f64 / 1000.0) as usize;
+        self.samples_between(time_ms, time_ms.saturating_add(duration_ms))
+    }
 
-        let end = (start_sample + sample_count).min(self.samples.len());
-        if start_sample >= self.samples.len() {
+    fn samples_between(&self, start_ms: u64, end_ms: u64) -> &[f32] {
+        let channels = self.channels as usize;
+        if channels == 0 || end_ms <= start_ms {
             return &[];
         }
-        &self.samples[start_sample..end]
+        let length = self.samples.len() / channels * channels;
+        let start = sample_index(start_ms, self.sample_rate, self.channels).min(length);
+        let end = sample_index(end_ms, self.sample_rate, self.channels).min(length);
+        &self.samples[start..end]
     }
 
     /// Calculate the peak amplitude of the buffer
@@ -75,23 +81,16 @@ impl AudioBuffer {
             return AudioBuffer::new(self.sample_rate, self.channels, 0);
         }
 
-        let start_sample =
-            (start_ms as f64 * self.sample_rate as f64 * self.channels as f64 / 1000.0) as usize;
-        let end_sample =
-            (end_ms as f64 * self.sample_rate as f64 * self.channels as f64 / 1000.0) as usize;
-
-        let start = start_sample.min(self.samples.len());
-        let end = end_sample.min(self.samples.len());
-
-        let segment_duration = if end > start {
-            ((end - start) as f64 * 1000.0 / (self.sample_rate as f64 * self.channels as f64))
+        let samples = self.samples_between(start_ms, end_ms);
+        let segment_duration = if !samples.is_empty() {
+            (samples.len() as f64 * 1000.0 / (self.sample_rate as f64 * self.channels as f64))
                 as u64
         } else {
             0
         };
 
         AudioBuffer {
-            samples: self.samples[start..end].to_vec(),
+            samples: samples.to_vec(),
             sample_rate: self.sample_rate,
             channels: self.channels,
             start_ms: self.start_ms + start_ms,
@@ -193,9 +192,8 @@ impl AudioMixer {
         // Phase F.4: if any source is soloed, mute all non-soloed sources.
         let any_soloed = sources.iter().any(|s| s.solo);
 
-        let output_sample_count =
-            (self.sample_rate as f64 * self.channels as f64 * output_duration_ms as f64 / 1000.0)
-                as usize;
+        let sample_offset = |ms| sample_index(ms, self.sample_rate, self.channels);
+        let output_sample_count = sample_offset(output_duration_ms);
         let mut output = vec![0.0f32; output_sample_count];
 
         for source in sources {
@@ -208,9 +206,7 @@ impl AudioMixer {
             }
 
             // Calculate the offset in samples
-            let offset_samples =
-                (source.offset_ms as f64 * self.sample_rate as f64 * self.channels as f64 / 1000.0)
-                    as usize;
+            let offset_samples = sample_offset(source.offset_ms);
 
             // Phase F.5: Only clone the buffer if we need to modify it
             // (envelope, EQ, or pan). If none of those apply, mix directly
@@ -237,9 +233,10 @@ impl AudioMixer {
             // Phase F.4: apply per-track EQ if configured
             if let Some(eq) = &source.eq_settings {
                 if eq.enabled {
-                    processed.samples = crate::audio::effects::apply_eq_chain(
-                        &processed.samples,
-                        self.sample_rate,
+                    crate::audio::effects::apply_interleaved_eq(
+                        &mut processed.samples,
+                        processed.channels as usize,
+                        processed.sample_rate,
                         eq,
                     );
                 }
@@ -256,11 +253,13 @@ impl AudioMixer {
 
             if self.channels == 2 && processed.channels == 2 {
                 // Stereo-to-stereo: preserve width at center, collapse at extremes
-                for i in (0..processed.samples.len()).step_by(2) {
-                    let out_idx = offset_samples + i;
+                let left_gain = (left_gain / std::f32::consts::FRAC_1_SQRT_2).clamp(0.0, 1.0);
+                let right_gain = (right_gain / std::f32::consts::FRAC_1_SQRT_2).clamp(0.0, 1.0);
+                for (frame, pair) in processed.samples.chunks_exact(2).enumerate() {
+                    let out_idx = offset_samples + frame * 2;
                     if out_idx + 1 < output.len() {
-                        let l = processed.samples[i] * source.volume;
-                        let r = processed.samples[i + 1] * source.volume;
+                        let l = pair[0] * source.volume;
+                        let r = pair[1] * source.volume;
                         output[out_idx] += l * left_gain + r * (1.0 - left_gain);
                         output[out_idx + 1] += r * right_gain + l * (1.0 - right_gain);
                     }
@@ -561,6 +560,39 @@ mod tests {
         // Output should be 200ms long, first 100ms has signal, rest is silence
         assert!(result.samples.len() > 100);
         assert!(result.samples[0].abs() > 0.0);
+    }
+
+    #[test]
+    fn test_stereo_eq_preserves_channel_separation_and_frame_offset() {
+        let mixer = AudioMixer::new(44100, 2);
+        let mut buffer = AudioBuffer::new(44100, 2, 12);
+        let source_start = 264 * 2;
+        buffer.samples[source_start] = 0.5;
+        let dry = buffer.samples[source_start].tanh();
+        assert_eq!(buffer.samples_at_time(6, 1), &buffer.samples[source_start..source_start + 88]);
+        assert!(buffer.segment(9, 3).samples.is_empty());
+        let buffer = buffer.segment(6, 12);
+        let result = mixer.mix_sources(&[TrackAudioSource {
+            buffer,
+            volume: 1.0,
+            offset_ms: 6,
+            envelope: VolumeEnvelope::default(),
+            muted: false,
+            pan: 0.0,
+            solo: false,
+            eq_settings: Some(crate::audio::effects::EqSettings {
+                enabled: true,
+                high_pass_hz: 100.0,
+                low_pass_hz: 1_000.0,
+                bands: vec![],
+            }),
+        }], 25);
+
+        let first = 264 * 2;
+        assert!(result.samples[..first].iter().all(|&sample| sample == 0.0));
+        assert!(result.samples[first] > 0.0 && result.samples[first] < dry);
+        assert!(result.samples.iter().skip(1).step_by(2).all(|&sample| sample == 0.0));
+        assert_eq!(result.samples.len(), 1102 * 2);
     }
 
     #[test]

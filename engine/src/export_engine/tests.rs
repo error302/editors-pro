@@ -89,15 +89,15 @@ mod tests {
 
     #[test]
     fn test_rgba_to_yuv420p_uneven_input_rejected() {
-        // Width and height must be at least 2 for chroma subsampling
-        // But our function doesn't enforce this — it just works with 4:2:0
-        // The VideoEncoder enforces even dimensions, not the conversion.
-        let width = 1u32;
-        let height = 1u32;
-        let rgba = vec![128u8; 4];
-        // This should succeed (1x1 is valid for the conversion)
-        let result = convert_rgba_to_yuv420p(&rgba, width, height);
-        assert!(result.is_ok());
+        for (width, height) in [(1, 1), (3, 2), (4, 3), (0, 2), (2, 0)] {
+            let rgba = vec![128u8; (width * height * 4) as usize];
+            let error = convert_rgba_to_yuv420p(&rgba, width, height).unwrap_err();
+            assert!(error.contains("positive, even frame dimensions"));
+        }
+
+        let oversized = u32::MAX - 1;
+        let error = convert_rgba_to_yuv420p(&[], oversized, oversized).unwrap_err();
+        assert!(error.contains("buffer size"));
     }
 
     #[test]

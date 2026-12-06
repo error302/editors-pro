@@ -12,6 +12,285 @@ pub enum ClipEditOperation {
     RippleDelete,
     TrimIn { time_ms: u64 },
     TrimOut { time_ms: u64 },
+    RippleTrimOut { time_ms: u64 },
+    Slip { source_start_ms: u64, source_duration_ms: u64 },
+}
+
+/// Change one clip's contribution to the audio mix in one history entry.
+#[derive(Debug)]
+pub struct ClipAudioCommand {
+    pub clip_id: String,
+    pub before: (f32, bool),
+    pub after: (f32, bool),
+}
+
+impl ClipAudioCommand {
+    fn apply(&self, timeline: &mut Timeline, value: (f32, bool)) -> Result<CommandResult, String> {
+        let clip = timeline.find_clip_mut(&self.clip_id).ok_or("Clip not found")?;
+        (clip.volume, clip.muted) = value;
+        Ok(CommandResult {
+            success: true,
+            message: "Clip audio updated".into(),
+            affected_clip_ids: vec![self.clip_id.clone()],
+        })
+    }
+}
+
+impl Command for ClipAudioCommand {
+    fn execute(&mut self, timeline: &mut Timeline) -> Result<CommandResult, String> {
+        self.apply(timeline, self.after)
+    }
+
+    fn undo(&mut self, timeline: &mut Timeline) -> Result<CommandResult, String> {
+        self.apply(timeline, self.before)
+    }
+
+    fn description(&self) -> String {
+        "Change clip audio".into()
+    }
+}
+
+/// Replace a clip's source without changing its timeline placement or edits.
+#[derive(Debug)]
+pub struct ReplaceClipSourceCommand {
+    pub clip_id: String,
+    pub asset_id: String,
+    pub source_duration_ms: Option<u64>,
+    pub source_start_ms: u64,
+    pub previous: Option<(String, u64, u64)>,
+}
+
+impl Command for ReplaceClipSourceCommand {
+    fn execute(&mut self, timeline: &mut Timeline) -> Result<CommandResult, String> {
+        let (track, clip) = timeline.find_clip(&self.clip_id).ok_or("Clip not found")?;
+        if track.locked || clip.is_edit_locked() {
+            return Err("Unlock the clip and its track to replace its source".into());
+        }
+        clip.checked_end_ms()?;
+        let trim_end = if let Some(duration) = self.source_duration_ms {
+            let speed = clip.constant_speed_for_edit()?;
+            let used = Clip::source_delta(clip.duration_ms, speed)?;
+            let end = self.source_start_ms.checked_add(used).ok_or("Source range overflow")?;
+            duration.checked_sub(end).ok_or("The replacement is too short for the clip's source range")?
+        } else {
+            0
+        };
+        let clip = timeline.find_clip_mut(&self.clip_id).ok_or("Clip not found")?;
+        self.previous = Some((
+            std::mem::replace(&mut clip.asset_id, self.asset_id.clone()),
+            std::mem::replace(&mut clip.trim_start_ms, self.source_start_ms),
+            std::mem::replace(&mut clip.trim_end_ms, trim_end),
+        ));
+        Ok(CommandResult {
+            success: true,
+            message: "Clip source replaced".into(),
+            affected_clip_ids: vec![self.clip_id.clone()],
+        })
+    }
+
+    fn undo(&mut self, timeline: &mut Timeline) -> Result<CommandResult, String> {
+        let (asset_id, trim_start, trim_end) = self.previous.as_ref().ok_or("Replacement has not executed")?;
+        let clip = timeline.find_clip_mut(&self.clip_id).ok_or("Clip not found")?;
+        clip.asset_id.clone_from(asset_id);
+        clip.trim_start_ms = *trim_start;
+        clip.trim_end_ms = *trim_end;
+        Ok(CommandResult {
+            success: true,
+            message: "Clip source restored".into(),
+            affected_clip_ids: vec![self.clip_id.clone()],
+        })
+    }
+
+    fn description(&self) -> String {
+        "Replace clip source".into()
+    }
+}
+
+/// Move the boundary between two touching clips without shifting the track.
+#[derive(Debug)]
+pub struct RollCutCommand {
+    left_id: String,
+    right_id: String,
+    expected_cut_ms: u64,
+    new_cut_ms: u64,
+    tracks: Option<(Track, Track)>,
+}
+
+impl RollCutCommand {
+    pub fn new(left_id: String, right_id: String, expected_cut_ms: u64, new_cut_ms: u64) -> Self {
+        Self { left_id, right_id, expected_cut_ms, new_cut_ms, tracks: None }
+    }
+
+    fn result(&self, message: &str) -> CommandResult {
+        CommandResult {
+            success: true,
+            message: message.into(),
+            affected_clip_ids: vec![self.left_id.clone(), self.right_id.clone()],
+        }
+    }
+
+}
+
+fn adjusted_source_edge(clip: &Clip, duration_ms: u64, edge_ms: u64) -> Result<u64, String> {
+    let speed = clip.constant_speed_for_edit()?;
+    let old_source = Clip::source_delta(clip.duration_ms, speed)?;
+    clip.trim_start_ms.checked_add(old_source)
+        .and_then(|end| end.checked_add(clip.trim_end_ms))
+        .ok_or("Source range overflow")?;
+    let new_source = Clip::source_delta(duration_ms, speed)?;
+    let edge = i128::from(edge_ms) + i128::from(old_source) - i128::from(new_source);
+    u64::try_from(edge).map_err(|_| "The edit exceeds the available source footage".into())
+}
+
+impl Command for RollCutCommand {
+    fn execute(&mut self, timeline: &mut Timeline) -> Result<CommandResult, String> {
+        if let Some((_, after)) = &self.tracks {
+            ClipEditCommand::restore(timeline, after)?;
+            return Ok(self.result("Roll cut redone"));
+        }
+
+        let (track, left) = timeline.find_clip(&self.left_id).ok_or("Left clip is missing")?;
+        let right = track.find_clip(&self.right_id).ok_or("Right clip must be on the same track")?;
+        if !matches!(track.track_type, super::track::TrackType::Audio | super::track::TrackType::Video) {
+            return Err("Choose two touching video or audio clips".into());
+        }
+        if track.locked || left.is_edit_locked() || right.is_edit_locked() {
+            return Err("Unlock both clips and their track to roll the cut".into());
+        }
+        if left.checked_end_ms()? != self.expected_cut_ms || right.start_ms != self.expected_cut_ms {
+            return Err("The clips no longer share the reviewed cut".into());
+        }
+        let right_end = right.checked_end_ms()?;
+        if self.new_cut_ms <= left.start_ms || self.new_cut_ms >= right_end
+            || self.new_cut_ms == self.expected_cut_ms
+        {
+            return Err("Move the cut inside the two clips".into());
+        }
+        for clip in timeline.tracks.iter().flat_map(|track| &track.clips) {
+            clip.checked_end_ms()?;
+        }
+
+        let left_duration = self.new_cut_ms - left.start_ms;
+        let right_duration = right_end - self.new_cut_ms;
+        let left_tail = adjusted_source_edge(left, left_duration, left.trim_end_ms)?;
+        let right_head = adjusted_source_edge(right, right_duration, right.trim_start_ms)?;
+        let before = track.clone();
+        let mut after = before.clone();
+        let left = after.find_clip_mut(&self.left_id).ok_or("Left clip is missing")?;
+        left.duration_ms = left_duration;
+        left.trim_end_ms = left_tail;
+        let right = after.find_clip_mut(&self.right_id).ok_or("Right clip is missing")?;
+        right.start_ms = self.new_cut_ms;
+        right.duration_ms = right_duration;
+        right.trim_start_ms = right_head;
+        after.reorder_clips();
+        ClipEditCommand::restore(timeline, &after)?;
+        self.tracks = Some((before, after));
+        Ok(self.result("Cut rolled"))
+    }
+
+    fn undo(&mut self, timeline: &mut Timeline) -> Result<CommandResult, String> {
+        let (before, _) = self.tracks.as_ref().ok_or("Roll cut has not executed")?;
+        ClipEditCommand::restore(timeline, before)?;
+        Ok(self.result("Roll cut undone"))
+    }
+
+    fn description(&self) -> String {
+        "Roll cut".into()
+    }
+}
+
+/// Slide the middle clip between touching neighbors, preserving the outer cuts.
+#[derive(Debug)]
+pub struct SlideClipCommand {
+    left_id: String,
+    clip_id: String,
+    right_id: String,
+    expected_start_ms: u64,
+    expected_duration_ms: u64,
+    new_start_ms: u64,
+    tracks: Option<(Track, Track)>,
+}
+
+impl SlideClipCommand {
+    pub fn new(
+        left_id: String, clip_id: String, right_id: String,
+        expected_start_ms: u64, expected_duration_ms: u64, new_start_ms: u64,
+    ) -> Self {
+        Self { left_id, clip_id, right_id, expected_start_ms, expected_duration_ms, new_start_ms, tracks: None }
+    }
+
+    fn result(&self, message: &str) -> CommandResult {
+        CommandResult {
+            success: true,
+            message: message.into(),
+            affected_clip_ids: vec![self.clip_id.clone(), self.left_id.clone(), self.right_id.clone()],
+        }
+    }
+}
+
+impl Command for SlideClipCommand {
+    fn execute(&mut self, timeline: &mut Timeline) -> Result<CommandResult, String> {
+        if let Some((_, after)) = &self.tracks {
+            ClipEditCommand::restore(timeline, after)?;
+            return Ok(self.result("Clip slide redone"));
+        }
+
+        let (track, clip) = timeline.find_clip(&self.clip_id).ok_or("Selected clip is missing")?;
+        let left = track.find_clip(&self.left_id).ok_or("Previous clip is missing")?;
+        let right = track.find_clip(&self.right_id).ok_or("Following clip is missing")?;
+        if !matches!(track.track_type, super::track::TrackType::Audio | super::track::TrackType::Video) {
+            return Err("Choose three adjoining video or audio clips".into());
+        }
+        if track.locked || [left, clip, right].iter().any(|clip| clip.is_edit_locked()) {
+            return Err("Unlock the three clips and their track to slide".into());
+        }
+        if clip.start_ms != self.expected_start_ms || clip.duration_ms != self.expected_duration_ms
+            || left.checked_end_ms()? != clip.start_ms || clip.checked_end_ms()? != right.start_ms
+        {
+            return Err("The clips no longer share the reviewed boundaries".into());
+        }
+        let right_end = right.checked_end_ms()?;
+        let new_end = self.new_start_ms.checked_add(clip.duration_ms).ok_or("Clip end overflow")?;
+        if self.new_start_ms <= left.start_ms || new_end >= right_end
+            || self.new_start_ms == clip.start_ms
+        {
+            return Err("The slide must leave both neighboring clips with positive duration".into());
+        }
+        for clip in timeline.tracks.iter().flat_map(|track| &track.clips) {
+            clip.checked_end_ms()?;
+        }
+
+        let left_duration = self.new_start_ms - left.start_ms;
+        let right_duration = right_end - new_end;
+        let left_tail = adjusted_source_edge(left, left_duration, left.trim_end_ms)?;
+        let right_head = adjusted_source_edge(right, right_duration, right.trim_start_ms)?;
+        let before = track.clone();
+        let mut after = before.clone();
+        let left = after.find_clip_mut(&self.left_id).ok_or("Previous clip is missing")?;
+        left.duration_ms = left_duration;
+        left.trim_end_ms = left_tail;
+        after.find_clip_mut(&self.clip_id).ok_or("Selected clip is missing")?
+            .shift_to(self.new_start_ms)?;
+        let right = after.find_clip_mut(&self.right_id).ok_or("Following clip is missing")?;
+        right.start_ms = new_end;
+        right.duration_ms = right_duration;
+        right.trim_start_ms = right_head;
+        after.reorder_clips();
+        ClipEditCommand::restore(timeline, &after)?;
+        self.tracks = Some((before, after));
+        Ok(self.result("Clip slid"))
+    }
+
+    fn undo(&mut self, timeline: &mut Timeline) -> Result<CommandResult, String> {
+        let (before, _) = self.tracks.as_ref().ok_or("Clip slide has not executed")?;
+        ClipEditCommand::restore(timeline, before)?;
+        Ok(self.result("Clip slide undone"))
+    }
+
+    fn description(&self) -> String {
+        "Slide clip".into()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -92,6 +371,16 @@ impl Command for ClipEditCommand {
         let mut candidate = track.clone();
         let mut affected = vec![original.id.clone()];
         match self.operation {
+            ClipEditOperation::Slip { source_start_ms, source_duration_ms } => {
+                let source_end_ms = source_start_ms.checked_add(source_duration.max(1))
+                    .ok_or("Slipped source range overflow")?;
+                if source_end_ms > source_duration_ms {
+                    return Err("The new source range does not fit inside the media".into());
+                }
+                let clip = &mut candidate.clips[clip_index];
+                clip.trim_start_ms = source_start_ms;
+                clip.trim_end_ms = source_duration_ms - source_end_ms;
+            }
             ClipEditOperation::Duplicate | ClipEditOperation::RippleDelete => {
                 // Insertion/deletion across an overlapping interval needs an
                 // explicit overlap policy. Refuse it rather than move half a clip.
@@ -188,9 +477,28 @@ impl Command for ClipEditCommand {
                 }
                 candidate.reorder_clips();
             }
-            ClipEditOperation::TrimIn { time_ms } | ClipEditOperation::TrimOut { time_ms } => {
+            ClipEditOperation::TrimIn { time_ms }
+            | ClipEditOperation::TrimOut { time_ms }
+            | ClipEditOperation::RippleTrimOut { time_ms } => {
                 if time_ms <= original.start_ms || time_ms >= end {
                     return Err("Trim point must be strictly inside the clip".into());
+                }
+                let ripple = matches!(self.operation, ClipEditOperation::RippleTrimOut { .. });
+                if ripple {
+                    let removed = end - time_ms;
+                    for follower in &mut candidate.clips {
+                        if follower.id == original.id { continue; }
+                        if follower.start_ms < end && follower.end_ms() > original.start_ms {
+                            return Err("Overlapping clips prevent a ripple trim".into());
+                        }
+                        if follower.start_ms >= end {
+                            if follower.is_edit_locked() {
+                                return Err("A following clip is locked".into());
+                            }
+                            follower.shift_to(follower.start_ms - removed)?;
+                            affected.push(follower.id.clone());
+                        }
+                    }
                 }
                 let clip = &mut candidate.clips[clip_index];
                 if matches!(self.operation, ClipEditOperation::TrimIn { .. }) {
@@ -208,7 +516,9 @@ impl Command for ClipEditCommand {
                         .checked_add(Clip::source_delta(end - time_ms, speed)?)
                         .ok_or("Source trim overflow")?;
                     clip.duration_ms = time_ms - original.start_ms;
-                    clip.transition_out = None;
+                    if !ripple {
+                        clip.transition_out = None;
+                    }
                 }
                 candidate.reorder_clips();
             }

@@ -399,7 +399,7 @@ jobs:
       - name: Install FFmpeg build prerequisites
         run: |
           sudo apt-get update
-          sudo apt-get install --yes --no-install-recommends nasm
+          sudo apt-get install --yes --no-install-recommends nasm patch
 
       - name: Configure Android NDK for FFmpeg
         run: |
@@ -419,7 +419,7 @@ jobs:
             engine/ffmpeg-android-lgpl/.build/ffmpeg-7.1.5.tar.xz.asc
             engine/ffmpeg-android-lgpl/.build/ffmpeg-devel.asc
             engine/ffmpeg-android-lgpl/.build/signature-check.txt
-          key: android-ffmpeg-7.1.5-ndk28c-${{ runner.os }}-${{ hashFiles('scripts/build_ffmpeg_android.sh') }}
+          key: android-ffmpeg-7.1.5-ndk28c-${{ runner.os }}-${{ hashFiles('scripts/build_ffmpeg_android.sh', 'scripts/ffmpeg-mediacodec-stall-timeout.patch') }}
 
       - name: Build LGPL FFmpeg for Android
         if: steps.ffmpeg_cache.outputs.cache-hit != 'true'
@@ -626,6 +626,10 @@ jobs:
         with:
           name: ffmpeg-lgpl-source-and-build
           path: |
+            scripts/build_ffmpeg_android.sh
+            scripts/ffmpeg-mediacodec-stall-timeout.patch
+            engine/ffmpeg-android-lgpl/lib/arm64/mediacodec-patch.sha256
+            engine/ffmpeg-android-lgpl/lib/amd64/mediacodec-patch.sha256
             engine/ffmpeg-android-lgpl/BUILDINFO.txt
             engine/ffmpeg-android-lgpl/COPYING.LGPLv2.1
             engine/ffmpeg-android-lgpl/lib/arm64/*.so

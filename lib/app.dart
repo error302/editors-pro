@@ -9,6 +9,9 @@ import 'features/editor/presentation/editor_screen.dart';
 import 'features/editor/providers/editor_provider.dart';
 import 'features/export/presentation/export_screen.dart';
 import 'features/onboarding/presentation/onboarding_screen.dart';
+import 'features/photo_lab/presentation/photo_ai_settings_screen.dart';
+import 'features/photo_lab/presentation/photo_editor_screen.dart';
+import 'features/photo_lab/presentation/photo_lab_screen.dart';
 import 'features/projects/presentation/project_home_screen.dart';
 import 'features/settings/providers/settings_provider.dart';
 import 'features/settings/settings_screen.dart';
@@ -42,6 +45,24 @@ final routerProvider = Provider<GoRouter>((ref) {
         path: '/',
         name: 'home',
         builder: (context, state) => const ProjectHomeScreen(),
+      ),
+      GoRoute(
+        path: '/photo-ai-settings',
+        name: 'photo-ai-settings',
+        builder: (_, __) => const PhotoAiSettingsScreen(),
+      ),
+      GoRoute(
+        path: '/photo-lab',
+        name: 'photo-lab',
+        builder: (_, __) => const PhotoLabScreen(),
+        routes: [
+          GoRoute(
+            path: ':id',
+            name: 'photo-editor',
+            builder: (_, state) =>
+                PhotoEditorScreen(id: state.pathParameters['id']!),
+          ),
+        ],
       ),
       GoRoute(
         path: '/editor/:projectId',

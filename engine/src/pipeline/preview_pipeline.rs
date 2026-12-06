@@ -228,11 +228,17 @@ mod tests {
 
     #[test]
     fn test_preview_pipeline_seek() {
-        let project = make_project();
+        let mut project = make_project();
+        let track_id = project.timeline.tracks[0].id.clone();
+        project.timeline.add_clip_to_track(&track_id, crate::timeline::clip::Clip::new("video", 0, 10_000)).unwrap();
         let config = PreviewConfig::default();
         let pipeline = PreviewPipeline::new(project, config).unwrap();
         pipeline.seek(5.0).unwrap();
         assert!((pipeline.get_current_time() - 5.0).abs() < 1e-9);
+        pipeline.seek(25.0).unwrap();
+        assert!((pipeline.get_current_time() - 10.0).abs() < 1e-9);
+        pipeline.seek(-2.0).unwrap();
+        assert_eq!(pipeline.get_current_time(), 0.0);
     }
 
     #[test]

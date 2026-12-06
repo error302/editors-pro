@@ -44,6 +44,9 @@ pub struct BeatDetectParams {
     pub hop_size: usize,
     /// Sample rate of the audio (Hz).
     pub sample_rate: u32,
+    /// Number of interleaved channels in the PCM buffer.
+    #[serde(default = "mono_channels")]
+    pub channels: usize,
     /// Minimum onset strength to be considered a beat (0.0–1.0). Default 0.3.
     pub min_strength: f32,
     /// Minimum inter-beat interval (ms). Default 200 (i.e., max 300 BPM).
@@ -56,21 +59,31 @@ impl Default for BeatDetectParams {
             window_size: 1024,
             hop_size: 512,
             sample_rate: 44100,
+            channels: mono_channels(),
             min_strength: 0.3,
             min_interval_ms: 200,
         }
     }
 }
 
+fn mono_channels() -> usize {
+    1
+}
+
 /// Detect beats in an audio buffer.
 ///
-/// `samples` is interleaved f32 PCM in [-1.0, 1.0]. If stereo, channels
-/// are summed to mono before analysis. The `params.sample_rate` must
-/// match the actual sample rate of the buffer.
+/// `samples` is interleaved f32 PCM in [-1.0, 1.0]. The channel count and
+/// sample rate must describe the source buffer.
 ///
 /// video: spectral flux only, upgrade to tempogram + CNN-based beat tracking if precision is critical
 pub fn detect_beats(samples: &[f32], params: &BeatDetectParams) -> BeatTrack {
-    if samples.is_empty() {
+    if samples.is_empty()
+        || params.channels == 0
+        || samples.len() % params.channels != 0
+        || params.sample_rate == 0
+        || params.window_size < 2
+        || params.hop_size == 0
+    {
         return BeatTrack {
             beats: vec![],
             estimated_bpm: None,
@@ -78,14 +91,21 @@ pub fn detect_beats(samples: &[f32], params: &BeatDetectParams) -> BeatTrack {
         };
     }
 
-    // Sum to mono (assume stereo if even length, but be defensive)
-    let mono: Vec<f32> = if samples.len() % 2 == 0 {
-        samples.chunks_exact(2).map(|s| (s[0] + s[1]) * 0.5).collect()
+    let mixed;
+    let mono = if params.channels == 1 {
+        samples
     } else {
-        samples.to_vec()
+        mixed = samples
+            .chunks_exact(params.channels)
+            .map(|frame| frame.iter().sum::<f32>() / params.channels as f32)
+            .collect::<Vec<_>>();
+        &mixed
     };
 
     let duration_ms = ((mono.len() as f64) / (params.sample_rate as f64) * 1000.0) as u64;
+    if mono.len() < params.window_size {
+        return BeatTrack { beats: vec![], estimated_bpm: None, duration_ms };
+    }
 
     // Compute STFT magnitude
     let mut prev_spectrum: Vec<f32> = vec![0.0; params.window_size / 2 + 1];
@@ -93,12 +113,12 @@ pub fn detect_beats(samples: &[f32], params: &BeatDetectParams) -> BeatTrack {
     let mut flux_times_ms: Vec<u64> = Vec::new();
 
     let window = hann_window(params.window_size);
-    let mut pos = 0;
-    while pos + params.window_size <= mono.len() {
+    for (index, samples) in mono.windows(params.window_size).step_by(params.hop_size).enumerate() {
+        let pos = index * params.hop_size;
         // Apply window
         let mut windowed = vec![0.0f32; params.window_size];
         for i in 0..params.window_size {
-            windowed[i] = mono[pos + i] * window[i];
+            windowed[i] = samples[i] * window[i];
         }
 
         // Compute magnitude spectrum (real FFT — for simplicity, we use
@@ -118,7 +138,6 @@ pub fn detect_beats(samples: &[f32], params: &BeatDetectParams) -> BeatTrack {
         flux_times_ms.push(((pos as f64) / (params.sample_rate as f64) * 1000.0) as u64);
 
         prev_spectrum = spectrum;
-        pos += params.hop_size;
     }
 
     if flux.is_empty() {
@@ -231,11 +250,19 @@ mod tests {
 
     #[test]
     fn detect_beats_silence_no_beats() {
-        let params = BeatDetectParams::default();
-        let samples = vec![0.0f32; 44100]; // 1 second of silence
-        let result = detect_beats(&samples, &params);
-        assert!(result.beats.is_empty());
-        assert_eq!(result.duration_ms, 1000);
+        for channels in [1, 2] {
+            let params = BeatDetectParams {
+                channels,
+                sample_rate: 8000,
+                window_size: 128,
+                hop_size: 64,
+                ..Default::default()
+            };
+            let samples = vec![0.0; params.sample_rate as usize * channels];
+            let result = detect_beats(&samples, &params);
+            assert!(result.beats.is_empty());
+            assert_eq!(result.duration_ms, 1000);
+        }
     }
 
     #[test]

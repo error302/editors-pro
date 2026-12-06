@@ -28,6 +28,7 @@ class ExportService : Service() {
         const val ACTION_UPDATE_PROGRESS = "com.editorspro.editors_pro.EXPORT_PROGRESS"
         const val ACTION_COMPLETE = "com.editorspro.editors_pro.EXPORT_COMPLETE"
         const val ACTION_CANCEL = "com.editorspro.editors_pro.EXPORT_CANCEL"
+        const val ACTION_FAIL = "com.editorspro.editors_pro.EXPORT_FAIL"
 
         const val EXTRA_PROGRESS = "progress"
         const val EXTRA_STAGE = "stage"
@@ -66,10 +67,10 @@ class ExportService : Service() {
             context.startService(intent)
         }
 
-        /// Cancel the export and stop the service.
-        fun cancel(context: Context) {
+        /// Report how an unfinished export ended and stop the service.
+        fun stopUnfinished(context: Context, failed: Boolean) {
             val intent = Intent(context, ExportService::class.java).apply {
-                action = ACTION_CANCEL
+                action = if (failed) ACTION_FAIL else ACTION_CANCEL
             }
             context.startService(intent)
         }
@@ -108,8 +109,8 @@ class ExportService : Service() {
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 stopSelf()
             }
-            ACTION_CANCEL -> {
-                showCancelledNotification()
+            ACTION_CANCEL, ACTION_FAIL -> {
+                showUnfinishedNotification(failed = intent?.action == ACTION_FAIL)
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 stopSelf()
             }
@@ -193,13 +194,13 @@ class ExportService : Service() {
         manager.notify(NOTIFICATION_ID + 1, notification)
     }
 
-    /// Show a cancelled notification.
-    private fun showCancelledNotification() {
+    /// Show why encoding ended without publishing a video.
+    private fun showUnfinishedNotification(failed: Boolean) {
         val manager = getSystemService(NotificationManager::class.java)
 
         val notification = NotificationCompat.Builder(this, CHANNEL_ID)
-            .setContentTitle("Export Cancelled")
-            .setContentText("The export was cancelled")
+            .setContentTitle(if (failed) "Export Failed" else "Export Cancelled")
+            .setContentText(if (failed) "Open Editors Pro to review the export" else "The export was cancelled")
             .setSmallIcon(R.mipmap.ic_launcher)
             .setAutoCancel(true)
             .setCategory(NotificationCompat.CATEGORY_STATUS)

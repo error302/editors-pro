@@ -6,6 +6,7 @@
 use serde::{Deserialize, Serialize};
 
 use super::clip::Clip;
+use super::track::Track;
 use super::Timeline;
 
 /// Result of executing a command
@@ -21,6 +22,45 @@ pub trait Command: std::fmt::Debug + Send {
     fn execute(&mut self, timeline: &mut Timeline) -> Result<CommandResult, String>;
     fn undo(&mut self, timeline: &mut Timeline) -> Result<CommandResult, String>;
     fn description(&self) -> String;
+}
+
+/// Insert the complete overlay layer as one undoable edit.
+#[derive(Debug)]
+pub struct AddOverlayCommand {
+    pub track: Track,
+}
+
+impl Command for AddOverlayCommand {
+    fn execute(&mut self, timeline: &mut Timeline) -> Result<CommandResult, String> {
+        if timeline.find_track(&self.track.id).is_some() {
+            return Err("Overlay already exists".into());
+        }
+        timeline.tracks.insert(0, self.track.clone());
+        for (index, track) in timeline.tracks.iter_mut().enumerate() {
+            track.order_index = index as u32;
+        }
+        timeline.recalculate_duration();
+        Ok(CommandResult {
+            success: true,
+            message: "Overlay added".into(),
+            affected_clip_ids: self.track.clips.iter().map(|clip| clip.id.clone()).collect(),
+        })
+    }
+
+    fn undo(&mut self, timeline: &mut Timeline) -> Result<CommandResult, String> {
+        let track = timeline.remove_track(&self.track.id).ok_or("Overlay is missing")?;
+        let affected_clip_ids = track.clips.iter().map(|clip| clip.id.clone()).collect();
+        self.track = track;
+        Ok(CommandResult {
+            success: true,
+            message: "Overlay addition undone".into(),
+            affected_clip_ids,
+        })
+    }
+
+    fn description(&self) -> String {
+        "Add overlay".into()
+    }
 }
 
 /// Command to add a clip to a track
@@ -316,7 +356,7 @@ impl Command for MoveClipCommand {
     }
 }
 
-/// Command to split a clip at a timestamp
+/// Command to split a clip at one or more timestamps.
 #[derive(Debug, Clone)]
 pub struct SplitClipCommand {
     pub clip_id: String,
@@ -325,6 +365,9 @@ pub struct SplitClipCommand {
     pub right_clip_id: Option<String>,
     pub original_clip: Option<Clip>,
     pub original_track_id: Option<String>,
+    times_ms: Vec<u64>,
+    keep: Option<(u64, u64)>,
+    piece_ids: Vec<String>,
     before_track: Option<super::track::Track>,
     after_track: Option<super::track::Track>,
 }
@@ -338,9 +381,20 @@ impl SplitClipCommand {
             right_clip_id: None,
             original_clip: None,
             original_track_id: None,
+            times_ms: Vec::new(),
+            keep: None,
+            piece_ids: Vec::new(),
             before_track: None,
             after_track: None,
         }
+    }
+
+    pub(crate) fn at_times(clip_id: String, times_ms: Vec<u64>) -> Self {
+        Self { times_ms, ..Self::new(clip_id, 0) }
+    }
+
+    pub(crate) fn within_range(clip_id: String, start: u64, end: u64, times_ms: Vec<u64>) -> Self {
+        Self { keep: Some((start, end)), ..Self::at_times(clip_id, times_ms) }
     }
 }
 
@@ -353,27 +407,32 @@ impl Command for SplitClipCommand {
             return Ok(CommandResult {
                 success: true,
                 message: "Clip split redone".into(),
-                affected_clip_ids: vec![self.left_clip_id.clone().ok_or("Missing split ID")?, self.right_clip_id.clone().ok_or("Missing split ID")?],
+                affected_clip_ids: self.piece_ids.clone(),
             });
         }
-        // Store the original clip and track for undo
         let (track, clip) = timeline
             .find_clip(&self.clip_id)
             .ok_or_else(|| format!("Clip {} not found", self.clip_id))?;
+        let before_track = track.clone();
         self.original_clip = Some(clip.clone());
         self.original_track_id = Some(track.id.clone());
-        let before_track = track.clone();
 
-        let (left, right) = timeline.split_clip(&self.clip_id, self.split_time_ms)?;
-        self.left_clip_id = Some(left.id.clone());
-        self.right_clip_id = Some(right.id.clone());
+        let splits = if self.keep.is_none() && self.times_ms.is_empty() {
+            std::slice::from_ref(&self.split_time_ms)
+        } else {
+            &self.times_ms
+        };
+        let pieces = timeline.replace_clip_range(&self.clip_id, self.keep, splits)?;
+        self.piece_ids = pieces.into_iter().map(|piece| piece.id).collect();
+        self.left_clip_id = self.piece_ids.first().cloned();
+        self.right_clip_id = self.piece_ids.last().cloned();
         self.after_track = timeline.find_track(&before_track.id).cloned();
         self.before_track = Some(before_track);
 
         Ok(CommandResult {
             success: true,
             message: "Clip split".to_string(),
-            affected_clip_ids: vec![left.id, right.id],
+            affected_clip_ids: self.piece_ids.clone(),
         })
     }
 
@@ -778,6 +837,50 @@ impl Command for AddTransitionCommand {
     }
 }
 
+/// Set or remove both ends of a video transition as one undoable operation.
+#[derive(Debug)]
+pub(crate) struct SetTransitionBoundary {
+    outgoing_id: String,
+    incoming_id: String,
+    outgoing: Option<crate::effects::Transition>,
+    incoming: Option<crate::effects::Transition>,
+}
+
+impl SetTransitionBoundary {
+    pub(crate) fn new(
+        outgoing_id: String, incoming_id: String, transition: Option<crate::effects::Transition>,
+    ) -> Self {
+        Self { outgoing_id, incoming_id, outgoing: transition.clone(), incoming: transition }
+    }
+}
+
+impl Command for SetTransitionBoundary {
+    fn execute(&mut self, timeline: &mut Timeline) -> Result<CommandResult, String> {
+        let track = timeline.tracks.iter_mut()
+            .find(|track| track.transition_boundary(&self.outgoing_id, "out")
+                .is_some_and(|(_, next)| next.id == self.incoming_id))
+            .ok_or("The clips no longer share a transition boundary")?;
+        let index = track.clips.iter().position(|clip| clip.id == self.outgoing_id)
+            .ok_or("Outgoing clip not found")?;
+        let (left, right) = track.clips.split_at_mut(index + 1);
+        std::mem::swap(&mut left[index].transition_out, &mut self.outgoing);
+        std::mem::swap(&mut right[0].transition_in, &mut self.incoming);
+        Ok(CommandResult {
+            success: true,
+            message: self.description(),
+            affected_clip_ids: vec![self.outgoing_id.clone(), self.incoming_id.clone()],
+        })
+    }
+
+    fn undo(&mut self, timeline: &mut Timeline) -> Result<CommandResult, String> {
+        self.execute(timeline)
+    }
+
+    fn description(&self) -> String {
+        "Change video transition".into()
+    }
+}
+
 /// Command to set a clip's speed curve
 #[derive(Debug, Clone)]
 pub struct SetSpeedCurveCommand {
@@ -847,47 +950,31 @@ impl Command for SetSpeedCurveCommand {
 pub struct AddKeyframeCommand {
     pub clip_id: String,
     pub property: String,
-    pub keyframe: Option<super::keyframe::Keyframe>,
-    pub keyframe_id: String,
+    keyframe: super::keyframe::Keyframe,
+    previous: Option<super::keyframe::Keyframe>,
 }
 
 impl AddKeyframeCommand {
     pub fn new(clip_id: String, property: String, keyframe: super::keyframe::Keyframe) -> Self {
-        let keyframe_id = keyframe.id.clone();
         Self {
             clip_id,
             property,
-            keyframe: Some(keyframe),
-            keyframe_id,
+            keyframe,
+            previous: None,
         }
     }
 }
 
 impl Command for AddKeyframeCommand {
     fn execute(&mut self, timeline: &mut Timeline) -> Result<CommandResult, String> {
-        let keyframe = self.keyframe.take().ok_or("No keyframe to add")?;
         let clip = timeline
             .find_clip_mut(&self.clip_id)
             .ok_or_else(|| format!("Clip {} not found", self.clip_id))?;
 
-        // If a keyframe already exists at the same time, store it for undo
-        if let Some(track) = clip.keyframe_track(&self.property) {
-            if let Some(existing) = track
-                .keyframes
-                .iter()
-                .find(|k| k.time_ms == keyframe.time_ms)
-            {
-                self.keyframe = Some(existing.clone());
-            } else {
-                self.keyframe = Some(keyframe.clone());
-            }
-        }
-
-        // Re-borrow to add the keyframe
-        let clip = timeline
-            .find_clip_mut(&self.clip_id)
-            .ok_or_else(|| format!("Clip {} not found", self.clip_id))?;
-        clip.add_keyframe(&self.property, keyframe)?;
+        self.previous = clip.keyframe_track(&self.property).and_then(|track| {
+            track.keyframes.iter().find(|key| key.time_ms == self.keyframe.time_ms).cloned()
+        });
+        clip.add_keyframe(&self.property, self.keyframe.clone())?;
 
         Ok(CommandResult {
             success: true,
@@ -902,9 +989,12 @@ impl Command for AddKeyframeCommand {
             .ok_or_else(|| format!("Clip {} not found", self.clip_id))?;
 
         // Remove the keyframe we added
-        let removed = clip.remove_keyframe(&self.property, &self.keyframe_id)?;
+        let removed = clip.remove_keyframe(&self.property, &self.keyframe.id)?;
         if !removed {
-            return Err(format!("Keyframe {} not found for undo", self.keyframe_id));
+            return Err(format!("Keyframe {} not found for undo", self.keyframe.id));
+        }
+        if let Some(previous) = &self.previous {
+            clip.add_keyframe(&self.property, previous.clone())?;
         }
 
         Ok(CommandResult {

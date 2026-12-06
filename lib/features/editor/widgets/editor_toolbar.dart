@@ -15,12 +15,14 @@ class EditorToolbar extends ConsumerWidget {
       this.onImportMedia,
       this.onImportAudio,
       this.onInspector,
+      this.projectOnly = false,
       super.key});
   final Future<void> Function()? onExit;
   final ValueChanged<LeftPanelTab>? onOpenTools;
   final VoidCallback? onImportMedia;
   final VoidCallback? onImportAudio;
   final VoidCallback? onInspector;
+  final bool projectOnly;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
@@ -29,7 +31,28 @@ class EditorToolbar extends ConsumerWidget {
     final editor = ref.read(editorProvider.notifier);
     final compact = MediaQuery.sizeOf(context).width < 600;
     final short = MediaQuery.sizeOf(context).height < 500;
+    final cramped = short && MediaQuery.sizeOf(context).width < 480;
+    final screenWidth = MediaQuery.sizeOf(context).width;
+    final enlargedText = MediaQuery.textScalerOf(context).scale(14) > 17;
+    final iconExport =
+        cramped || (projectOnly && screenWidth < (enlargedText ? 480 : 360));
     final fps = project?.fps ?? 30;
+    final canUseProject = project != null && !state.isImporting;
+
+    Future<void> saveProject() async {
+      final saved =
+          await ref.read(projectProvider.notifier).saveCurrentProject();
+      if (context.mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+          content: Text(saved ? 'Project saved' : 'Could not save project'),
+        ));
+      }
+    }
+
+    final openExport = project == null || state.isImporting
+        ? null
+        : () => context.go('/export/${project.id}');
+
     ClipModel? selected;
     TrackModel? selectedTrack;
     for (final track in project?.tracks ?? <TrackModel>[]) {
@@ -51,8 +74,10 @@ class EditorToolbar extends ConsumerWidget {
     final clipMenu = PopupMenuButton<String>(
       tooltip: 'Clip tools',
       icon: const Icon(Icons.more_horiz, size: 20),
-      onSelected: (action) {
+      onSelected: (action) async {
         switch (action) {
+          case 'split':
+            editor.splitAtPlayhead();
           case 'in':
             editor.trimSelectedInAtPlayhead();
           case 'out':
@@ -63,11 +88,27 @@ class EditorToolbar extends ConsumerWidget {
             editor.deleteSelected();
           case 'ripple':
             editor.rippleDeleteSelected();
+          case 'roll_cut':
+          case 'slide_clip':
+            final applied = action == 'roll_cut'
+                ? await editor.rollSelectedCutAtPlayhead()
+                : await editor.slideSelectedClipToPlayhead();
+            if (!applied && context.mounted) {
+              ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+                SnackBar(content: Text(ref.read(editorProvider).lastError ?? 'Could not apply the clip edit.')),
+              );
+            }
           case 'speed':
             onOpenTools?.call(LeftPanelTab.speed);
         }
       },
       itemBuilder: (_) => [
+        if (cramped)
+          PopupMenuItem(
+            value: 'split',
+            enabled: canCut,
+            child: const Text('Split at playhead'),
+          ),
         PopupMenuItem(
             value: 'in',
             enabled: canCut,
@@ -76,6 +117,16 @@ class EditorToolbar extends ConsumerWidget {
             value: 'out',
             enabled: canCut,
             child: const Text('Trim end to playhead')),
+        PopupMenuItem(
+            value: 'roll_cut',
+            enabled: canEdit &&
+                rollCutTarget(project, state.selectedClipId, state.currentTimeMs) != null,
+            child: const Text('Roll next cut to playhead')),
+        PopupMenuItem(
+            value: 'slide_clip',
+            enabled: canEdit &&
+                slideClipTarget(project, state.selectedClipId, state.currentTimeMs) != null,
+            child: const Text('Slide clip start to playhead')),
         PopupMenuItem(
             value: 'duplicate',
             enabled: canEdit,
@@ -130,7 +181,7 @@ class EditorToolbar extends ConsumerWidget {
                         },
                     icon: const Icon(Icons.arrow_back, size: 20),
                   ),
-                  if (short) ...[
+                  if (!projectOnly && short) ...[
                     IconButton.filledTonal(
                       tooltip: state.isPlaying ? 'Pause' : 'Play',
                       onPressed:
@@ -139,11 +190,12 @@ class EditorToolbar extends ConsumerWidget {
                           state.isPlaying ? Icons.pause : Icons.play_arrow,
                           size: 20),
                     ),
-                    IconButton(
-                      tooltip: 'Split at playhead',
-                      onPressed: canCut ? editor.splitAtPlayhead : null,
-                      icon: const Icon(Icons.content_cut, size: 18),
-                    ),
+                    if (!cramped)
+                      IconButton(
+                        tooltip: 'Split at playhead',
+                        onPressed: canCut ? editor.splitAtPlayhead : null,
+                        icon: const Icon(Icons.content_cut, size: 18),
+                      ),
                     clipMenu,
                     if (!compact)
                       IconButton(
@@ -163,6 +215,10 @@ class EditorToolbar extends ConsumerWidget {
                             onImportAudio?.call();
                             return;
                           }
+                          if (value == 'inspector') {
+                            onInspector?.call();
+                            return;
+                          }
                           onOpenTools?.call(LeftPanelTab.values.byName(value));
                         },
                         itemBuilder: (_) => [
@@ -172,6 +228,9 @@ class EditorToolbar extends ConsumerWidget {
                           if (onImportAudio != null)
                             const PopupMenuItem(
                                 value: 'audio', child: Text('Add audio')),
+                          if (cramped && onInspector != null)
+                            const PopupMenuItem(
+                                value: 'inspector', child: Text('Inspector')),
                           const PopupMenuItem(
                               value: 'media', child: Text('Media bin')),
                           const PopupMenuItem(
@@ -184,7 +243,8 @@ class EditorToolbar extends ConsumerWidget {
                               child: const Text('Clip speed')),
                         ],
                       ),
-                    if (onInspector != null)
+                    if ((!cramped || onOpenTools == null) &&
+                        onInspector != null)
                       IconButton(
                           tooltip: 'Inspector',
                           onPressed: onInspector,
@@ -205,96 +265,65 @@ class EditorToolbar extends ConsumerWidget {
                           ),
                         ),
                         if (!short) ...[
-                        const SizedBox(height: 3),
-                        Text(
-                          '${project?.width ?? 1920} × ${project?.height ?? 1080}  ·  ${fps.toStringAsFixed(fps % 1 == 0 ? 0 : 2)} fps',
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: const TextStyle(
-                            fontSize: 10,
-                            color: AppTheme.textSecondary,
+                          const SizedBox(height: 3),
+                          Text(
+                            '${project?.width ?? 1920} × ${project?.height ?? 1080}  ·  ${fps.toStringAsFixed(fps % 1 == 0 ? 0 : 2)} fps',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                              fontSize: 10,
+                              color: AppTheme.textSecondary,
+                            ),
                           ),
-                        ),
                         ],
                       ],
                     ),
                   ),
-                  if (short)
-                    PopupMenuButton<String>(
-                      tooltip: 'Project actions',
-                      icon: const Icon(Icons.more_vert, size: 20),
-                      onSelected: (value) async {
-                        if (value == 'export' && project != null) {
-                          context.go('/export/${project.id}');
-                        } else if (value == 'save') {
-                          final saved = await ref
-                              .read(projectProvider.notifier)
-                              .saveCurrentProject();
-                          if (context.mounted)
-                            ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-                                content: Text(saved
-                                    ? 'Project saved'
-                                    : 'Could not save project')));
-                        }
-                      },
-                      itemBuilder: (_) => [
-                        PopupMenuItem(
-                            value: 'save',
-                            enabled: project != null && !state.isImporting,
-                            child: const Text('Save project')),
-                        PopupMenuItem(
-                            value: 'export',
-                            enabled: project != null && !state.isImporting,
-                            child: const Text('Export')),
-                      ],
-                    )
-                  else ...[
+                  if (projectOnly) ...[
+                    IconButton(
+                      tooltip: 'Undo',
+                      onPressed: canUseProject ? editor.undo : null,
+                      icon: const Icon(Icons.undo, size: 19),
+                    ),
+                    IconButton(
+                      tooltip: 'Redo',
+                      onPressed: canUseProject ? editor.redo : null,
+                      icon: const Icon(Icons.redo, size: 19),
+                    ),
+                  ] else
                     IconButton(
                       tooltip: 'Save project',
                       icon: const Icon(Icons.save_outlined, size: 20),
-                      onPressed: project == null || state.isImporting
-                          ? null
-                          : () async {
-                              final saved = await ref
-                                  .read(projectProvider.notifier)
-                                  .saveCurrentProject();
-                              if (context.mounted) {
-                                ScaffoldMessenger.of(context).showSnackBar(
-                                  SnackBar(
-                                    content: Text(
-                                      saved
-                                          ? 'Project saved'
-                                          : 'Could not save project',
-                                    ),
-                                  ),
-                                );
-                              }
-                            },
+                      onPressed: canUseProject ? saveProject : null,
                     ),
-                    Padding(
-                      padding: const EdgeInsets.only(right: 12),
-                      child: FilledButton.icon(
-                        onPressed: project == null || state.isImporting
-                            ? null
-                            : () => context.go('/export/${project.id}'),
-                        icon: const Icon(Icons.ios_share, size: 16),
-                        label: const Text('Export'),
-                        style: FilledButton.styleFrom(
-                          backgroundColor: AppTheme.primary,
-                          foregroundColor: Colors.white,
-                          padding: EdgeInsets.symmetric(
-                              horizontal: compact ? 12 : 20),
-                          shape: RoundedRectangleBorder(
-                            borderRadius: BorderRadius.circular(6),
+                  Padding(
+                    padding: EdgeInsets.only(right: short ? 4 : 12),
+                    child: iconExport
+                        ? IconButton.filled(
+                            tooltip: 'Export',
+                            onPressed: openExport,
+                            icon: const Icon(Icons.ios_share, size: 20),
+                          )
+                        : FilledButton.icon(
+                            onPressed: openExport,
+                            icon: const Icon(Icons.ios_share, size: 16),
+                            label: const Text('Export'),
+                            style: FilledButton.styleFrom(
+                              backgroundColor: AppTheme.primaryDark,
+                              foregroundColor: Colors.white,
+                              padding: EdgeInsets.symmetric(
+                                horizontal: compact || short ? 12 : 20,
+                              ),
+                              shape: RoundedRectangleBorder(
+                                borderRadius: BorderRadius.circular(6),
+                              ),
+                            ),
                           ),
-                        ),
-                      ),
-                    ),
-                  ],
+                  ),
                 ],
               ),
             ),
-            if (!short)
+            if (!projectOnly && !short)
               Container(
                 height: 48,
                 decoration: const BoxDecoration(

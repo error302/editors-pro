@@ -420,6 +420,42 @@ impl EditorsProEngineApi {
         })
     }
 
+    pub fn add_overlay(&self, asset_id: &str, start_ms: u64) -> Result<ClipInfo, String> {
+        self.with_engine_recovery(|engine| engine.add_overlay(asset_id, start_ms))
+    }
+
+    pub fn get_overlay_layout(&self, clip_id: &str, time_ms: u64) -> Result<super::OverlayLayout, String> {
+        self.with_engine_recovery(|engine| engine.get_overlay_layout(clip_id, time_ms))
+    }
+
+    pub fn set_overlay_layout(&self, clip_id: &str, time_ms: u64, property: &str, value: f32) -> Result<(), String> {
+        self.with_engine_recovery(|engine| engine.set_overlay_layout(clip_id, time_ms, property, value))
+    }
+
+    pub fn edit_clip(
+        &self,
+        clip_id: &str,
+        operation: crate::timeline::edit::ClipEditOperation,
+    ) -> Result<Option<ClipInfo>, String> {
+        self.with_engine_recovery(|engine| engine.edit_clip(clip_id, operation))
+    }
+
+    pub fn apply_effect_recipe(&self, clip_id: &str, recipe_json: &str) -> Result<(), String> {
+        self.with_engine_recovery(|engine| engine.apply_effect_recipe(clip_id, recipe_json))
+    }
+
+    pub fn set_clip_audio(&self, clip_id: &str, volume: Option<f32>, muted: Option<bool>) -> Result<(), String> {
+        self.with_engine_recovery(|engine| engine.set_clip_audio(clip_id, volume, muted))
+    }
+
+    pub fn replace_clip_source(&self, clip_id: &str, asset_id: &str) -> Result<(), String> {
+        self.with_engine_recovery(|engine| engine.replace_clip_source(clip_id, asset_id))
+    }
+
+    pub fn slip_clip(&self, clip_id: &str, source_start_ms: u64) -> Result<(), String> {
+        self.with_engine_recovery(|engine| engine.slip_clip(clip_id, source_start_ms))
+    }
+
     /// Trim a clip by adjusting its in/out points.
     pub fn trim_clip(
         &self,
@@ -439,6 +475,28 @@ impl EditorsProEngineApi {
         time_ms: u64,
     ) -> Result<(ClipInfo, ClipInfo), String> {
         self.with_engine_recovery(|engine| engine.split_clip(&clip_id, time_ms))
+    }
+
+    pub(crate) fn split_clip_batch(
+        &self,
+        request: super::SplitClipBatchRequest,
+    ) -> Result<Vec<ClipInfo>, String> {
+        self.with_engine_recovery(|engine| engine.split_clip_batch(request))
+    }
+
+    pub(crate) fn edit_clip_range(
+        &self,
+        request: super::ClipRangeEditRequest,
+    ) -> Result<Vec<ClipInfo>, String> {
+        self.with_engine_recovery(|engine| engine.edit_clip_range(request))
+    }
+
+    pub(crate) fn roll_cut(&self, request: super::RollCutRequest) -> Result<(), String> {
+        self.with_engine_recovery(|engine| engine.roll_cut(request))
+    }
+
+    pub(crate) fn slide_clip(&self, request: super::SlideClipRequest) -> Result<(), String> {
+        self.with_engine_recovery(|engine| engine.slide_clip(request))
     }
 
     /// Move a clip to a new position on the timeline.
@@ -1032,6 +1090,21 @@ impl EditorsProEngineApi {
     ) -> Result<TransitionInfo, String> {
         self.with_engine_recovery(|engine| {
             engine.add_transition(&clip_id, &transition_type, duration_ms, &direction)
+        })
+    }
+
+    pub(crate) fn add_transition_with_easing(
+        &self,
+        clip_id: String,
+        transition_type: String,
+        duration_ms: u64,
+        direction: String,
+        easing: crate::effects::transitions::TransitionEasing,
+    ) -> Result<TransitionInfo, String> {
+        self.with_engine_recovery(|engine| {
+            engine.add_transition_with_easing(
+                &clip_id, &transition_type, duration_ms, &direction, easing,
+            )
         })
     }
 

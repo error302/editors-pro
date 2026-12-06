@@ -15,8 +15,9 @@ import 'transition_picker.dart';
 
 /// Inspector panel - Shows properties of the selected clip or track
 class InspectorPanel extends ConsumerWidget {
-  const InspectorPanel({super.key, this.scrollController});
+  const InspectorPanel({super.key, this.scrollController, this.onReplaceSource});
   final ScrollController? scrollController;
+  final VoidCallback? onReplaceSource;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
@@ -56,6 +57,13 @@ class InspectorPanel extends ConsumerWidget {
 
     final clip = selectedClip;
     final track = selectedTrack;
+    final assetType = project?.mediaAssets
+        .where((asset) => asset.id == clip.assetId)
+        .firstOrNull
+        ?.mediaType;
+    final clipHasAudio = (track?.trackType == TrackType.audio ||
+            track?.trackType == TrackType.video) &&
+        (assetType == MediaType.audio || assetType == MediaType.video);
 
     return Container(
       color: AppTheme.surface,
@@ -107,6 +115,19 @@ class InspectorPanel extends ConsumerWidget {
           ),
           _PropertyRow(label: 'Trim Start', value: '${clip.trimStartMs}ms'),
           _PropertyRow(label: 'Trim End', value: '${clip.trimEndMs}ms'),
+          if (onReplaceSource != null &&
+              (track?.trackType == TrackType.video || track?.trackType == TrackType.audio))
+            Align(
+              alignment: Alignment.centerLeft,
+              child: TextButton.icon(
+                onPressed: clip.locked || track?.locked == true ||
+                        editorState.isImporting || editorState.isExporting
+                    ? null
+                    : onReplaceSource,
+                icon: const Icon(Icons.swap_horiz),
+                label: const Text('Replace source'),
+              ),
+            ),
           const SizedBox(height: 16),
 
           // Speed section (enhanced with presets and curve editor link)
@@ -158,6 +179,21 @@ class InspectorPanel extends ConsumerWidget {
           ),
           const SizedBox(height: 16),
 
+          if (clipHasAudio) ...[
+            const _SectionHeader(title: 'Clip audio'),
+            _ClipAudioControl(
+              key: ValueKey(clip.id),
+              clip: clip,
+              enabled: !clip.locked && track?.locked != true &&
+                  !editorState.isImporting && !editorState.isExporting,
+              onVolumeChanged: (volume) => ref.read(editorProvider.notifier)
+                  .setClipAudio(clip.id, volume: volume),
+              onMuteChanged: (muted) => ref.read(editorProvider.notifier)
+                  .setClipAudio(clip.id, muted: muted),
+            ),
+            const SizedBox(height: 16),
+          ],
+
           // Track volume (show for audio and video tracks)
           if (track != null) ...[
             const _SectionHeader(title: 'Track Volume'),
@@ -182,24 +218,7 @@ class InspectorPanel extends ConsumerWidget {
             if (track.trackType == TrackType.audio) ...[
               const _SectionHeader(title: 'Audio Ducking'),
               const SizedBox(height: 8),
-              _DuckingControl(
-                enabled: false,
-                duckLevel: 0.3,
-                onEnabledChanged: (enabled) {
-                  ref.read(editorProvider.notifier).setDucking(
-                        track.id,
-                        enabled: enabled,
-                        duckLevel: 0.3,
-                      );
-                },
-                onLevelChanged: (level) {
-                  ref.read(editorProvider.notifier).setDucking(
-                        track.id,
-                        enabled: true,
-                        duckLevel: level,
-                      );
-                },
-              ),
+              _DuckingControl(key: ValueKey(track.id), trackId: track.id),
               const SizedBox(height: 16),
             ],
           ],
@@ -343,24 +362,7 @@ class InspectorPanel extends ConsumerWidget {
           if (track.trackType == TrackType.audio) ...[
             const _SectionHeader(title: 'Audio Ducking'),
             const SizedBox(height: 8),
-            _DuckingControl(
-              enabled: false,
-              duckLevel: 0.3,
-              onEnabledChanged: (enabled) {
-                ref.read(editorProvider.notifier).setDucking(
-                      track.id,
-                      enabled: enabled,
-                      duckLevel: 0.3,
-                    );
-              },
-              onLevelChanged: (level) {
-                ref.read(editorProvider.notifier).setDucking(
-                      track.id,
-                      enabled: true,
-                      duckLevel: level,
-                    );
-              },
-            ),
+            _DuckingControl(key: ValueKey(track.id), trackId: track.id),
           ],
         ],
       ),
@@ -737,80 +739,149 @@ class _VolumeControl extends StatelessWidget {
   }
 }
 
-/// Ducking control widget
-class _DuckingControl extends StatelessWidget {
-  const _DuckingControl({
+class _ClipAudioControl extends StatefulWidget {
+  const _ClipAudioControl({
+    super.key,
+    required this.clip,
     required this.enabled,
-    required this.duckLevel,
-    required this.onEnabledChanged,
-    required this.onLevelChanged,
+    required this.onVolumeChanged,
+    required this.onMuteChanged,
   });
+
+  final ClipModel clip;
   final bool enabled;
-  final double duckLevel;
-  final ValueChanged<bool> onEnabledChanged;
-  final ValueChanged<double> onLevelChanged;
+  final ValueChanged<double> onVolumeChanged;
+  final ValueChanged<bool> onMuteChanged;
+
+  @override
+  State<_ClipAudioControl> createState() => _ClipAudioControlState();
+}
+
+class _ClipAudioControlState extends State<_ClipAudioControl> {
+  double? _dragVolume;
 
   @override
   Widget build(BuildContext context) {
+    final volume = (_dragVolume ?? widget.clip.volume).clamp(0.0, 2.0).toDouble();
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        Row(
-          children: [
-            Switch(
-              value: enabled,
-              onChanged: onEnabledChanged,
-              activeThumbColor: AppTheme.primary,
-              materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
-            ),
-            const SizedBox(width: 8),
-            Expanded(
-              child: Text(
-                enabled ? 'Ducking Active' : 'Enable Ducking',
-                style: context.textTheme.bodySmall?.copyWith(
-                  color: enabled ? AppTheme.primary : AppTheme.textDisabled,
-                ),
-              ),
-            ),
-          ],
+        Material(
+          type: MaterialType.transparency,
+          child: SwitchListTile(
+            contentPadding: EdgeInsets.zero,
+            title: const Text('Mute clip audio'),
+            value: widget.clip.muted,
+            onChanged: widget.enabled ? widget.onMuteChanged : null,
+          ),
         ),
-        if (enabled) ...[
-          const SizedBox(height: 8),
-          Row(
-            children: [
-              const Icon(
-                Icons.volume_down,
-                size: 16,
-                color: AppTheme.textDisabled,
+        Text('Clip volume ${(volume * 100).round()}%'),
+        Slider(
+          key: const ValueKey('clip-audio-volume'),
+          value: volume,
+          max: 2.0,
+          divisions: 40,
+          semanticFormatterCallback: (value) =>
+              'Clip volume ${(value * 100).round()}%',
+          onChanged: widget.enabled
+              ? (value) => setState(() => _dragVolume = value)
+              : null,
+          onChangeEnd: widget.enabled
+              ? (value) {
+                  setState(() => _dragVolume = null);
+                  widget.onVolumeChanged(value);
+                }
+              : null,
+        ),
+      ],
+    );
+  }
+}
+
+final _duckingSettings = FutureProvider.autoDispose.family<
+    ({bool enabled, double level}), (String?, String)>((ref, key) {
+  return ref.read(editorProvider.notifier).getDucking(key.$2);
+});
+
+class _DuckingControl extends ConsumerStatefulWidget {
+  const _DuckingControl({super.key, required this.trackId});
+  final String trackId;
+
+  @override
+  ConsumerState<_DuckingControl> createState() => _DuckingControlState();
+}
+
+class _DuckingControlState extends ConsumerState<_DuckingControl> {
+  bool _saving = false;
+  double? _dragLevel;
+
+  Future<void> _save((String?, String) settingsKey,
+      {required bool enabled, required double level}) async {
+    if (_saving) return;
+    setState(() => _saving = true);
+    try {
+      await ref.read(editorProvider.notifier).setDucking(
+            widget.trackId,
+            enabled: enabled,
+            duckLevel: level,
+          );
+    } finally {
+      if (mounted) {
+        ref.invalidate(_duckingSettings(settingsKey));
+        setState(() {
+          _saving = false;
+          _dragLevel = null;
+        });
+      }
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final projectId = ref.watch(currentProjectProvider.select((item) => item?.id));
+    final settingsKey = (projectId, widget.trackId);
+    return ref.watch(_duckingSettings(settingsKey)).when(
+      loading: () => const LinearProgressIndicator(),
+      error: (_, __) => TextButton(
+        onPressed: () => ref.invalidate(_duckingSettings(settingsKey)),
+        child: const Text('Retry loading ducking'),
+      ),
+      data: (config) {
+        final level = (_dragLevel ?? config.level).clamp(0.0, 1.0).toDouble();
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Material(
+              type: MaterialType.transparency,
+              child: SwitchListTile(
+                contentPadding: EdgeInsets.zero,
+                title: const Text('Duck other tracks'),
+                value: config.enabled,
+                onChanged: _saving
+                    ? null
+                    : (enabled) =>
+                        _save(settingsKey, enabled: enabled, level: level),
               ),
-              Expanded(
-                child: Slider(
-                  value: duckLevel,
-                  min: 0.0,
-                  max: 0.8,
-                  divisions: 8,
-                  onChanged: onLevelChanged,
-                ),
-              ),
-              const Icon(
-                Icons.volume_up,
-                size: 16,
-                color: AppTheme.textDisabled,
-              ),
-              const SizedBox(width: 8),
-              SizedBox(
-                width: 40,
-                child: Text(
-                  '${(duckLevel * 100).round()}%',
-                  style: context.textTheme.labelSmall
-                      ?.copyWith(fontFamily: 'monospace'),
-                  textAlign: TextAlign.right,
-                ),
+            ),
+            if (config.enabled) ...[
+              Text('Background volume ${(level * 100).round()}%'),
+              Slider(
+                key: const ValueKey('ducking-level'),
+                value: level,
+                divisions: 20,
+                semanticFormatterCallback: (value) =>
+                    'Background volume ${(value * 100).round()}%',
+                onChanged: _saving
+                    ? null
+                    : (value) => setState(() => _dragLevel = value),
+                onChangeEnd: _saving
+                    ? null
+                    : (value) => _save(settingsKey, enabled: true, level: value),
               ),
             ],
-          ),
-        ],
-      ],
+          ],
+        );
+      },
     );
   }
 }

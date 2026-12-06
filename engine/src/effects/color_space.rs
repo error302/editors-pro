@@ -38,6 +38,17 @@ pub enum TransferFunction {
     RedLog3G10,     // RED Log3G10
 }
 
+const SLOG3_LINEAR_CUT: f32 = 0.01125;
+const SLOG3_CUT_CODE: f32 = 171.2103;
+const SLOG3_TOE_SLOPE: f32 = (SLOG3_CUT_CODE - 95.0) / SLOG3_LINEAR_CUT;
+
+const CLOG3_LOW_CUT: f32 = 0.09746547;
+const CLOG3_HIGH_CUT: f32 = 0.15277891;
+const CLOG3_TOE_SLOPE: f32 = 1.9754798;
+const CLOG3_TOE_OFFSET: f32 = 0.12512219;
+const CLOG3_LOG_SCALE: f32 = 0.36726844;
+const CLOG3_LOG_SLOPE: f32 = 14.98325;
+
 impl TransferFunction {
     /// List all transfer functions.
     pub fn all() -> &'static [TransferFunction] {
@@ -85,7 +96,8 @@ impl TransferFunction {
                 let c1 = 3424.0 / 4096.0;
                 let c2 = 2413.0 / 128.0;
                 let c3 = 2392.0 / 128.0;
-                let n = (c1 + c2 * linear.powf(m1)) / (1.0 + c3 * linear.powf(m1));
+                let y = linear.clamp(0.0, 1.0).powf(m1);
+                let n = (c1 + c2 * y) / (1.0 + c3 * y);
                 n.powf(m2)
             }
             Self::HLG => {
@@ -103,25 +115,37 @@ impl TransferFunction {
                 else { (0.247190 * (10.0 * linear + 0.338593).log10() + 0.391007)}
             }
             Self::SLog3 => {
-                // Sony S-Log3
-                if linear < 0.01 { (linear * 171.097 + 95.0) / 1023.0 }
-                else { ((linear.ln() * 0.432699 + 0.554595) * 1023.0) / 1023.0 }
+                // Sony S-Log3, normalized 10-bit code values.
+                if linear < SLOG3_LINEAR_CUT {
+                    (95.0 + linear * SLOG3_TOE_SLOPE) / 1023.0
+                } else {
+                    (420.0 + 261.5 * ((linear + 0.01) / 0.19).log10()) / 1023.0
+                }
             }
             Self::VLog => {
-                // Panasonic V-Log
-                let cut1 = 0.01;
-                if linear < cut1 { 0.125 * linear + 0.0928 }
-                else { 0.432699 * (10.0 * linear).ln() + 0.554595 }
+                if linear < 0.01 {
+                    5.6 * linear + 0.125
+                } else {
+                    0.241514 * (linear + 0.00873).log10() + 0.598206
+                }
             }
             Self::CLog => {
-                // Canon Log 3
-                if linear < 0.01 { -0.069 * linear + 0.0928 }
-                else { 0.5548 * (10.0 * linear).ln() + 0.3063 }
+                // Canon Log 3 v1.2 uses scene-linear reflection and studio-range code values.
+                let x = linear / 0.9;
+                if x < (CLOG3_LOW_CUT - CLOG3_TOE_OFFSET) / CLOG3_TOE_SLOPE {
+                    0.12783901 - CLOG3_LOG_SCALE * (1.0 - x * CLOG3_LOG_SLOPE).log10()
+                } else if x <= (CLOG3_HIGH_CUT - CLOG3_TOE_OFFSET) / CLOG3_TOE_SLOPE {
+                    CLOG3_TOE_SLOPE * x + CLOG3_TOE_OFFSET
+                } else {
+                    CLOG3_LOG_SCALE * (1.0 + x * CLOG3_LOG_SLOPE).log10() + 0.12240537
+                }
             }
             Self::FLog => {
-                // Fujifilm F-Log
-                if linear < 0.00089 { linear * 8.109 + 0.0929 }
-                else { 0.3389 * (10.0 * linear).ln() + 0.6276 }
+                if linear < 0.00089 {
+                    8.735631 * linear + 0.092864
+                } else {
+                    0.344676 * (0.555556 * linear + 0.009468).log10() + 0.790453
+                }
             }
             Self::RedLog3G10 => {
                 // RED Log3G10
@@ -151,8 +175,8 @@ impl TransferFunction {
                 let c1 = 3424.0 / 4096.0;
                 let c2 = 2413.0 / 128.0;
                 let c3 = 2392.0 / 128.0;
-                let n = encoded.powf(1.0/m2);
-                ((c1 - n).max(0.0) / (c2 - c3 * n)).powf(1.0/m1)
+                let n = encoded.clamp(0.0, 1.0).powf(1.0 / m2);
+                ((n - c1).max(0.0) / (c2 - c3 * n)).powf(1.0 / m1)
             }
             Self::HLG => {
                 let a = 0.17883277;
@@ -167,20 +191,38 @@ impl TransferFunction {
                 else { 10.0_f32.powf((encoded - 0.391007) / 0.247190) / 10.0 - 0.338593 / 10.0 }
             }
             Self::SLog3 => {
-                if encoded < 171.097 * 0.01 + 95.0 { (encoded - 95.0) / 171.097 }
-                else { ((encoded - 0.554595) / 0.432699).exp() }
+                let code = encoded * 1023.0;
+                if code < SLOG3_CUT_CODE {
+                    (code - 95.0) / SLOG3_TOE_SLOPE
+                } else {
+                    0.19 * 10.0_f32.powf((code - 420.0) / 261.5) - 0.01
+                }
             }
             Self::VLog => {
-                if encoded < 0.125 * 0.01 + 0.0928 { (encoded - 0.0928) / 0.125 }
-                else { 10.0_f32.powf((encoded - 0.554595) / 0.432699) / 10.0 }
+                if encoded < 0.181 {
+                    (encoded - 0.125) / 5.6
+                } else {
+                    10.0_f32.powf((encoded - 0.598206) / 0.241514) - 0.00873
+                }
             }
             Self::CLog => {
-                if encoded < -0.069 * 0.01 + 0.0928 { (encoded - 0.0928) / -0.069 }
-                else { 10.0_f32.powf((encoded - 0.3063) / 0.5548) / 10.0 }
+                let x = if encoded < CLOG3_LOW_CUT {
+                    (1.0 - 10.0_f32.powf((0.12783901 - encoded) / CLOG3_LOG_SCALE))
+                        / CLOG3_LOG_SLOPE
+                } else if encoded <= CLOG3_HIGH_CUT {
+                    (encoded - CLOG3_TOE_OFFSET) / CLOG3_TOE_SLOPE
+                } else {
+                    (10.0_f32.powf((encoded - 0.12240537) / CLOG3_LOG_SCALE) - 1.0)
+                        / CLOG3_LOG_SLOPE
+                };
+                x * 0.9
             }
             Self::FLog => {
-                if encoded < 8.109 * 0.00089 + 0.0929 { (encoded - 0.0929) / 8.109 }
-                else { 10.0_f32.powf((encoded - 0.6276) / 0.3389) / 10.0 }
+                if encoded < 0.10053778 {
+                    (encoded - 0.092864) / 8.735631
+                } else {
+                    (10.0_f32.powf((encoded - 0.790453) / 0.344676) - 0.009468) / 0.555556
+                }
             }
             Self::RedLog3G10 => {
                 if encoded <= 0.0 { 0.0 }
@@ -220,7 +262,7 @@ impl Default for ColorSpaceTransform {
     }
 }
 
-/// ACES RRT + ODT tone mapping (simplified).
+/// Narkowicz filmic approximation of ACES display tone mapping.
 pub fn aces_tone_map(r: f32, g: f32, b: f32) -> (f32, f32, f32) {
     let a = 2.51;
     let b = 0.03;
@@ -228,7 +270,8 @@ pub fn aces_tone_map(r: f32, g: f32, b: f32) -> (f32, f32, f32) {
     let d = 0.59;
     let e = 0.14;
     let map = |x: f32| -> f32 {
-        (x * (a * x + b)) / (x * (c * x + d) + e)
+        let x = x.max(0.0);
+        ((x * (a * x + b)) / (x * (c * x + d) + e)).clamp(0.0, 1.0)
     };
     (map(r), map(g), map(b))
 }
@@ -290,10 +333,13 @@ mod tests {
     #[test]
     fn test_pq_roundtrip() {
         let tf = TransferFunction::PQ;
-        for v in [0.0, 0.1, 0.5, 1.0] {
-            let encoded = tf.encode(v);
-            let decoded = tf.decode(encoded);
-            assert!((decoded - v).abs() < 0.02, "PQ roundtrip failed at {}", v);
+        // PQ expresses display luminance as a fraction of 10,000 nits.
+        assert_eq!(tf.decode(0.0), 0.0);
+        assert!((tf.encode(0.01) - 0.5080784).abs() < 0.00002);
+        assert!((tf.decode(0.5080784) - 0.01).abs() < 0.00002);
+        for v in [0.0, 0.01, 0.1, 0.5, 1.0] {
+            let decoded = tf.decode(tf.encode(v));
+            assert!((decoded - v).abs() < 0.0002, "PQ roundtrip failed at {v}");
         }
     }
 
@@ -343,9 +389,12 @@ mod tests {
     #[test]
     fn test_slog3_roundtrip() {
         let tf = TransferFunction::SLog3;
-        for v in [0.01, 0.1, 0.5] {
+        assert_eq!((tf.encode(0.0) * 1023.0).round(), 95.0);
+        assert_eq!((tf.encode(0.18) * 1023.0).round(), 420.0);
+        assert_eq!((tf.encode(0.9) * 1023.0).round(), 598.0);
+        for v in [-0.005, 0.0, 0.01, SLOG3_LINEAR_CUT, 0.1, 0.5] {
             let decoded = tf.decode(tf.encode(v));
-            assert!((decoded - v).abs() < 0.05, "SLog3 roundtrip at {}", v);
+            assert!((decoded - v).abs() < 0.00001, "S-Log3 roundtrip at {v}");
         }
     }
 
@@ -358,8 +407,9 @@ mod tests {
 
     #[test]
     fn test_aces_tone_map_hdr() {
-        let (r, _, _) = aces_tone_map(10.0, 5.0, 1.0);
-        assert!(r < 1.0); // Should compress HDR values
+        let (r, g, b) = aces_tone_map(10.0, 2.0, 1.0);
+        assert_eq!(r, 1.0);
+        assert!(r >= g && g > b && b > 0.0);
     }
 
     #[test]
@@ -408,27 +458,30 @@ mod tests {
     #[test]
     fn test_vlog_roundtrip() {
         let tf = TransferFunction::VLog;
-        for v in [0.01, 0.1, 0.5] {
+        assert!((tf.encode(0.18) - 0.42331145).abs() < 0.00001);
+        for v in [-0.005, 0.0, 0.0099, 0.01, 0.1, 0.5] {
             let decoded = tf.decode(tf.encode(v));
-            assert!((decoded - v).abs() < 0.05);
+            assert!((decoded - v).abs() < 0.00002, "VLog roundtrip at {v}");
         }
     }
 
     #[test]
     fn test_clog_roundtrip() {
         let tf = TransferFunction::CLog;
-        for v in [0.01, 0.1, 0.5] {
+        assert!((tf.encode(0.18) - 0.34338937).abs() < 0.00001);
+        for v in [-0.1, -0.013, -0.01, 0.0, 0.013, 0.1, 0.5] {
             let decoded = tf.decode(tf.encode(v));
-            assert!((decoded - v).abs() < 0.05);
+            assert!((decoded - v).abs() < 0.00002, "CLog roundtrip at {v}");
         }
     }
 
     #[test]
     fn test_flog_roundtrip() {
         let tf = TransferFunction::FLog;
-        for v in [0.01, 0.1, 0.5] {
+        assert!((tf.encode(0.18) - 0.4593184).abs() < 0.00001);
+        for v in [-0.005, 0.0, 0.00088, 0.00089, 0.1, 0.5] {
             let decoded = tf.decode(tf.encode(v));
-            assert!((decoded - v).abs() < 0.05);
+            assert!((decoded - v).abs() < 0.00002, "FLog roundtrip at {v}");
         }
     }
 }

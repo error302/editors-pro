@@ -92,14 +92,20 @@ class ExportForegroundService {
   }
 
   /// Cancel the export and stop the foreground service.
-  Future<void> cancel() async {
+  Future<void> cancel() => _stop('cancel');
+
+  /// Stop the foreground service and report an export failure.
+  Future<void> fail() => _stop('fail');
+
+  Future<void> _stop(String action) async {
     if (!_isRunning || !_isAndroid) return;
 
     try {
-      await _channel.invokeMethod('cancel');
+      await _channel.invokeMethod(action);
     } on PlatformException catch (e) {
-      developer.log('ExportForegroundService.cancel failed: ${e.message}');
+      developer.log('ExportForegroundService.$action failed: ${e.message}');
+    } finally {
+      _isRunning = false;
     }
-    _isRunning = false;
   }
 }

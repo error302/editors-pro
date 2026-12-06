@@ -7,6 +7,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:go_router/go_router.dart';
 
 void main() {
   setUpAll(() async {
@@ -23,9 +24,11 @@ void main() {
     }
   });
   for (final size in [
+    const Size(320, 640),
     const Size(393, 852),
     const Size(1440, 900),
     const Size(852, 393),
+    const Size(440, 390),
   ]) {
     testWidgets('editor tools fit ${size.width} x ${size.height}',
         (tester) async {
@@ -42,33 +45,66 @@ void main() {
         height: 1920,
         fps: 24,
       );
+      final router = GoRouter(routes: [
+        GoRoute(
+          path: '/',
+          builder: (_, __) => const EditorScreen(projectId: 'visual'),
+        ),
+        GoRoute(
+          path: '/export/:id',
+          builder: (context, state) =>
+              Scaffold(body: Text('Exporting ${state.pathParameters['id']}')),
+        ),
+      ]);
+      addTearDown(router.dispose);
       await tester.pumpWidget(
         ProviderScope(
           overrides: [
             currentProjectProvider.overrideWithValue(project),
             editorProvider.overrideWith((ref) => _Editor(ref)),
           ],
-          child: MaterialApp(
+          child: MaterialApp.router(
             theme: AppTheme.darkTheme,
-            home: const EditorScreen(projectId: 'visual'),
+            routerConfig: router,
           ),
         ),
       );
       await tester.pump(const Duration(seconds: 1));
       expect(tester.takeException(), isNull);
-      expect(find.text('Export'), findsOneWidget);
-      expect(find.text('1080 × 1920  ·  24 fps'), findsOneWidget);
+      final export = size.width < 360 || (size.width < 480 && size.height < 500)
+          ? find.byTooltip('Export')
+          : find.text('Export');
+      expect(export.hitTestable(), findsOneWidget);
+      if (size.height >= 500) {
+        expect(find.text('1080 × 1920  ·  24 fps'), findsOneWidget);
+      }
       if (size.width < 900) {
-        await tester.tap(find.byTooltip('Editing tools'));
+        expect(find.byTooltip('Add media').hitTestable(), findsOneWidget);
+        expect(find.byTooltip('Add audio').hitTestable(), findsOneWidget);
+        expect(find.byTooltip('Add text').hitTestable(), findsOneWidget);
+        expect(find.byTooltip('Previous frame').hitTestable(), findsOneWidget);
+        expect(find.byTooltip('Next frame').hitTestable(), findsOneWidget);
+        await tester.tap(find.byTooltip('Effects').hitTestable());
         await tester.pumpAndSettle();
-        expect(find.text('Effects'), findsOneWidget);
-        expect(find.text('Text'), findsOneWidget);
+        expect(find.byTooltip('Close tools').hitTestable(), findsOneWidget);
         expect(tester.takeException(), isNull);
         await tester.tap(find.byTooltip('Close tools'));
         await tester.pumpAndSettle();
+        if (size.height >= 500) {
+          await tester.tap(find.byTooltip('Editing tools'));
+          await tester.pumpAndSettle();
+          expect(find.text('Media bin (0)').hitTestable(), findsOneWidget);
+          await tester.tap(find.text('Browse editing tools'));
+          await tester.pumpAndSettle();
+          expect(find.byTooltip('Close tools').hitTestable(), findsOneWidget);
+          await tester.tap(find.byTooltip('Close tools'));
+          await tester.pumpAndSettle();
+        }
       }
       // Opt-in snapshots are design review artifacts, not portable pixel baselines.
-      if (const bool.fromEnvironment('CAPTURE_UI')) {
+      if (size.width != 440 &&
+          size.width != 320 &&
+          const bool.fromEnvironment('CAPTURE_UI')) {
         await expectLater(
           find.byType(EditorScreen),
           matchesGoldenFile(
@@ -76,13 +112,179 @@ void main() {
           ),
         );
       }
+      await tester.tap(export);
+      await tester.pumpAndSettle();
+      expect(find.text('Exporting visual'), findsOneWidget);
       await tester.pumpWidget(const SizedBox());
     });
   }
+
+  testWidgets('mobile timeline selects and exposes real clip commands',
+      (tester) async {
+    tester.view.physicalSize = const Size(393, 852);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    const project = ProjectModel(
+      id: 'clip-project',
+      name: 'Day at the coast',
+      createdAt: 0,
+      updatedAt: 0,
+      width: 1920,
+      height: 1080,
+      fps: 30,
+      durationMs: 4400,
+      mediaAssets: [
+        MediaAssetModel(
+          id: 'asset',
+          filePath: '/sample.mp4',
+          fileName: 'Sample.mp4',
+          mediaType: MediaType.video,
+          durationMs: 6000,
+        ),
+        MediaAssetModel(
+          id: 'replacement',
+          filePath: '/replacement.png',
+          fileName: 'Replacement.png',
+          mediaType: MediaType.image,
+        ),
+      ],
+      tracks: [
+        TrackModel(
+            id: 'video',
+            name: 'Video',
+            trackType: TrackType.video,
+            clips: [
+              ClipModel(
+                  id: 'clip', assetId: 'asset', startMs: 0, durationMs: 4400),
+            ]),
+      ],
+    );
+    late _Editor editor;
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          currentProjectProvider.overrideWithValue(project),
+          editorProvider
+              .overrideWith((ref) => editor = _Editor(ref, duration: 4400)),
+        ],
+        child: MaterialApp(
+          theme: AppTheme.darkTheme,
+          home: const EditorScreen(projectId: 'clip-project'),
+        ),
+      ),
+    );
+    await tester.pump();
+    expect(find.byTooltip('Add media').hitTestable(), findsOneWidget);
+    expect(find.byTooltip('Split video at playhead').hitTestable(), findsOneWidget);
+    expect(find.byTooltip('Add overlay at playhead').hitTestable(), findsOneWidget);
+    await tester.tapAt(tester.getCenter(find.text('Sample.mp4')));
+    await tester.pump();
+    expect(editor.selectedClip, 'clip');
+    expect(editor.timeMs, inInclusiveRange(1, 4399));
+    for (final (tooltip, command) in [
+      ('Split at playhead', 'split'),
+      ('Trim start to playhead', 'trim-start'),
+      ('Trim end to playhead', 'trim-end'),
+      ('Duplicate', 'duplicate'),
+    ]) {
+      final target = tester.getSize(find.byTooltip(tooltip).hitTestable());
+      expect(target.width, greaterThanOrEqualTo(48));
+      expect(target.height, greaterThanOrEqualTo(48));
+      await tester.tap(find.byTooltip(tooltip).hitTestable());
+      await tester.pump();
+      expect(editor.actions.last, command);
+    }
+    final handle = find.byTooltip('Drag to trim start');
+    expect(handle.hitTestable(), findsOneWidget);
+    await tester.timedDrag(
+        handle, const Offset(60, 0), const Duration(milliseconds: 350));
+    await tester.pump();
+    expect(editor.actions.last, 'drag-trim-start');
+    expect(editor.trimTimeMs, inInclusiveRange(1, 1000));
+    await tester.tap(find.byTooltip('More clip actions'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Ripple delete').hitTestable());
+    await tester.pumpAndSettle();
+    expect(editor.actions.last, 'ripple-delete');
+    await tester.tap(find.byTooltip('More clip actions'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Slip source').hitTestable());
+    await tester.pumpAndSettle();
+    expect(find.byTooltip('Next frame').hitTestable(), findsOneWidget);
+    expect(find.byTooltip('Timeline zoom').hitTestable(), findsOneWidget);
+    await tester.enterText(find.byType(TextField).hitTestable(), '1500');
+    await tester.pump();
+    await tester.tap(find.text('Apply slip').hitTestable());
+    await tester.pumpAndSettle();
+    expect(editor.actions.last, 'slip');
+    expect(editor.trimTimeMs, 1500);
+    await tester.tap(find.byTooltip('More clip actions'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Replace source').hitTestable());
+    await tester.pumpAndSettle();
+    expect(find.text('Choose from device'), findsOneWidget);
+    await tester.tap(find.text('Replacement.png').hitTestable());
+    await tester.pumpAndSettle();
+    expect(editor.actions.last, 'replace:clip:replacement');
+    await tester.pump(const Duration(seconds: 5));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byTooltip('Deselect clip'));
+    await tester.pump();
+    expect(editor.selectedClip, isNull);
+    expect(find.byTooltip('Add media').hitTestable(), findsOneWidget);
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox());
+  });
 }
 
 class _Editor extends EditorNotifier {
-  _Editor(super.ref);
+  _Editor(super.ref, {int duration = 0}) {
+    setDuration(duration);
+  }
+  final actions = <String>[];
+  String? get selectedClip => state.selectedClipId;
+  int get timeMs => state.currentTimeMs;
+  int? trimTimeMs;
+
   @override
   Future<void> initialize() async {}
+
+  @override
+  Future<void> splitAtPlayhead() async => actions.add('split');
+
+  @override
+  Future<void> trimSelectedInAtPlayhead() async => actions.add('trim-start');
+
+  @override
+  Future<void> trimSelectedOutAtPlayhead() async => actions.add('trim-end');
+
+  @override
+  Future<void> duplicateSelected() async => actions.add('duplicate');
+
+  @override
+  Future<void> rippleDeleteSelected() async => actions.add('ripple-delete');
+
+  @override
+  Future<bool> replaceClipSource(String clipId, String assetId) async {
+    actions.add('replace:$clipId:$assetId');
+    return true;
+  }
+
+  @override
+  Future<bool> slipClip(String clipId, int sourceStartMs) async {
+    trimTimeMs = sourceStartMs;
+    actions.add('slip');
+    return true;
+  }
+
+  @override
+  Future<void> trimClipTo({
+    required String clipId,
+    required int timeMs,
+    required bool trimStart,
+  }) async {
+    trimTimeMs = timeMs;
+    actions.add(trimStart ? 'drag-trim-start' : 'drag-trim-end');
+  }
 }

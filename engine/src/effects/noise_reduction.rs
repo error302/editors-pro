@@ -65,26 +65,39 @@ impl Default for NRParams {
     }
 }
 
-/// Estimate noise level from a frame using the Median Absolute Deviation method.
+/// Estimate noise level from a packed RGBA frame using the Median Absolute Deviation method.
+/// Frames without a complete 3x3 neighborhood return the zero-noise estimate.
 pub fn estimate_noise(frame: &[u8], width: u32, height: u32) -> NoiseEstimate {
-    // Use Laplacian-based noise estimation on the luminance channel
-    let mut luma_values = Vec::with_capacity((width * height) as usize);
-    for i in 0..(width * height) as usize {
-        let idx = i * 4;
-        let luma = frame[idx] as f32 * 0.299 + frame[idx+1] as f32 * 0.587 + frame[idx+2] as f32 * 0.114;
-        luma_values.push(luma);
+    let width = width as usize;
+    let height = height as usize;
+    let byte_count = width.checked_mul(height).and_then(|count| count.checked_mul(4));
+    if width < 3 || height < 3 || byte_count != Some(frame.len()) {
+        return NoiseEstimate {
+            luma_sigma: 0.0,
+            chroma_sigma: 0.0,
+            estimated_noise_db: -100.0,
+            snr_db: 100.0,
+        };
     }
+
+    // Use Laplacian-based noise estimation on the luminance channel.
+    let luma_values: Vec<f32> = frame
+        .chunks_exact(4)
+        .map(|pixel| {
+            pixel[0] as f32 * 0.299 + pixel[1] as f32 * 0.587 + pixel[2] as f32 * 0.114
+        })
+        .collect();
 
     // Compute Laplacian residuals
     let mut residuals = Vec::new();
-    for y in 1..height-1 {
-        for x in 1..width-1 {
-            let idx = (y * width + x) as usize;
+    for y in 1..height - 1 {
+        for x in 1..width - 1 {
+            let idx = y * width + x;
             let center = luma_values[idx];
-            let top = luma_values[(idx - width as usize)];
-            let bottom = luma_values[(idx + width as usize)];
-            let left = luma_values[(idx - 1)];
-            let right = luma_values[(idx + 1)];
+            let top = luma_values[idx - width];
+            let bottom = luma_values[idx + width];
+            let left = luma_values[idx - 1];
+            let right = luma_values[idx + 1];
             let laplacian = -4.0 * center + top + bottom + left + right;
             residuals.push(laplacian.abs());
         }
@@ -92,7 +105,7 @@ pub fn estimate_noise(frame: &[u8], width: u32, height: u32) -> NoiseEstimate {
 
     // MAD estimator: sigma ≈ median(|residuals|) / 0.6745 * sqrt(pi/2) for Laplacian
     residuals.sort_by(|a, b| a.partial_cmp(b).unwrap());
-    let median = if residuals.is_empty() { 0.0 } else { residuals[residuals.len() / 2] };
+    let median = residuals[residuals.len() / 2];
     let luma_sigma = median / (0.6745 * 1.4142) * 0.5; // Scale to noise sigma
 
     // Chroma noise is typically 2x luma noise
@@ -312,11 +325,23 @@ mod tests {
 
     #[test]
     fn test_estimate_noise_noisy() {
-        let mut frame = vec![128u8; 100 * 100 * 4];
-        // Add noise
-        for i in 0..frame.len() { frame[i] = (frame[i] as i32 + (i as i32 % 50 - 25)).clamp(0, 255) as u8; }
+        let mut frame = vec![255; 100 * 100 * 4];
+        let mut state = 42u32;
+        for pixel in frame.chunks_exact_mut(4) {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let level = 103 + ((state >> 24) % 51) as u8;
+            pixel[..3].fill(level);
+        }
         let est = estimate_noise(&frame, 100, 100);
-        assert!(est.luma_sigma > 0.0);
+        assert!(est.luma_sigma > 5.0);
+    }
+
+    #[test]
+    fn noise_estimate_handles_missing_neighborhoods_and_invalid_layouts() {
+        assert_eq!(estimate_noise(&[], 0, 0).luma_sigma, 0.0);
+        assert_eq!(estimate_noise(&[0; 16], 2, 2).luma_sigma, 0.0);
+        assert_eq!(estimate_noise(&[0; 35], 3, 3).luma_sigma, 0.0);
+        assert_eq!(estimate_noise(&[], u32::MAX, u32::MAX).luma_sigma, 0.0);
     }
 
     #[test]

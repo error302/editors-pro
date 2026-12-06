@@ -249,12 +249,10 @@ mod tests {
     fn compute_scopes_white_frame() {
         let pixels = vec![255u8; 4 * 4 * 4]; // 4x4 white
         let scopes = compute_scopes(&pixels, 4, 4);
-        // White frame: luma ~ 235 (Rec.709 weighted sum of 255s)
-        let max_bin = scopes.histogram.bins.iter().enumerate()
-            .max_by_key(|(_, &v)| v)
-            .map(|(i, _)| i)
-            .unwrap();
-        assert!(max_bin >= 230 && max_bin <= 240);
+        // Scope input is full-range RGBA. Legal-range QC is evaluated separately.
+        assert_eq!(scopes.histogram.bins[255], 16);
+        assert_eq!(scopes.histogram.bins[..255].iter().sum::<u32>(), 0);
+        assert!(scopes.waveform.columns.iter().all(|column| column[255] == 4));
     }
 
     #[test]

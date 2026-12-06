@@ -117,12 +117,11 @@ object StorageIntegration {
     // ─── MediaStore Integration ──────────────────────────────────────
 
     /**
-     * Save an exported video file to the MediaStore so it appears in
+     * Save exported media to the MediaStore so it appears in
      * the gallery and file manager.
      *
      * On Android 10+ (API 29+), uses MediaStore to write directly
-     * to the Movies directory. On older versions, copies to
-     * Environment.DIRECTORY_MOVIES.
+     * to the Pictures or Movies directory. Older Android versions use public storage.
      *
      * @param context Android context
      * @param sourceFilePath The absolute path of the exported video file
@@ -138,16 +137,15 @@ object StorageIntegration {
     ): Uri? {
         return try {
             val sourceFile = File(sourceFilePath)
-            if (!sourceFile.exists()) {
+            if (displayName.isBlank() || File(displayName).name != displayName) return null
+            if (!sourceFile.isFile) {
                 Log.e(TAG, "Source file does not exist: $sourceFilePath")
                 return null
             }
 
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                // Android 10+: Use MediaStore to write to Movies directory
                 saveToMediaStoreApi29(context, sourceFile, displayName, mimeType)
             } else {
-                // Android 9 and below: Write directly to Movies directory
                 saveToMediaStoreLegacy(context, sourceFile, displayName, mimeType)
             }
         } catch (e: Exception) {
@@ -165,21 +163,26 @@ object StorageIntegration {
         displayName: String,
         mimeType: String
     ): Uri? {
+        val photo = mimeType == "image/jpeg" || mimeType == "image/png"
+        val parent = if (photo) Environment.DIRECTORY_PICTURES else Environment.DIRECTORY_MOVIES
         val values = ContentValues().apply {
-            put(MediaStore.Video.Media.DISPLAY_NAME, displayName)
-            put(MediaStore.Video.Media.MIME_TYPE, mimeType)
-            put(MediaStore.Video.Media.DATE_ADDED, System.currentTimeMillis() / 1000)
-            put(MediaStore.Video.Media.DATE_MODIFIED, System.currentTimeMillis() / 1000)
-            put(MediaStore.Video.Media.SIZE, sourceFile.length())
+            put(MediaStore.MediaColumns.DISPLAY_NAME, displayName)
+            put(MediaStore.MediaColumns.MIME_TYPE, mimeType)
+            put(MediaStore.MediaColumns.DATE_ADDED, System.currentTimeMillis() / 1000)
+            put(MediaStore.MediaColumns.DATE_MODIFIED, System.currentTimeMillis() / 1000)
+            put(MediaStore.MediaColumns.SIZE, sourceFile.length())
 
-            // Save to Movies/EDITORS-PRO/
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                put(MediaStore.Video.Media.RELATIVE_PATH, "${Environment.DIRECTORY_MOVIES}/EDITORS-PRO")
-                put(MediaStore.Video.Media.IS_PENDING, 1)
+                put(MediaStore.MediaColumns.RELATIVE_PATH, "$parent/EDITORS-PRO")
+                put(MediaStore.MediaColumns.IS_PENDING, 1)
             }
         }
 
-        val collection = MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+        val collection = if (photo) {
+            MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+        } else {
+            MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+        }
         val uri = context.contentResolver.insert(collection, values) ?: return null
 
         try {
@@ -197,13 +200,13 @@ object StorageIntegration {
             // Clear IS_PENDING flag to make the file visible
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 values.clear()
-                values.put(MediaStore.Video.Media.IS_PENDING, 0)
+                values.put(MediaStore.MediaColumns.IS_PENDING, 0)
                 if (context.contentResolver.update(uri, values, null, null) == 0) {
                     throw IOException("Could not publish MediaStore item")
                 }
             }
 
-            Log.i(TAG, "Saved video to MediaStore: $uri")
+            Log.i(TAG, "Saved media to MediaStore: $uri")
             return uri
         } catch (e: Exception) {
             Log.e(TAG, "Failed to write to MediaStore: ${e.message}")
@@ -221,13 +224,15 @@ object StorageIntegration {
         displayName: String,
         mimeType: String
     ): Uri? {
-        val moviesDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MOVIES)
-        val exportDir = File(moviesDir, "EDITORS-PRO")
+        val photo = mimeType == "image/jpeg" || mimeType == "image/png"
+        val parent = if (photo) Environment.DIRECTORY_PICTURES else Environment.DIRECTORY_MOVIES
+        val exportDir = File(Environment.getExternalStoragePublicDirectory(parent), "EDITORS-PRO")
         if (!exportDir.exists() && !exportDir.mkdirs()) {
-            throw IOException("Could not create Movies/EDITORS-PRO")
+            throw IOException("Could not create $parent/EDITORS-PRO")
         }
 
         val destFile = File(exportDir, displayName)
+        if (!destFile.createNewFile()) throw IOException("An export already uses that name")
         try {
             val copiedBytes = FileInputStream(sourceFile).use { input ->
                 FileOutputStream(destFile).use { output ->
@@ -248,7 +253,7 @@ object StorageIntegration {
         }
         context.sendBroadcast(intent)
 
-        Log.i(TAG, "Saved video to legacy path: ${destFile.absolutePath}")
+        Log.i(TAG, "Saved media to legacy path: ${destFile.absolutePath}")
         return Uri.fromFile(destFile)
     }
 
