@@ -1,12 +1,17 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
-import '../../../core/theme/app_theme.dart';
+import '../../../core/theme/studio_tokens.dart';
+import '../../../core/widgets/studio_motion.dart';
 import '../../../data/models/project_model.dart';
 import '../../projects/providers/project_provider.dart';
 import '../providers/editor_provider.dart';
 
-/// Contextual controls below the mobile timeline.
+/// The single contextual dock under the timeline (master plan §4.4.E).
+///
+/// Exactly one dock exists: five high-frequency actions plus an always-visible
+/// All Tools entry. Destructive and occasional clip commands live in the
+/// overflow on the clip info row, so the dock never crowds out discovery.
 class MobileClipTools extends ConsumerWidget {
   const MobileClipTools({
     required this.onOpenTools,
@@ -15,6 +20,7 @@ class MobileClipTools extends ConsumerWidget {
     required this.onSmartEdit,
     required this.onSave,
     required this.onAddMedia,
+    this.onOpenAllTools,
     this.onAddOverlay,
     this.onOverlayLayout,
     this.onSlip,
@@ -29,6 +35,7 @@ class MobileClipTools extends ConsumerWidget {
   final VoidCallback onSmartEdit;
   final VoidCallback onSave;
   final VoidCallback onAddMedia;
+  final VoidCallback? onOpenAllTools;
   final VoidCallback? onAddOverlay;
   final VoidCallback? onOverlayLayout;
   final VoidCallback? onSlip;
@@ -45,8 +52,10 @@ class MobileClipTools extends ConsumerWidget {
     final editor = ref.read(editorProvider.notifier);
     final locked = track.locked || clip.locked;
     final canEdit = !locked && !state.isImporting && !state.isExporting;
-    final canRoll = canEdit && rollCutTarget(project, clip.id, state.currentTimeMs) != null;
-    final canSlide = canEdit && slideClipTarget(project, clip.id, state.currentTimeMs) != null;
+    final canRoll =
+        canEdit && rollCutTarget(project, clip.id, state.currentTimeMs) != null;
+    final canSlide = canEdit &&
+        slideClipTarget(project, clip.id, state.currentTimeMs) != null;
     final inside = state.currentTimeMs > clip.startMs &&
         state.currentTimeMs < clip.startMs + clip.durationMs;
     final asset = project?.mediaAssets
@@ -58,243 +67,139 @@ class MobileClipTools extends ConsumerWidget {
         : inside
             ? 'Cut at playhead'
             : 'Move playhead inside clip';
+
     return Material(
-      color: AppTheme.surface,
+      color: StudioColors.surface,
       child: Column(
         mainAxisSize: MainAxisSize.min,
         children: [
-          if (!compact) Container(
-            height: 48,
-            decoration: const BoxDecoration(
-              border: Border(top: BorderSide(color: AppTheme.borderLight)),
-            ),
-            padding: const EdgeInsets.only(left: 12, right: 4),
-            child: Row(
-              children: [
-                Icon(
-                  locked ? Icons.lock_outline : Icons.movie_outlined,
-                  color: AppTheme.primaryLight,
-                  size: 15,
-                ),
-                const SizedBox(width: 8),
-                Expanded(
-                  child: Text(
-                    title,
-                    overflow: TextOverflow.ellipsis,
-                    style: Theme.of(context).textTheme.labelMedium,
+          if (!compact)
+            SizedBox(
+              height: 44,
+              child: Row(
+                children: [
+                  const SizedBox(width: StudioSpace.x3),
+                  Icon(
+                    locked ? Icons.lock_outline : Icons.movie_outlined,
+                    color: StudioColors.blue,
+                    size: 15,
                   ),
-                ),
-                const SizedBox(width: 8),
-                Flexible(
-                  child: Text(
-                    hint,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: Theme.of(context).textTheme.labelSmall?.copyWith(
-                          color: AppTheme.textSecondary,
-                        ),
-                  ),
-                ),
-                const SizedBox(width: 4),
-                IconButton(
-                  tooltip: 'Deselect clip',
-                  onPressed: () => editor.selectClip(null),
-                  icon: const Icon(Icons.close, size: 18),
-                  constraints:
-                      const BoxConstraints(minWidth: 48, minHeight: 48),
-                ),
-              ],
-            ),
-          ),
-          SizedBox(
-            height: 54,
-            child: Row(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                Expanded(
-                  child: MobileEditAction(
-                    icon: Icons.content_cut,
-                    label: 'Split',
-                    tooltip: 'Split at playhead',
-                    primary: true,
-                    onPressed:
-                        canEdit && inside ? editor.splitAtPlayhead : null,
-                  ),
-                ),
-                Expanded(
-                  child: MobileEditAction(
-                    icon: Icons.align_horizontal_left,
-                    label: 'Trim start',
-                    tooltip: 'Trim start to playhead',
-                    onPressed: canEdit && inside
-                        ? editor.trimSelectedInAtPlayhead
-                        : null,
-                  ),
-                ),
-                Expanded(
-                  child: MobileEditAction(
-                    icon: Icons.align_horizontal_right,
-                    label: 'Trim end',
-                    tooltip: 'Trim end to playhead',
-                    onPressed: canEdit && inside
-                        ? editor.trimSelectedOutAtPlayhead
-                        : null,
-                  ),
-                ),
-                Expanded(
-                  child: onOverlayLayout == null
-                      ? MobileEditAction(
-                          icon: Icons.content_copy_outlined,
-                          label: 'Duplicate',
-                          onPressed: canEdit ? editor.duplicateSelected : null,
-                        )
-                      : MobileEditAction(
-                          icon: Icons.open_with,
-                          label: 'Layout',
-                          tooltip: 'Overlay layout',
-                          onPressed: canEdit ? onOverlayLayout : null,
-                        ),
-                ),
-                Expanded(
-                  child: PopupMenuButton<String>(
-                    tooltip: 'More clip actions',
-                    onSelected: (action) async {
-                      switch (action) {
-                        case 'save':
-                          onSave();
-                        case 'media':
-                          onAddMedia();
-                        case 'overlay':
-                          onAddOverlay?.call();
-                        case 'duplicate':
-                          editor.duplicateSelected();
-                        case 'audio':
-                          onOpenTools(LeftPanelTab.audio);
-                        case 'text':
-                          onOpenTools(LeftPanelTab.text);
-                        case 'inspector':
-                          onInspector();
-                        case 'speed':
-                          onOpenTools(LeftPanelTab.speed);
-                        case 'effects':
-                          onOpenTools(LeftPanelTab.effects);
-                        case 'transition':
-                          onTransition();
-                        case 'smart_edit':
-                          onSmartEdit();
-                        case 'replace_source':
-                          onReplaceSource?.call();
-                        case 'slip':
-                          onSlip?.call();
-                        case 'delete':
-                          editor.deleteSelected();
-                        case 'ripple':
-                          editor.rippleDeleteSelected();
-                        case 'ripple_trim':
-                          editor.rippleTrimSelectedOutAtPlayhead();
-                        case 'roll_cut':
-                        case 'slide_clip':
-                          final applied = action == 'roll_cut'
-                              ? await editor.rollSelectedCutAtPlayhead()
-                              : await editor.slideSelectedClipToPlayhead();
-                          if (!applied && context.mounted) {
-                            ScaffoldMessenger.maybeOf(context)?.showSnackBar(
-                              SnackBar(content: Text(ref.read(editorProvider).lastError ?? 'Could not apply the clip edit.')),
-                            );
-                          }
-                      }
-                    },
-                    itemBuilder: (_) => [
-                      if (onOverlayLayout != null)
-                        PopupMenuItem(
-                          value: 'duplicate',
-                          enabled: canEdit,
-                          child: const Text('Duplicate'),
-                        ),
-                      const PopupMenuItem(
-                          value: 'inspector', child: Text('Inspector')),
-                      PopupMenuItem(
-                          value: 'save',
-                          enabled: !state.isImporting,
-                          child: const Text('Save project')),
-                      if (track.trackType == TrackType.video) ...[
-                        PopupMenuItem(
-                            value: 'effects',
-                            enabled: canEdit,
-                            child: const Text('Effects')),
-                        PopupMenuItem(
-                            value: 'transition',
-                            enabled: canEdit,
-                            child: const Text('Transitions')),
-                      ],
-                      if (track.trackType == TrackType.video ||
-                          track.trackType == TrackType.audio) ...[
-                        PopupMenuItem(
-                            value: 'speed',
-                            enabled: canEdit,
-                            child: const Text('Clip speed')),
-                        PopupMenuItem(
-                            value: 'smart_edit',
-                            enabled: canEdit,
-                            child: const Text('SmartEdit')),
-                      ],
-                      if (onReplaceSource != null && asset != null &&
-                          (track.trackType == TrackType.video ||
-                              track.trackType == TrackType.audio))
-                        PopupMenuItem(
-                          value: 'replace_source',
-                          enabled: canEdit,
-                          child: const Text('Replace source'),
-                        ),
-                      if (onSlip != null)
-                        PopupMenuItem(
-                          value: 'slip',
-                          enabled: canEdit,
-                          child: const Text('Slip source'),
-                        ),
-                      const PopupMenuDivider(),
-                      PopupMenuItem(
-                          value: 'delete',
-                          enabled: canEdit,
-                          child: const Text('Delete clip')),
-                      PopupMenuItem(
-                          value: 'ripple',
-                          enabled: canEdit,
-                          child: const Text('Ripple delete')),
-                      PopupMenuItem(
-                          value: 'ripple_trim',
-                          enabled: canEdit && inside,
-                          child: const Text('Ripple trim end')),
-                      PopupMenuItem(
-                          value: 'roll_cut',
-                          enabled: canRoll,
-                          child: const Text('Roll next cut to playhead')),
-                      PopupMenuItem(
-                          value: 'slide_clip',
-                          enabled: canSlide,
-                          child: const Text('Slide clip start to playhead')),
-                      const PopupMenuDivider(),
-                      PopupMenuItem(
-                        value: 'media',
-                        enabled: !state.isImporting,
-                        child: const Text('Add media'),
+                  const SizedBox(width: StudioSpace.x2),
+                  Expanded(
+                    child: Text(
+                      title,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        fontSize: 12,
+                        fontWeight: FontWeight.w600,
+                        color: StudioColors.textPrimary,
                       ),
-                      if (onAddOverlay != null)
-                        PopupMenuItem(
-                          value: 'overlay',
-                          enabled: !state.isImporting && !state.isExporting,
-                          child: const Text('Add overlay'),
-                        ),
-                      const PopupMenuItem(
-                          value: 'audio', child: Text('Audio tools')),
-                      const PopupMenuItem(
-                          value: 'text', child: Text('Text tools')),
-                    ],
-                    child: const MobileEditActionLabel(
-                      icon: Icons.more_horiz,
-                      label: 'More',
                     ),
                   ),
+                  const SizedBox(width: StudioSpace.x2),
+                  Flexible(
+                    child: Text(
+                      hint,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        fontSize: 10.5,
+                        color: StudioColors.textSecondary,
+                      ),
+                    ),
+                  ),
+                  // Video carries its own audio: muting the clip frees the
+                  // audio track for a replacement soundtrack.
+                  if (track.trackType == TrackType.video ||
+                      track.trackType == TrackType.audio)
+                    StudioTapTarget(
+                      label: clip.muted ? 'Unmute clip' : 'Mute clip',
+                      minSize: 40,
+                      onTap: canEdit
+                          ? () =>
+                              editor.setClipAudio(clip.id, muted: !clip.muted)
+                          : null,
+                      child: Icon(
+                        clip.muted
+                            ? Icons.volume_off_rounded
+                            : Icons.volume_up_rounded,
+                        size: 18,
+                        color: clip.muted
+                            ? StudioColors.blue
+                            : StudioColors.textSecondary,
+                      ),
+                    ),
+                  StudioTapTarget(
+                    label: 'Delete clip',
+                    minSize: 40,
+                    onTap: canEdit ? editor.deleteSelected : null,
+                    child: Icon(
+                      Icons.delete_outline_rounded,
+                      size: 18,
+                      color: canEdit
+                          ? StudioColors.textSecondary
+                          : StudioColors.textTertiary,
+                    ),
+                  ),
+                  _clipOverflow(
+                    context,
+                    editor,
+                    state,
+                    track,
+                    asset,
+                    canEdit: canEdit,
+                    canRoll: canRoll,
+                    canSlide: canSlide,
+                    inside: inside,
+                    clipId: clip.id,
+                  ),
+                  StudioTapTarget(
+                    label: 'Deselect clip',
+                    minSize: 40,
+                    onTap: () => editor.selectClip(null),
+                    child: const Icon(Icons.close, size: 16),
+                  ),
+                  const SizedBox(width: 4),
+                ],
+              ),
+            ),
+          Padding(
+            padding: const EdgeInsets.fromLTRB(6, 4, 6, 6),
+            child: Row(
+              children: [
+                _dockAction(
+                  icon: Icons.content_cut,
+                  label: 'Split',
+                  highlighted: true,
+                  onTap: canEdit && inside ? editor.splitAtPlayhead : null,
+                  tooltip: inside
+                      ? 'Split at playhead'
+                      : 'Move the playhead inside the clip to split',
+                ),
+                _dockAction(
+                  icon: Icons.linear_scale,
+                  label: 'Trim',
+                  menu: _trimMenu(context, editor, canEdit, inside, canRoll),
+                ),
+                _dockAction(
+                  icon: Icons.auto_fix_high,
+                  label: 'Effects',
+                  onTap:
+                      canEdit ? () => onOpenTools(LeftPanelTab.effects) : null,
+                  tooltip: 'Looks, visual FX and the effect stack',
+                ),
+                _dockAction(
+                  icon: Icons.text_fields,
+                  label: 'Text',
+                  onTap: () => onOpenTools(LeftPanelTab.text),
+                  tooltip: 'Titles and captions',
+                ),
+                _dockAction(
+                  icon: Icons.grid_view_rounded,
+                  label: 'All tools',
+                  onTap:
+                      onOpenAllTools ?? () => onOpenTools(LeftPanelTab.media),
+                  tooltip: 'All editor tools',
                 ),
               ],
             ),
@@ -302,6 +207,335 @@ class MobileClipTools extends ConsumerWidget {
         ],
       ),
     );
+  }
+
+  Widget _dockAction({
+    required IconData icon,
+    required String label,
+    VoidCallback? onTap,
+    String? tooltip,
+    bool highlighted = false,
+    PopupMenuButton<String>? menu,
+  }) {
+    final content = Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        AnimatedContainer(
+          duration: StudioMotion.fast,
+          curve: StudioMotion.snappy,
+          width: 34,
+          height: 28,
+          decoration: BoxDecoration(
+            color: highlighted && onTap != null
+                ? StudioColors.blueSoft
+                : Colors.transparent,
+            borderRadius: BorderRadius.circular(9),
+          ),
+          child: Icon(
+            icon,
+            size: 19,
+            color: onTap != null || menu != null
+                ? (highlighted ? StudioColors.blue : StudioColors.textPrimary)
+                : StudioColors.textTertiary,
+          ),
+        ),
+        const SizedBox(height: 2),
+        Text(
+          label,
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+          style: TextStyle(
+            fontSize: 10,
+            height: 1.1,
+            fontWeight: FontWeight.w600,
+            color: onTap != null || menu != null
+                ? StudioColors.textSecondary
+                : StudioColors.textTertiary,
+          ),
+        ),
+      ],
+    );
+
+    // The whole slot is the hit area (Fitts's law): 48 dp tall and a full
+    // fifth of the dock wide, not just the glyph.
+    final face = SizedBox(
+      height: 54,
+      width: double.infinity,
+      child: Center(child: content),
+    );
+
+    final Widget tappable = menu != null
+        ? PopupMenuButton<String>(
+            tooltip: tooltip ?? label,
+            onSelected: menu.onSelected,
+            itemBuilder: menu.itemBuilder,
+            padding: EdgeInsets.zero,
+            child: face,
+          )
+        : StudioPressable(
+            semanticLabel: tooltip ?? label,
+            onTap: onTap,
+            child: Tooltip(message: tooltip ?? label, child: face),
+          );
+
+    return Expanded(child: tappable);
+  }
+
+  PopupMenuButton<String> _trimMenu(BuildContext context, EditorNotifier editor,
+      bool canEdit, bool inside, bool canRoll) {
+    return PopupMenuButton<String>(
+      onSelected: (action) async {
+        switch (action) {
+          case 'in':
+            editor.trimSelectedInAtPlayhead();
+          case 'out':
+            editor.trimSelectedOutAtPlayhead();
+          case 'ripple_trim':
+            editor.rippleTrimSelectedOutAtPlayhead();
+          case 'roll_cut':
+          case 'slide_clip':
+            final applied = action == 'roll_cut'
+                ? await editor.rollSelectedCutAtPlayhead()
+                : await editor.slideSelectedClipToPlayhead();
+            if (!applied && context.mounted) {
+              ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+                SnackBar(content: Text('Could not apply the clip edit.')),
+              );
+            }
+          case 'slip':
+            onSlip?.call();
+        }
+      },
+      itemBuilder: (_) => [
+        PopupMenuItem(
+            value: 'in',
+            enabled: canEdit && inside,
+            child: const Text('Trim start to playhead')),
+        PopupMenuItem(
+            value: 'out',
+            enabled: canEdit && inside,
+            child: const Text('Trim end to playhead')),
+        PopupMenuItem(
+            value: 'ripple_trim',
+            enabled: canEdit && inside,
+            child: const Text('Ripple trim end')),
+        PopupMenuItem(
+            value: 'roll_cut',
+            enabled: canRoll,
+            child: const Text('Roll next cut to playhead')),
+        PopupMenuItem(
+            value: 'slide_clip',
+            enabled: canEdit,
+            child: const Text('Slide clip start to playhead')),
+        if (onSlip != null)
+          const PopupMenuItem(value: 'slip', child: Text('Slip source')),
+      ],
+    );
+  }
+
+  Widget _clipOverflow(
+    BuildContext context,
+    EditorNotifier editor,
+    EditorState state,
+    TrackModel track,
+    MediaAssetModel? asset, {
+    required bool canEdit,
+    required bool canRoll,
+    required bool canSlide,
+    required bool inside,
+    required String clipId,
+  }) {
+    return StudioTapTarget(
+      label: 'More clip actions',
+      minSize: 40,
+      onTap: () => _showClipActions(
+        context,
+        editor,
+        state,
+        track,
+        asset,
+        canEdit: canEdit,
+      ),
+      child: const Icon(Icons.more_horiz, size: 19),
+    );
+  }
+
+  /// A fitted bottom sheet instead of a popup menu: the old menu grew taller
+  /// than the screen, so Delete and Ripple delete fell below the fold.
+  Future<void> _showClipActions(
+    BuildContext context,
+    EditorNotifier editor,
+    EditorState state,
+    TrackModel track,
+    MediaAssetModel? asset, {
+    required bool canEdit,
+  }) async {
+    final action = await showModalBottomSheet<String>(
+      context: context,
+      backgroundColor: Colors.transparent,
+      isScrollControlled: true,
+      barrierColor: Colors.black54,
+      builder: (sheetContext) {
+        Widget row(
+          IconData icon,
+          String label,
+          String value, {
+          bool enabled = true,
+          bool destructive = false,
+        }) {
+          return StudioPressable(
+            semanticLabel: label,
+            borderRadius: StudioRadius.control,
+            onTap: enabled ? () => Navigator.pop(sheetContext, value) : null,
+            child: SizedBox(
+              height: 44,
+              child: Row(
+                children: [
+                  const SizedBox(width: 14),
+                  Icon(
+                    icon,
+                    size: 17,
+                    color: destructive
+                        ? StudioColors.error
+                        : StudioColors.textSecondary,
+                  ),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: Text(
+                      label,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 13.5,
+                        fontWeight: FontWeight.w600,
+                        color: !enabled
+                            ? StudioColors.textTertiary
+                            : destructive
+                                ? StudioColors.error
+                                : StudioColors.textPrimary,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 12),
+                ],
+              ),
+            ),
+          );
+        }
+
+        return SafeArea(
+          top: false,
+          child: Container(
+            constraints: BoxConstraints(
+              maxHeight: MediaQuery.sizeOf(sheetContext).height * 0.88,
+            ),
+            decoration: const BoxDecoration(
+              color: StudioColors.surface,
+              borderRadius: BorderRadius.vertical(
+                top: Radius.circular(StudioRadius.sheet),
+              ),
+            ),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                const StudioSheetHandle(
+                  margin: EdgeInsets.only(top: 10, bottom: 2),
+                ),
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 2, 16, 6),
+                  child: Row(
+                    children: [
+                      Expanded(
+                        child: Text(
+                          asset?.fileName ?? track.name,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                            fontSize: 13,
+                            fontWeight: FontWeight.w700,
+                            color: StudioColors.textPrimary,
+                          ),
+                        ),
+                      ),
+                      const Text(
+                        'Clip actions',
+                        style: TextStyle(
+                          fontSize: 11,
+                          color: StudioColors.textTertiary,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                const Divider(height: 1, color: StudioColors.hairline),
+                Flexible(
+                  child: ListView(
+                    shrinkWrap: true,
+                    padding: const EdgeInsets.symmetric(vertical: 4),
+                    children: [
+                      row(Icons.content_copy_rounded, 'Duplicate', 'duplicate',
+                          enabled: canEdit),
+                      row(Icons.tune_rounded, 'Inspector', 'inspector'),
+                      if (track.trackType == TrackType.video)
+                        row(Icons.swap_horiz_rounded, 'Transitions',
+                            'transition',
+                            enabled: canEdit),
+                      row(Icons.speed_rounded, 'Clip speed', 'speed',
+                          enabled: canEdit),
+                      row(Icons.auto_fix_high_rounded, 'SmartEdit',
+                          'smart_edit',
+                          enabled: canEdit),
+                      if (asset != null)
+                        row(Icons.find_replace_rounded, 'Replace source',
+                            'replace_source',
+                            enabled: canEdit),
+                      const Divider(height: 10, color: StudioColors.hairline),
+                      row(Icons.add_photo_alternate_outlined, 'Add media',
+                          'media',
+                          enabled: !state.isImporting),
+                      row(Icons.layers_outlined, 'Add overlay', 'overlay',
+                          enabled: !state.isImporting && !state.isExporting),
+                      row(Icons.graphic_eq_rounded, 'Audio tools', 'audio'),
+                      row(Icons.save_outlined, 'Save project', 'save',
+                          enabled: !state.isImporting),
+                      const Divider(height: 10, color: StudioColors.hairline),
+                      row(Icons.delete_outline_rounded, 'Ripple delete',
+                          'ripple',
+                          enabled: canEdit, destructive: true),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+          ),
+        );
+      },
+    );
+    if (action == null) return;
+    switch (action) {
+      case 'save':
+        onSave();
+      case 'media':
+        onAddMedia();
+      case 'overlay':
+        onAddOverlay?.call();
+      case 'duplicate':
+        editor.duplicateSelected();
+      case 'audio':
+        onOpenTools(LeftPanelTab.audio);
+      case 'inspector':
+        onInspector();
+      case 'speed':
+        onOpenTools(LeftPanelTab.speed);
+      case 'transition':
+        onTransition();
+      case 'smart_edit':
+        onSmartEdit();
+      case 'replace_source':
+        onReplaceSource?.call();
+      case 'ripple':
+        editor.rippleDeleteSelected();
+    }
   }
 }
 
@@ -317,6 +551,7 @@ class MobileClipTools extends ConsumerWidget {
   return (null, null);
 }
 
+/// Retained for other surfaces that build a standalone dock action.
 class MobileEditAction extends StatelessWidget {
   const MobileEditAction({
     required this.icon,
@@ -341,7 +576,7 @@ class MobileEditAction extends StatelessWidget {
         onPressed: onPressed,
         style: TextButton.styleFrom(
           foregroundColor:
-              primary ? AppTheme.primaryLight : AppTheme.textPrimary,
+              primary ? StudioColors.blue : StudioColors.textPrimary,
           padding: EdgeInsets.zero,
           shape: const RoundedRectangleBorder(),
         ),

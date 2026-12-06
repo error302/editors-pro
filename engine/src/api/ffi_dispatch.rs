@@ -577,6 +577,14 @@ fn dispatch_method(
             let time_ms = parse_u64(args, "time_ms");
             to_json_string(api.get_frame(time_ms))
         }
+        "get_frame_preview" => {
+            let time_ms = parse_u64(args, "time_ms");
+            let max_width = args
+                .get("max_width")
+                .and_then(|value| value.as_u64())
+                .unwrap_or(0) as u32;
+            to_json_string(api.get_frame_preview(time_ms, max_width))
+        }
 
         // ─── Export ───────────────────────────────────────────────────────
         "export_video" => {

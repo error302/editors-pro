@@ -1,3 +1,4 @@
+import 'package:editors_pro/core/widgets/studio_motion.dart';
 import 'package:editors_pro/data/models/project_model.dart';
 import 'package:editors_pro/features/projects/providers/project_provider.dart';
 import 'package:editors_pro/features/editor/providers/editor_provider.dart';
@@ -179,24 +180,23 @@ void main() {
     testWidgets('looks and adjustments are disabled for ${type.name} clips',
         (tester) async {
       final notifier = await pump(tester, trackType: type, initialLook: true);
-      final look = tester.widget<ListTile>(find.ancestor(
-          of: find.text('Warm'), matching: find.byType(ListTile)));
-      expect(look.onTap, isNull);
+      // The library is visible but inert: tiles keep their labels and never
+      // pretend to accept an edit on a track that cannot carry video.
       expect(
           find.textContaining('Select a photo or video clip'), findsOneWidget);
-      expect(tester.widget<Slider>(find.byType(Slider)).onChanged, isNull);
-      expect(tester.widget<Switch>(find.byType(Switch)).onChanged, isNull);
+      expect(find.byKey(const ValueKey('look-warm')), findsOneWidget);
       expect(
           tester
-              .widget<TextButton>(find.ancestor(
-                  of: find.text('Reset look'),
-                  matching: find.byType(TextButton)))
-              .onPressed,
+              .widget<StudioPressable>(find.byKey(const ValueKey('look-warm')))
+              .onTap,
           isNull);
+      // No intensity controls are offered for an unsupported clip.
+      expect(find.text('Intensity'), findsNothing);
       await tester.tap(find.text('Visual FX'));
-    await tester.pumpAndSettle();
-    await tester.pumpAndSettle();
-      final adjustment = tester.widget<ListTile>(find.byKey(const ValueKey('fx-Hue')));
+      await tester.pumpAndSettle();
+      await tester.pumpAndSettle();
+      final adjustment = tester
+          .widget<StudioPressable>(find.byKey(const ValueKey('fx-Hue')));
       expect(adjustment.onTap, isNull);
       expect(notifier.applied, isEmpty);
       expect(notifier.added, isEmpty);
@@ -215,7 +215,8 @@ void main() {
     expect(notifier.added, ['Hue']);
     notifier.selectClip('missing-clip');
     await tester.pumpAndSettle();
-    final adjustment = tester.widget<ListTile>(find.byKey(const ValueKey('fx-Hue')));
+    final adjustment = tester
+        .widget<StudioPressable>(find.byKey(const ValueKey('fx-Hue')));
     expect(adjustment.onTap, isNull);
     expect(find.textContaining('Select a photo or video clip'), findsOneWidget);
   });
@@ -264,10 +265,8 @@ void main() {
     await tester.ensureVisible(find.byKey(const ValueKey('fx-Hue')));
     await tester.tap(find.descendant(of: find.byKey(const ValueKey('fx-Hue')), matching: find.byTooltip('Add Hue')));
     await tester.pumpAndSettle();
-    // The tab bar scrolls; reveal the last tab before tapping it.
-    await tester.drag(find.byType(TabBar), const Offset(-240, 0));
-    await tester.pumpAndSettle();
-    await tester.tap(find.text('My looks'));
+    // The segmented control carries every section without horizontal hunting.
+    await tester.tap(find.text('Saved'));
     await tester.pumpAndSettle();
     await tester.ensureVisible(find.text('Save current look'));
     await tester.pumpAndSettle();
@@ -330,7 +329,7 @@ void main() {
     await tester.tap(find.byType(Switch));
     await tester.pumpAndSettle();
     expect(notifier.lookEnabled, isFalse);
-    await tester.tap(find.text('Reset look'));
+    await tester.tap(find.text('Remove look'));
     await tester.pumpAndSettle();
     expect(notifier.active, isNull);
     expect(find.text('Intensity'), findsNothing);

@@ -78,6 +78,11 @@ class _PreviewViewportState extends ConsumerState<PreviewViewport> {
   /// Timer for continuous frame fetching during playback.
   Timer? _playbackDecodeTimer;
 
+  /// Last timeline frame index requested during playback. Playback advances
+  /// the playhead faster than the project frame rate, so without this the
+  /// viewport would ask for (and decode) duplicate frames.
+  int? _lastDecodedFrameIndex;
+
   @override
   void initState() {
     super.initState();
@@ -143,6 +148,7 @@ class _PreviewViewportState extends ConsumerState<PreviewViewport> {
   /// how fast the engine was, which made 30 fps footage look choppy.
   void _startContinuousDecode() {
     _playbackDecodeTimer?.cancel();
+    _lastDecodedFrameIndex = null;
     _playbackDecodeTimer = Timer.periodic(const Duration(milliseconds: 16), (
       _,
     ) {
@@ -152,6 +158,12 @@ class _PreviewViewportState extends ConsumerState<PreviewViewport> {
         _stopContinuousDecode();
         return;
       }
+      final fps = ref.read(currentProjectProvider)?.fps ?? 0;
+      final frameInterval = fps > 0 ? 1000 / fps : 0;
+      final frameIndex =
+          frameInterval > 0 ? (state.currentTimeMs / frameInterval).floor() : -1;
+      if (frameIndex == _lastDecodedFrameIndex) return;
+      _lastDecodedFrameIndex = frameIndex;
       _requestFrame(state.currentTimeMs);
     });
   }
@@ -187,7 +199,10 @@ class _PreviewViewportState extends ConsumerState<PreviewViewport> {
     _fetchingFrame = true;
     try {
       final pngBytes = await (widget.frameLoader?.call(timeMs) ??
-          EngineService.instance.api.getFrame(timeMs: BigInt.from(timeMs)));
+          EngineService.instance.api.getFramePreview(
+            timeMs: BigInt.from(timeMs),
+            maxWidth: 720,
+          ));
 
       if (!mounted) return;
       if (generation != _frameGeneration ||

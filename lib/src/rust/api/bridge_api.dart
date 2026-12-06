@@ -1573,6 +1573,28 @@ class EditorsProEngineApi {
     );
   }
 
+  /// Downscaled JPEG preview frame for playback and scrubbing.
+  ///
+  /// Full-resolution PNG frames are far too slow to encode for real-time
+  /// playback; this returns a `maxWidth`-wide JPEG instead.
+  Future<typed_data.Uint8List> getFramePreview({
+    required BigInt timeMs,
+    int maxWidth = 720,
+  }) async {
+    final result = await _call<dynamic>('get_frame_preview', {
+      'time_ms': timeMs.toString(),
+      'max_width': maxWidth,
+    });
+    if (result is typed_data.Uint8List) return result;
+    if (result is List) {
+      return typed_data.Uint8List.fromList(result.cast<int>());
+    }
+    throw FormatException(
+      'Expected Uint8List or List from get_frame_preview, '
+      'got ${result.runtimeType}',
+    );
+  }
+
   /// Phase C.14: stream frames from `startMs` to `endMs` at the given `fps`.
   ///
   /// Returns a `Stream<BridgeFrame>` that the caller can listen on.

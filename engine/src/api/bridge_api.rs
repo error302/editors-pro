@@ -532,6 +532,20 @@ impl EditorsProEngineApi {
         })
     }
 
+    /// Fast preview frame for playback and scrubbing.
+    ///
+    /// A full-resolution PNG costs far more to encode than a 30 fps frame
+    /// budget allows (a 1080×1920 canvas is ~2 MB of PNG per frame), which
+    /// is what made playback drop frames. This path resamples to
+    /// `max_width` and JPEG-encodes, trading a little quality for real-time
+    /// playback. `max_width == 0` keeps the canvas size.
+    pub fn get_frame_preview(&self, time_ms: u64, max_width: u32) -> Result<Vec<u8>, String> {
+        self.with_engine_recovery(|engine| {
+            let frame = engine.get_frame(time_ms).map_err(|e| format!("{}", e))?;
+            encode_preview_jpeg(&frame.data, frame.width, frame.height, max_width)
+        })
+    }
+
     /// Phase C.14: stream frames from `start_ms` to `end_ms` at the given
     /// `fps` via a `StreamSink<BridgeFrame>`.
     ///
@@ -1821,6 +1835,63 @@ impl From<ExportSettings> for BridgeExportSettings {
 ///
 /// Uses the `image` crate's PngEncoder to produce compressed PNG data
 /// suitable for consumption by Flutter's `Image.memory()`.
+/// Downsample RGBA to `max_width` (nearest-neighbour, cheap) and encode it
+/// as a quality-82 JPEG. Used only for the interactive preview.
+fn encode_preview_jpeg(
+    rgba_data: &[u8],
+    width: u32,
+    height: u32,
+    max_width: u32,
+) -> Result<Vec<u8>, String> {
+    use image::ImageEncoder;
+
+    let expected_size = (width as usize) * (height as usize) * 4;
+    if rgba_data.len() < expected_size {
+        return Err(format!(
+            "Frame data too short: expected {} bytes ({}x{} RGBA), got {}",
+            expected_size,
+            width,
+            height,
+            rgba_data.len()
+        ));
+    }
+
+    let (out_width, out_height) = if max_width == 0 || width <= max_width {
+        (width, height)
+    } else {
+        let scale = max_width as f32 / width as f32;
+        (max_width, ((height as f32 * scale).round() as u32).max(1))
+    };
+
+    let pixels = if (out_width, out_height) == (width, height) {
+        rgba_data[..expected_size].to_vec()
+    } else {
+        let mut resized = vec![0u8; out_width as usize * out_height as usize * 4];
+        for y in 0..out_height {
+            let source_y = (y as u64 * height as u64 / out_height as u64) as usize;
+            for x in 0..out_width {
+                let source_x = (x as u64 * width as u64 / out_width as u64) as usize;
+                let source = (source_y * width as usize + source_x) * 4;
+                let destination = (y as usize * out_width as usize + x as usize) * 4;
+                resized[destination..destination + 4]
+                    .copy_from_slice(&rgba_data[source..source + 4]);
+            }
+        }
+        resized
+    };
+
+    let mut jpeg = Vec::with_capacity(pixels.len() / 8);
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 82)
+        .write_image(
+            &pixels,
+            out_width,
+            out_height,
+            image::ExtendedColorType::Rgba8,
+        )
+        .map_err(|e| format!("JPEG encoding failed: {}", e))?;
+    Ok(jpeg)
+}
+
 fn encode_rgba_to_png(rgba_data: &[u8], width: u32, height: u32) -> Result<Vec<u8>, String> {
     use image::ImageEncoder;
 

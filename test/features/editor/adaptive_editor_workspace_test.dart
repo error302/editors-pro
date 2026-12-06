@@ -264,9 +264,9 @@ void main() {
                     child: child!),
                 home: const EditorScreen(projectId: 'adaptive'))));
         await tester.pump();
-        await tester.tap(find.byTooltip('More clip actions'));
-        await tester.pumpAndSettle();
-        await tester.tap(find.text('Effects').hitTestable());
+        await tester.tap(find
+            .byTooltip('Looks, visual FX and the effect stack')
+            .hitTestable());
         await tester.pumpAndSettle();
         expect(tester.takeException(), isNull);
         expect(tester.getSize(find.byType(PreviewViewport)).height,

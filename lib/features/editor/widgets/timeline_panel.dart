@@ -10,6 +10,7 @@ import '../../../core/constants/app_icons.dart';
 import '../../../core/extensions/context_extensions.dart';
 import '../../../core/services/engine_service.dart';
 import '../../../core/theme/app_theme.dart';
+import '../../../core/theme/studio_tokens.dart';
 import '../../../core/widgets/app_icon.dart';
 import '../../../data/models/project_model.dart';
 import '../../../src/rust/api/bridge_api.dart' show getTrackSolo, setTrackSolo;
@@ -470,13 +471,13 @@ class _TimelinePanelState extends ConsumerState<TimelinePanel> {
 Color _trackColor(TrackType type) {
   switch (type) {
     case TrackType.video:
-      return AppTheme.videoTrackColor;
+      return StudioColors.trackVideo;
     case TrackType.audio:
-      return AppTheme.audioTrackColor;
+      return StudioColors.trackAudio;
     case TrackType.text:
-      return AppTheme.textTrackColor;
+      return StudioColors.trackText;
     case TrackType.effect:
-      return AppTheme.effectTrackColor;
+      return StudioColors.trackOverlay;
   }
 }
 
@@ -781,9 +782,10 @@ class _DraggableClipWidgetState extends State<_DraggableClipWidget> {
     final label = widget.clipName ?? _trackTypeLabel(widget.trackType);
     final width = clip.durationMs * widget.pixelsPerMs;
     final color = _trackColor(widget.trackType);
+    // Selected clips read as outlined media, not a filled blue block.
     final borderColor = widget.isSelected
-        ? AppTheme.primaryLight
-        : color.withValues(alpha: 0.55);
+        ? StudioColors.blue
+        : color.withValues(alpha: 0.5);
 
     return Semantics(
       button: true,
@@ -817,10 +819,27 @@ class _DraggableClipWidgetState extends State<_DraggableClipWidget> {
           offset: Offset(_moving ? _offset : 0, 0),
           child: Container(
             decoration: BoxDecoration(
-              color: color.withValues(alpha: 0.26),
-              borderRadius: BorderRadius.circular(5),
+              gradient: LinearGradient(
+                begin: Alignment.topCenter,
+                end: Alignment.bottomCenter,
+                colors: [
+                  color.withValues(alpha: 0.30),
+                  color.withValues(alpha: 0.18),
+                ],
+              ),
+              borderRadius: BorderRadius.circular(7),
               border: Border.all(
-                  color: borderColor, width: widget.isSelected ? 2 : 1),
+                color: borderColor,
+                width: widget.isSelected ? 2 : 1,
+              ),
+              boxShadow: widget.isSelected
+                  ? [
+                      BoxShadow(
+                        color: StudioColors.blue.withValues(alpha: 0.22),
+                        blurRadius: 8,
+                      ),
+                    ]
+                  : null,
             ),
             child: Stack(
               children: [

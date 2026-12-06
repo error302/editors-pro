@@ -1,6 +1,6 @@
 # Editors Pro — Progress Ledger
 
-**Last updated** 6 December 2026
+**Last updated** 7 December 2026
 **Branch** `codex/android-apk-build-fix`
 **Session baseline commit** `b5f55bbd` (feature work below is uncommitted at
 the time of writing; see the commit that follows this document).
@@ -24,6 +24,99 @@ Historical pre-session baseline: 466 Flutter tests, 1,020 Rust library tests,
 
 Flutter/Dart SDK: `C:\Users\user\Downloads\flutter_windows_3.44.2-stable\flutter\bin\flutter.bat`
 Rust 1.98.1. Java 26.0.2. Android SDK `C:\Users\user\AppData\Local\Android\sdk`.
+
+## Session entry — premium UI pass (master plan §4.4) — 7 December 2026
+
+Owner feedback: the previous UI/UX implementation was not acceptable. Work was
+scoped to the surfaces the plan names as broken, not a cosmetic recolour.
+
+**New design system**
+
+- `lib/core/theme/studio_tokens.dart` — canonical tokens (`#0B0C0F` canvas,
+  `#16181D` surface, `#24272E` elevated, `#328BFF` accent) plus spacing, radii,
+  motion curves/durations and tabular timecode styles.
+- `lib/core/widgets/studio_motion.dart` — `StudioPressable` (squash & stretch,
+  anticipation, spring release, haptics, honest disabled state),
+  `StudioStagger` (pose-to-pose entrance), `StudioSegmented` (sliding pill,
+  slow-in/slow-out), `StudioSheetHandle`/`StudioSheetFrame`,
+  `StudioTapTarget` (48 dp hit areas). All primitives collapse to instant when
+  `MediaQuery.disableAnimations` is set.
+
+**Effects Studio rewritten** (`effect_catalog.dart`)
+
+- Opens on a populated visual library instead of an intensity slider: segmented
+  Looks / Visual FX / Stack / Saved, search, favourites, category chips plus a
+  complete category menu, 3-column visual tiles (4 ≥ 620 dp, 2 < 330 dp).
+- Tiles use the selected clip's real thumbnail where available and never a
+  stock image implying a rendered effect; the canvas remains the true preview.
+- Selecting a look reveals the intensity/switch/reset/bypass bar; Visual FX
+  applies effects with a blue `+` and lists the applied stack inline.
+- Every existing behaviour preserved: native catalog, apply/remove look, effect
+  parameters (one commit per gesture), save/import/export/delete user looks.
+
+**Tool discovery** (`all_tools_sheet.dart`, new)
+
+- `AllToolsSheetView`: rounded sheet with 36 × 4 handle, one-line title, search
+  field, pinned/recent sections and 4-column (5 ≥ 520 dp) icon grid covering
+  Media, Inspector, Transitions, Slip, Overlay layout, Effects, LUTs, Scopes,
+  Audio EQ, Mixer, Speed, Keyframes, Markers, Text, SmartEdit.
+- Reached from the editor dock ("All tools"), the mobile left panel ("All")
+  and the existing overflow menus.
+
+**Editor dock** (`mobile_clip_tools.dart`)
+
+- One dock, five full-width slots: Split, Trim (menu: trim start/end, ripple
+  trim, roll, slide, slip), Effects, Text, All tools. Each slot is a fifth of
+  the dock with a 54 dp hit area. Destructive/occasional commands stay in the
+  clip info row overflow.
+
+**Header and timeline**
+
+- Complete current/total timecode chip in the phone header at ≥ 480 dp inside
+  `Flexible` + `FittedBox`, so large text scales shrink it instead of
+  overflowing; the transport always shows complete time.
+- Timeline keeps 132 dp with an inspector open (was 98), clips use token track
+  colours, 7 dp rounded corners, a tonal gradient and a blue outline + soft
+  glow for selection instead of a filled blue block.
+
+**Studio home** (`project_home_screen.dart`)
+
+- Removed the floating New Project button that covered the last project row.
+- Full-width blue "New video / Start creating" tile (78 dp) replaces it.
+- Quick tools are now evenly spaced 66 dp tiles (PhotoLab, Presets, Search)
+  instead of a horizontally scrolling chip strip that clipped the last chip.
+- Project cards are borderless: cropped 16:9 artwork (`BoxFit.cover`), metadata
+  on the canvas, empty state scrolls at large text sizes. `ProjectCover` gained
+  a `fit` parameter (gallery crops, preview dialog still letterboxes).
+
+**Verification**
+
+| Check | Command | Result |
+| --- | --- | --- |
+| Flutter analysis | `flutter analyze --no-pub --no-fatal-infos` | 0 errors, 0 warnings |
+| Flutter tests | `flutter test --no-pub` | **479 passed, 0 failed** |
+| Widget screenshots | `flutter test test/screenshots/ui_capture_test.dart` | 4 PNGs written to `build/screenshots/` |
+| Device build | `flutter build apk --debug` | Built and installed on SM-S901U (Android 15) |
+
+**Device evidence** — installed the debug build in place on the Galaxy S22
+(`192.168.0.137:43707`) and captured the real Studio home. Before/after are kept
+in [`docs/screenshots/device-home.png`](screenshots/device-home.png) and
+[`docs/screenshots/device-home-after2.png`](screenshots/device-home-after2.png);
+the widget renders are in the same folder (`effects-looks`, `effects-visual-fx`,
+`all-tools`, `editor-dock`). The FAB is gone, the quick tools fit, and project
+artwork fills its slot. Editor and Effects were **not**
+walked through on the device in this session: that needs a project opened and
+foreground taps on the owner's phone, which was not done.
+
+**UI tests updated for the new structure (behaviour kept):**
+`effect_catalog_test.dart` (tiles are `StudioPressable`, Saved section replaces
+"My looks", "Remove look" label), `editor_workspace_test.dart` (dock actions
+plus Trim menu, Duplicate via overflow), `adaptive_editor_workspace_test.dart`
+(dock Effects) and `app_test.dart` (New Project remains the empty-state CTA).
+
+**Not done / next** — per-effect graded thumbnails (tiles show the clip frame),
+persisted favourites/recents, emulator/landscape device walkthrough of the new
+Effects and dock, and the Phase 1 device queue below.
 
 ## Session entry — real audio metering (Phase 1/2 audio)
 
@@ -86,6 +179,19 @@ in the loudness analyzer).
   meter toggle; tap targets are now shrink-wrapped.
 
 Rust library tests: **1027 passed**. Flutter tests: **475 passed**.
+
+## Session entry — home screen (Studio) polish
+
+- Compact branded header (34 px mark, tighter padding).
+- Quick-tools strip (New video, PhotoLab, Presets, Settings) replaces the
+  oversized PhotoLab tile; only real destinations are listed.
+- Project grid: 2 columns on ordinary phones, 3 on tablets, 4 on wide
+  desktops; single column only below 360 px.
+- Project cards drop the duplicate Play preview / Edit row: the card opens the
+  project, preview stays as a thumbnail button, actions live in the overflow.
+- New Project now opens as a rounded, keyboard-aware bottom sheet.
+
+Flutter tests: **475 passed**, 0 analyzer errors/warnings.
 
 ## Historical evidence carried forward (not re-run this session)
 

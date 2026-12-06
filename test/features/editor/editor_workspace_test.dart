@@ -182,16 +182,30 @@ void main() {
     await tester.pump();
     expect(editor.selectedClip, 'clip');
     expect(editor.timeMs, inInclusiveRange(1, 4399));
-    for (final (tooltip, command) in [
-      ('Split at playhead', 'split'),
-      ('Trim start to playhead', 'trim-start'),
-      ('Trim end to playhead', 'trim-end'),
-      ('Duplicate', 'duplicate'),
+    // One contextual dock: Split, Trim, Effects, Text, All tools.
+    for (final tooltip in [
+      'Split at playhead',
+      'Trim',
+      'Looks, visual FX and the effect stack',
+      'Titles and captions',
+      'All editor tools',
     ]) {
       final target = tester.getSize(find.byTooltip(tooltip).hitTestable());
       expect(target.width, greaterThanOrEqualTo(48));
       expect(target.height, greaterThanOrEqualTo(48));
-      await tester.tap(find.byTooltip(tooltip).hitTestable());
+    }
+    await tester.tap(find.byTooltip('Split at playhead').hitTestable());
+    await tester.pump();
+    expect(editor.actions.last, 'split');
+
+    // Trim start/end stay one meaningful action away through the Trim menu.
+    for (final (label, command) in [
+      ('Trim start to playhead', 'trim-start'),
+      ('Trim end to playhead', 'trim-end'),
+    ]) {
+      await tester.tap(find.byTooltip('Trim').hitTestable());
+      await tester.pumpAndSettle();
+      await tester.tap(find.text(label).hitTestable());
       await tester.pump();
       expect(editor.actions.last, command);
     }
@@ -204,10 +218,15 @@ void main() {
     expect(editor.trimTimeMs, inInclusiveRange(1, 1000));
     await tester.tap(find.byTooltip('More clip actions'));
     await tester.pumpAndSettle();
+    await tester.tap(find.text('Duplicate').hitTestable());
+    await tester.pumpAndSettle();
+    expect(editor.actions.last, 'duplicate');
+    await tester.tap(find.byTooltip('More clip actions'));
+    await tester.pumpAndSettle();
     await tester.tap(find.text('Ripple delete').hitTestable());
     await tester.pumpAndSettle();
     expect(editor.actions.last, 'ripple-delete');
-    await tester.tap(find.byTooltip('More clip actions'));
+    await tester.tap(find.byTooltip('Trim').hitTestable());
     await tester.pumpAndSettle();
     await tester.tap(find.text('Slip source').hitTestable());
     await tester.pumpAndSettle();

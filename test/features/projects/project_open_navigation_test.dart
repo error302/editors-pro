@@ -76,7 +76,8 @@ void main() {
       child: MaterialApp.router(routerConfig: router),
     ));
     await tester.pumpAndSettle();
-    await tester.tap(find.text('Edit'));
+    // Tapping the card opens the project; there is no separate Edit button.
+    await tester.tap(find.text('Saved edit'));
     await tester.pump();
     // The loading frame removes the LayoutBuilder/card BuildContext that
     // handled the tap, while the home screen's State remains mounted.

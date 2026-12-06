@@ -3,6 +3,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
 import '../../../core/theme/app_theme.dart';
+import '../../../core/theme/studio_tokens.dart';
 import '../../../data/models/project_model.dart';
 import '../../projects/providers/project_provider.dart';
 import '../providers/editor_provider.dart';
@@ -280,6 +281,20 @@ class EditorToolbar extends ConsumerWidget {
                     ),
                   ),
                   if (projectOnly) ...[
+                    // Only when the header genuinely has room; the transport
+                    // under the preview always shows complete timecode.
+                    if (screenWidth >= 480)
+                      Flexible(
+                        child: FittedBox(
+                          fit: BoxFit.scaleDown,
+                          child: _HeaderTimecode(
+                            currentTimeMs: state.currentTimeMs,
+                            durationMs: state.durationMs,
+                            fps: fps,
+                          ),
+                        ),
+                      ),
+                    if (screenWidth >= 480) const SizedBox(width: 2),
                     IconButton(
                       tooltip: 'Undo',
                       onPressed: canUseProject ? editor.undo : null,
@@ -309,13 +324,14 @@ class EditorToolbar extends ConsumerWidget {
                             icon: const Icon(Icons.ios_share, size: 16),
                             label: const Text('Export'),
                             style: FilledButton.styleFrom(
-                              backgroundColor: AppTheme.primaryDark,
+                              backgroundColor: StudioColors.blue,
                               foregroundColor: Colors.white,
                               padding: EdgeInsets.symmetric(
                                 horizontal: compact || short ? 12 : 20,
                               ),
+                              minimumSize: const Size(0, 40),
                               shape: RoundedRectangleBorder(
-                                borderRadius: BorderRadius.circular(6),
+                                borderRadius: BorderRadius.circular(12),
                               ),
                             ),
                           ),
@@ -398,6 +414,9 @@ class EditorToolbar extends ConsumerWidget {
   }
 
   String _timecode(int milliseconds, double fps) {
+    // Kept for the wide toolbar; the phone header uses _HeaderTimecode so the
+    // timecode never truncates next to a long project name.
+
     final wholeFrameRate =
         fps.isFinite && fps > 0 && fps == fps.roundToDouble();
     final totalFrames =
@@ -412,5 +431,71 @@ class EditorToolbar extends ConsumerWidget {
         '${(duration.inMinutes % 60).toString().padLeft(2, '0')}:'
         '${(duration.inSeconds % 60).toString().padLeft(2, '0')}:'
         '${frames.toString().padLeft(2, '0')}';
+  }
+}
+
+/// Complete current/total timecode in the editor header.
+///
+/// Tabular figures and a fixed-width chip keep it from ever collapsing to an
+/// ellipsis, which the previous header did next to long project names.
+class _HeaderTimecode extends StatelessWidget {
+  const _HeaderTimecode({
+    required this.currentTimeMs,
+    required this.durationMs,
+    required this.fps,
+  });
+
+  final int currentTimeMs;
+  final int durationMs;
+  final double fps;
+
+  String _tc(int milliseconds) {
+    final whole = fps.isFinite && fps > 0 && fps == fps.roundToDouble();
+    final totalFrames =
+        whole ? (milliseconds * fps / 1000).round() : 0;
+    final seconds = whole ? totalFrames ~/ fps.toInt() : milliseconds ~/ 1000;
+    final frames =
+        whole ? totalFrames % fps.toInt() : ((milliseconds % 1000) * fps / 1000).floor();
+    final minutes = seconds ~/ 60;
+    final secs = seconds % 60;
+    return '${minutes.toString().padLeft(2, '0')}:'
+        '${secs.toString().padLeft(2, '0')}.'
+        '${frames.toString().padLeft(2, '0')}';
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Semantics(
+      label: 'Current time ${_tc(currentTimeMs)} of ${_tc(durationMs)}',
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+        decoration: BoxDecoration(
+          color: StudioColors.elevated,
+          borderRadius: BorderRadius.circular(8),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Text(
+              _tc(currentTimeMs),
+              style: const TextStyle(
+                fontSize: 11,
+                fontWeight: FontWeight.w600,
+                fontFeatures: StudioText.tabular,
+                color: StudioColors.textPrimary,
+              ),
+            ),
+            Text(
+              ' / ${_tc(durationMs)}',
+              style: const TextStyle(
+                fontSize: 10,
+                fontFeatures: StudioText.tabular,
+                color: StudioColors.textSecondary,
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
   }
 }

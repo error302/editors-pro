@@ -50,6 +50,31 @@ device was attached during the 6 December 2026 session.
 | Low-storage/disk-error handling | 🟠 | Guards exist; device matrix incomplete |
 | Long-duration A/V sync | 🟠 | 100 ms chunk mixing tested; long-duration device run open |
 
+## Home and project library
+
+| Feature | Status | Evidence / boundary |
+| --- | --- | --- |
+| Project grid (2 cols phone / 3 tablet / 4 wide) | 🟢 | Widget tests at phone/tablet sizes |
+| Full-width New video tile (no FAB over content) | 🟢 | `device-home-after2.png` on SM-S901U; `app_test` |
+| Evenly spaced quick tools (PhotoLab, Presets, Search) | 🟢 | Device screenshot; no clipped chips at 393 dp |
+| New Project bottom sheet | 🟢 | Widget tests, keyboard-aware padding |
+| Borderless project tiles, cropped 16:9 artwork, metadata on canvas | 🟢 | Device screenshot; `BoxFit.cover` in gallery only |
+| Thumbnail / duration / edited date / overflow | 🟢 | Project card |
+
+## Design system and editor shell
+
+| Feature | Status | Evidence / boundary |
+| --- | --- | --- |
+| Canonical tokens (`studio_tokens.dart`) | 🟢 | Used by dock, Effects, timeline, header, home |
+| Motion primitives (`studio_motion.dart`) | 🟢 | Press squash/spring, staggered entrance, segmented pill, 48 dp targets, reduced-motion aware |
+| Effects Studio visual library (Looks / Visual FX / Stack / Saved) | 🟢 | Widget tests + `effects-looks/visual-fx-393x852.png`; device walkthrough open |
+| All Tools searchable drawer | 🟢 | 15 destinations mapped to real panels; `all-tools-393x852.png` |
+| Single contextual dock with All tools | 🟢 | `editor-dock-393x852.png`; `editor_workspace_test` tap sizes ≥ 48 dp |
+| Complete header timecode, never truncated | 🟢 | `FittedBox` + threshold, adaptive test at 640 × 360 @1.5 text |
+| Timeline stays usable with inspector open (132 dp) | 🟢 | Adaptive workspace tests |
+| Per-effect graded thumbnails | 🟠 | Tiles show the clip's real frame; canvas is the graded preview |
+| Persisted effect favourites / recents | 🟠 | Session-scoped only |
+
 ## Effects, transitions, color, text
 
 | Feature | Status | Evidence / boundary |

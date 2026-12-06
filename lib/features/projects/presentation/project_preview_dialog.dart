@@ -234,8 +234,12 @@ class _ProjectPreviewDialogState extends ConsumerState<ProjectPreviewDialog>
 }
 
 class ProjectCover extends ConsumerStatefulWidget {
-  const ProjectCover({required this.project, super.key});
+  const ProjectCover({required this.project, this.fit = BoxFit.contain, super.key});
   final ProjectModel project;
+
+  /// Gallery tiles crop to fill their slot; the preview dialog letterboxes so
+  /// the real frame is never misrepresented.
+  final BoxFit fit;
   @override
   ConsumerState<ProjectCover> createState() => _ProjectCoverState();
 }
@@ -264,7 +268,7 @@ class _ProjectCoverState extends ConsumerState<ProjectCover> {
           if (path != null) {
             return Image.file(
               File(path),
-              fit: BoxFit.contain,
+              fit: widget.fit,
               errorBuilder: (_, __, ___) => _placeholder('Cover unavailable'),
             );
           }
