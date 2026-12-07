@@ -8,6 +8,7 @@ import 'features/cloud/presentation/cloud_screen.dart';
 import 'features/editor/presentation/editor_screen.dart';
 import 'features/editor/providers/editor_provider.dart';
 import 'features/export/presentation/export_screen.dart';
+import 'features/ai/presentation/ai_connections_screen.dart';
 import 'features/onboarding/presentation/onboarding_screen.dart';
 import 'features/photo_lab/presentation/photo_ai_settings_screen.dart';
 import 'features/photo_lab/presentation/photo_editor_screen.dart';
@@ -84,6 +85,11 @@ final routerProvider = Provider<GoRouter>((ref) {
         path: '/settings',
         name: 'settings',
         builder: (context, state) => const SettingsScreen(),
+      ),
+      GoRoute(
+        path: '/ai-connections',
+        name: 'ai-connections',
+        builder: (context, state) => const AiConnectionsScreen(),
       ),
       // Phase B.7: only register the /cloud route if the experimental
       // flag is enabled. This also removes it from the navigation drawer

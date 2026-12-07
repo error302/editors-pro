@@ -244,8 +244,8 @@ class _ProjectHomeScreenState extends ConsumerState<ProjectHomeScreen> {
     final tools = <(IconData, String, VoidCallback)>[
       (Icons.photo_outlined, 'PhotoLab', () => context.push('/photo-lab')),
       (Icons.grid_view_rounded, 'Templates', () => context.push('/templates')),
-      (Icons.auto_awesome_outlined, 'AI Settings',
-          () => context.push('/photo-ai-settings')),
+      (Icons.auto_awesome_outlined, 'AI',
+          () => context.push('/ai-connections')),
     ];
     return Padding(
       padding: const EdgeInsets.fromLTRB(16, 0, 16, 10),

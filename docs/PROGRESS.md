@@ -239,6 +239,24 @@ Implemented per the home-screen spec:
 Flutter tests: **485 passed**, Rust library tests: **1027 passed**, 0 analyzer
 errors/warnings. Device layout check on the S22 is part of this milestone.
 
+## Session entry — universal AI provider foundation
+
+- New `lib/features/ai/` layer: provider descriptors for 16 providers across 6
+  wire-format families, per-family HTTP adapters, capability registry, task
+  routing, Keystore-backed multi-provider credential storage and a real
+  connection tester.
+- AI Connections screen: provider cards, add/edit sheet with key, base URL,
+  model discovery/manual model, real Test Connection status, disconnect, and
+  per-task model assignment.
+- Route `/ai-connections`; the home quick tool now opens it.
+- 19 new adapter/store/routing tests (401 auth, 402 quota, 429 rate limit,
+  local-HTTP allowance, HTTPS enforcement, key non-serialization).
+- Docs: [AI_ARCHITECTURE.md](AI_ARCHITECTURE.md),
+  [AI_PROVIDER_MATRIX.md](AI_PROVIDER_MATRIX.md).
+
+Flutter tests: **504 passed**, 0 analyzer errors/warnings. Live provider calls
+were not made (no owner-approved credentials).
+
 ## Historical evidence carried forward (not re-run this session)
 
 From `docs/ANDROID_EDITOR_AUDIT_2026-11-21.md`; treat as historical until

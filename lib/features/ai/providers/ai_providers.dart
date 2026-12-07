@@ -1,0 +1,133 @@
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+
+import '../data/ai_credentials_store.dart';
+import '../domain/ai_provider.dart';
+
+/// Secure storage seam (overridden in tests with an in-memory store).
+final aiSecretStorageProvider = Provider<AiSecretStorage>(
+  (ref) => FlutterSecureAiStorage(),
+);
+
+final aiCredentialsStoreProvider = Provider<AiCredentialsStore>(
+  (ref) => AiCredentialsStore(ref.watch(aiSecretStorageProvider)),
+);
+
+final aiConnectionTesterProvider =
+    Provider<AiConnectionTester>((ref) => const AiConnectionTester());
+
+/// All configured connections, plus the user's default provider.
+class AiConnectionsState {
+  const AiConnectionsState({
+    this.connections = const {},
+    this.defaultProvider,
+  });
+
+  final Map<AiProviderId, AiConnection> connections;
+  final AiProviderId? defaultProvider;
+
+  List<AiConnection> get list => connections.values.toList();
+
+  AiConnection? get defaultConnection =>
+      defaultProvider == null ? null : connections[defaultProvider];
+
+  AiConnectionsState copyWith({
+    Map<AiProviderId, AiConnection>? connections,
+    AiProviderId? defaultProvider,
+    bool clearDefault = false,
+  }) =>
+      AiConnectionsState(
+        connections: connections ?? this.connections,
+        defaultProvider:
+            clearDefault ? null : (defaultProvider ?? this.defaultProvider),
+      );
+}
+
+class AiConnectionsNotifier extends StateNotifier<AiConnectionsState> {
+  AiConnectionsNotifier(this._store) : super(const AiConnectionsState()) {
+    _load();
+  }
+
+  final AiCredentialsStore _store;
+  bool _loaded = false;
+
+  bool get isLoaded => _loaded;
+
+  Future<void> _load() async {
+    final connections = await _store.loadAll();
+    final defaultProvider = await _store.readDefaultProvider();
+    _loaded = true;
+    if (!mounted) return;
+    state = AiConnectionsState(
+      connections: connections,
+      defaultProvider: defaultProvider ??
+          (connections.isEmpty ? null : connections.keys.first),
+    );
+  }
+
+  Future<void> save(AiConnection connection, {required String apiKey}) async {
+    await _store.save(connection, apiKey: apiKey);
+    final connections = {...state.connections, connection.provider: connection};
+    final defaultProvider = state.defaultProvider ??
+        connection.provider;
+    await _store.setDefaultProvider(defaultProvider);
+    state = AiConnectionsState(
+      connections: connections,
+      defaultProvider: defaultProvider,
+    );
+  }
+
+  Future<void> remove(AiProviderId provider) async {
+    await _store.remove(provider);
+    final connections = {...state.connections}..remove(provider);
+    var defaultProvider = state.defaultProvider;
+    if (defaultProvider == provider) {
+      defaultProvider = connections.isEmpty ? null : connections.keys.first;
+      await _store.setDefaultProvider(defaultProvider);
+    }
+    state = AiConnectionsState(
+      connections: connections,
+      defaultProvider: defaultProvider,
+    );
+  }
+
+  Future<void> setDefault(AiProviderId provider) async {
+    await _store.setDefaultProvider(provider);
+    state = state.copyWith(defaultProvider: provider);
+  }
+
+  /// Assigns a task to a specific model on a provider.
+  Future<void> assignTask(
+    AiTask task,
+    AiProviderId? provider,
+    String? model,
+  ) async {
+    final connections = {...state.connections};
+    for (final entry in connections.entries.toList()) {
+      final assigned = {...entry.value.assignedTasks};
+      if (provider == entry.key && model != null) {
+        assigned[task] = model;
+      } else {
+        assigned.remove(task);
+      }
+      connections[entry.key] =
+          entry.value.copyWith(assignedTasks: assigned);
+    }
+    for (final entry in connections.entries) {
+      final key = await _store.readKey(entry.key);
+      if (key != null) {
+        await _store.save(entry.value, apiKey: key);
+      }
+    }
+    state = state.copyWith(connections: connections);
+  }
+}
+
+final aiConnectionsProvider =
+    StateNotifierProvider<AiConnectionsNotifier, AiConnectionsState>(
+  (ref) => AiConnectionsNotifier(ref.watch(aiCredentialsStoreProvider)),
+);
+
+/// Routes tasks to connected models using verified capabilities.
+final aiRouterProvider = Provider<AiRouter>((ref) {
+  return AiRouter(ref.watch(aiConnectionsProvider).list);
+});
