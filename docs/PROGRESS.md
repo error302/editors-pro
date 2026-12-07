@@ -215,6 +215,30 @@ Flutter tests: **475 passed**, 0 analyzer errors/warnings.
 
 Flutter tests: **485 passed**, 0 analyzer errors/warnings.
 
+## Session entry — Studio home redesign
+
+Implemented per the home-screen spec:
+
+- Header: 32 dp brand mark, 20 sp wordmark, subtitle removed; search and
+  settings retained.
+- New video tile: 76 dp tall, 16 dp radius, blue gradient, smaller type/icon.
+- Quick tools: PhotoLab, Templates, AI Settings. Search removed (it lives in
+  the header), Audio omitted because no standalone audio destination exists.
+- Projects: tab bar replaced by a "Your Projects" heading with sort
+  (recent/name/duration) and a grid/list toggle. Canvas presets moved into the
+  New Project sheet (16:9, 9:16, 4:5, 4:3, 1:1).
+- Cards: 12 dp thumbnail corners, BoxFit.cover gallery crop (canvas and export
+  untouched), 14 sp names, 12 sp timestamps, compact duration/overflow.
+- Floating translucent capsule navigation: Studio, Projects, Exports,
+  Settings. Exports opens the real export entry point (interrupted export or a
+  project to export), not a placeholder history.
+- Spacing 16 dp margins / 12 dp grid gaps; palette from StudioColors.
+- Project covers now pick the brightest of a few sampled frames and the
+  preview cache version was bumped so black covers regenerate.
+
+Flutter tests: **485 passed**, Rust library tests: **1027 passed**, 0 analyzer
+errors/warnings. Device layout check on the S22 is part of this milestone.
+
 ## Historical evidence carried forward (not re-run this session)
 
 From `docs/ANDROID_EDITOR_AUDIT_2026-11-21.md`; treat as historical until
