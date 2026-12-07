@@ -140,6 +140,7 @@ mod tests {
                 EqBand { frequency: 5000.0, gain_db: 0.0, q: 1.0, enabled: false },
                 EqBand { frequency: 10000.0, gain_db: 0.0, q: 1.0, enabled: false },
             ],
+            compressor: CompressorSettings::default(),
         };
         let samples: Vec<f32> = (0..4410)
             .map(|i| 0.5 * (std::f32::consts::TAU * 1000.0 * i as f32 / 44100.0).sin())
@@ -149,6 +150,96 @@ mod tests {
         let energy = |samples: &[f32]| samples[2205..].iter().map(|x| x * x).sum::<f32>();
         let gain = (energy(&result) / energy(&samples)).sqrt();
         assert!((gain - 1.0).abs() < 0.01, "unexpected passband gain: {gain}");
+    }
+
+    fn loud_tone(amplitude: f32, samples: usize) -> Vec<f32> {
+        (0..samples)
+            .map(|i| amplitude * (std::f32::consts::TAU * 440.0 * i as f32 / 44100.0).sin())
+            .collect()
+    }
+
+    #[test]
+    fn test_compressor_disabled_is_noop() {
+        let mut samples = loud_tone(0.8, 4410);
+        let before = samples.clone();
+        let reduction =
+            apply_compressor(&mut samples, 44100, &CompressorSettings::default());
+        assert_eq!(reduction, 0.0);
+        assert_eq!(samples, before);
+    }
+
+    #[test]
+    fn test_compressor_reduces_loud_signal_above_threshold() {
+        let settings = CompressorSettings {
+            enabled: true,
+            threshold_db: -20.0,
+            ratio: 4.0,
+            attack_ms: 1.0,
+            release_ms: 50.0,
+            makeup_gain_db: 0.0,
+        };
+        let mut samples = loud_tone(0.8, 44100); // ≈ -1.9 dBFS
+        let peak = |s: &[f32]| {
+            s[4410..].iter().fold(0.0f32, |a, b| a.max(b.abs()))
+        };
+        let peak_before = peak(&samples);
+        let reduction = apply_compressor(&mut samples, 44100, &settings);
+        let peak_after = peak(&samples);
+
+        // ~18 dB over threshold at 4:1 → ~13.5 dB reduction.
+        assert!(reduction > 10.0, "expected real reduction, got {reduction}");
+        assert!(peak_after < peak_before * 0.5, "peak should drop: {peak_before} → {peak_after}");
+        assert!(samples.iter().all(|s| s.abs() <= 1.0), "output must stay bounded");
+    }
+
+    #[test]
+    fn test_compressor_leaves_quiet_signal_untouched() {
+        let settings = CompressorSettings {
+            enabled: true,
+            threshold_db: -20.0,
+            ratio: 4.0,
+            attack_ms: 1.0,
+            release_ms: 50.0,
+            makeup_gain_db: 0.0,
+        };
+        let mut samples = loud_tone(0.01, 4410); // ≈ -40 dBFS
+        let reduction = apply_compressor(&mut samples, 44100, &settings);
+        assert_eq!(reduction, 0.0);
+    }
+
+    #[test]
+    fn test_compressor_makeup_gain_raises_output() {
+        let base = CompressorSettings {
+            enabled: true,
+            threshold_db: -20.0,
+            ratio: 4.0,
+            attack_ms: 1.0,
+            release_ms: 50.0,
+            makeup_gain_db: 0.0,
+        };
+        let makeup = CompressorSettings {
+            makeup_gain_db: 6.0,
+            ..base.clone()
+        };
+        let mut dry = loud_tone(0.8, 4410);
+        let mut lifted = dry.clone();
+        apply_compressor(&mut dry, 44100, &base);
+        apply_compressor(&mut lifted, 44100, &makeup);
+        let peak = |s: &[f32]| s.iter().fold(0.0f32, |a, b| a.max(b.abs()));
+        assert!(peak(&lifted) > peak(&dry));
+    }
+
+    #[test]
+    fn test_static_gain_reduction_curve() {
+        let settings = CompressorSettings {
+            enabled: true,
+            threshold_db: -20.0,
+            ratio: 4.0,
+            ..CompressorSettings::default()
+        };
+        assert_eq!(settings.gain_reduction_db(-30.0), 0.0);
+        // 20 dB over threshold at 4:1 → 15 dB reduction.
+        assert!((settings.gain_reduction_db(0.0) - 15.0).abs() < 0.01);
     }
 }
 
@@ -279,6 +370,81 @@ pub struct EqSettings {
     pub high_pass_hz: f32,
     pub low_pass_hz: f32,
     pub bands: Vec<EqBand>,
+    /// Optional dynamics stage processed after the EQ chain. Older project
+    /// files deserialize as the disabled default.
+    #[serde(default)]
+    pub compressor: CompressorSettings,
+}
+
+/// Feed-forward peak compressor parameters.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CompressorSettings {
+    pub enabled: bool,
+    pub threshold_db: f32,
+    pub ratio: f32,
+    pub attack_ms: f32,
+    pub release_ms: f32,
+    pub makeup_gain_db: f32,
+}
+
+impl Default for CompressorSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            threshold_db: -20.0,
+            ratio: 4.0,
+            attack_ms: 10.0,
+            release_ms: 100.0,
+            makeup_gain_db: 0.0,
+        }
+    }
+}
+
+impl CompressorSettings {
+    /// Static gain reduction (dB, positive) for an input level.
+    pub fn gain_reduction_db(&self, input_db: f32) -> f32 {
+        if !self.enabled {
+            return 0.0;
+        }
+        let ratio = self.ratio.max(1.0);
+        let over = input_db - self.threshold_db;
+        if over <= 0.0 {
+            0.0
+        } else {
+            over * (1.0 - 1.0 / ratio)
+        }
+    }
+}
+
+/// Apply a peak compressor in place. Returns the maximum gain reduction in dB
+/// observed, which the UI can display as a real measurement.
+pub fn apply_compressor(
+    samples: &mut [f32],
+    sample_rate: u32,
+    settings: &CompressorSettings,
+) -> f32 {
+    if !settings.enabled || samples.is_empty() || sample_rate == 0 {
+        return 0.0;
+    }
+    let rate = sample_rate as f32;
+    let attack = (-1.0 / (0.001 * settings.attack_ms.max(0.1) * rate)).exp();
+    let release = (-1.0 / (0.001 * settings.release_ms.max(1.0) * rate)).exp();
+    let ratio = settings.ratio.max(1.0);
+    let mut envelope = 0.0f32;
+    let mut max_reduction = 0.0f32;
+    for sample in samples.iter_mut() {
+        let level = sample.abs();
+        let coeff = if level > envelope { attack } else { release };
+        envelope = coeff * envelope + (1.0 - coeff) * level;
+        let env_db = 20.0 * envelope.max(1e-6).log10();
+        let over = env_db - settings.threshold_db;
+        let reduction = if over > 0.0 { over * (1.0 - 1.0 / ratio) } else { 0.0 };
+        max_reduction = max_reduction.max(reduction);
+        let gain_db = -reduction + settings.makeup_gain_db;
+        let gain = 10.0f32.powf(gain_db / 20.0);
+        *sample = (*sample * gain).clamp(-1.0, 1.0);
+    }
+    max_reduction
 }
 
 /// Apply the full EQ chain (HPF → 8 peaking bands → LPF) to a sample buffer.
@@ -320,5 +486,10 @@ pub fn apply_interleaved_eq(samples: &mut [f32], channels: usize, sample_rate: u
                 *sample = coeffs.process(state, *sample);
             }
         }
+    }
+
+    // Dynamics stage runs on the filtered signal.
+    if settings.compressor.enabled {
+        apply_compressor(samples, sample_rate, &settings.compressor);
     }
 }

@@ -720,6 +720,7 @@ mod tests {
                 high_pass_hz: 100.0,
                 low_pass_hz: 1_000.0,
                 bands: vec![],
+                compressor: crate::audio::effects::CompressorSettings::default(),
             }),
         }], 25);
 
