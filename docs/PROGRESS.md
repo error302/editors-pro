@@ -264,6 +264,22 @@ were not made (no owner-approved credentials).
   they survive a restart. A new widget test covers the recents write.
 - Flutter tests: **505 passed**, 0 analyzer errors/warnings.
 
+## Session entry — native compressor DSP
+
+- `EqSettings` gained an optional `CompressorSettings` (serde default keeps
+  old projects loading) applied after the EQ cascade in the engine.
+- `apply_compressor` is a real feed-forward peak compressor and returns the
+  measured maximum gain reduction; `gain_reduction_db` exposes the static
+  curve. Five tests cover bypass, real reduction, quiet passthrough, makeup
+  gain and the static curve.
+- Remaining for this item: the reachable `EqPanel` has no compressor controls
+  yet (`AudioEqPanel`, which owns them, is not mounted), so the Flutter readout
+  is still the old estimate. Wiring the controls into `EqPanel` and sending
+  them through `setTrackEqSettings` is the next step.
+
+Rust library tests: **1032 passed**. Device: the build with these changes is
+installed on the S22 (wireless ADB `192.168.0.137:34937`).
+
 ## Historical evidence carried forward (not re-run this session)
 
 From `docs/ANDROID_EDITOR_AUDIT_2026-11-21.md`; treat as historical until
