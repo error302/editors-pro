@@ -193,6 +193,28 @@ Rust library tests: **1027 passed**. Flutter tests: **475 passed**.
 
 Flutter tests: **475 passed**, 0 analyzer errors/warnings.
 
+## Session entry — UI review and cleanup
+
+- **Category chips** The effect category row no longer clips: chips have end
+  padding and the category menu uses an InkWell `child` instead of a 48 px
+  `IconButton` inside a 32 px row.
+- **Motion system** Removed the unused `StudioStagger` widget and the unused
+  `StudioMotion.anticipate/sheet/toast/scale` tokens.
+- **Action sheet** The project overflow menu now uses the shared
+  `showStudioActions` sheet instead of a private ~150-line copy.
+- **Behaviour audit** The Effects rewrite kept favourites, recents, bypass,
+  stack, search and saved looks. The dock still reaches every `LeftPanelTab`
+  through context tools or All Tools.
+- **Device verification (S22, arm64, Android 15)** Home grid, editor launch,
+  Effects Studio sections, Visual FX category chips, native effect thumbnails,
+  and effect application verified. Adding Brightness and moving its slider
+  changed 145,912 preview pixels; a neutral default correctly changes none.
+- **Known issue found** When the search field has focus, the keyboard covers
+  the effect grid; dismissing it reveals the list. A keyboard-aware inset for
+  the tools dock is queued.
+
+Flutter tests: **485 passed**, 0 analyzer errors/warnings.
+
 ## Historical evidence carried forward (not re-run this session)
 
 From `docs/ANDROID_EDITOR_AUDIT_2026-11-21.md`; treat as historical until

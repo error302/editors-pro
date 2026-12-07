@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:ui' show ImageFilter;
 
 import 'package:flutter/material.dart';
 import 'package:flutter_animate/flutter_animate.dart';
@@ -11,10 +12,11 @@ import '../../../core/constants/frame_rates.dart';
 import '../../../core/extensions/context_extensions.dart';
 import '../../../core/theme/app_theme.dart';
 import '../../../core/theme/studio_tokens.dart';
-import '../../../core/widgets/studio_motion.dart';
+import '../../../core/widgets/studio_action_sheet.dart';
 import '../../../core/widgets/app_brand.dart';
 import '../../../core/widgets/app_icon.dart';
 import '../../../data/models/project_model.dart';
+import '../../../core/services/export_job_journal.dart';
 import '../../export/providers/export_provider.dart';
 import '../providers/project_provider.dart';
 import '../../settings/providers/settings_provider.dart';
@@ -28,18 +30,24 @@ class ProjectHomeScreen extends ConsumerStatefulWidget {
   ConsumerState<ProjectHomeScreen> createState() => _ProjectHomeScreenState();
 }
 
-class _ProjectHomeScreenState extends ConsumerState<ProjectHomeScreen>
-    with SingleTickerProviderStateMixin {
-  late TabController _tabController;
+enum _ProjectSort { recent, name, duration }
+
+class _ProjectHomeScreenState extends ConsumerState<ProjectHomeScreen> {
   final _searchController = TextEditingController();
   bool _searchVisible = false;
   String _query = '';
   bool _projectDialogOpen = false;
 
+  /// Gallery presentation: a two-column grid by default, a compact list
+  /// alternative. Both open the project on tap.
+  bool _gridView = true;
+
+  /// Sort order for the project library.
+  _ProjectSort _sort = _ProjectSort.recent;
+
   @override
   void initState() {
     super.initState();
-    _tabController = TabController(length: 2, vsync: this);
     // Load persisted projects on startup
     WidgetsBinding.instance.addPostFrameCallback((_) {
       ref.read(projectProvider.notifier).loadProjects();
@@ -48,7 +56,6 @@ class _ProjectHomeScreenState extends ConsumerState<ProjectHomeScreen>
 
   @override
   void dispose() {
-    _tabController.dispose();
     _searchController.dispose();
     super.dispose();
   }
@@ -62,128 +69,56 @@ class _ProjectHomeScreenState extends ConsumerState<ProjectHomeScreen>
         .firstOrNull;
 
     return Scaffold(
+      backgroundColor: AppTheme.background,
       body: SafeArea(
+        bottom: false,
         child: Column(
           children: [
             _buildHeader(context),
+            if (_searchVisible) _buildSearchField(),
             _buildNewVideoTile(context),
             _buildQuickTools(context),
             if (interrupted != null && interruptedProject != null)
-              Card(
-                margin: const EdgeInsets.fromLTRB(20, 0, 20, 8),
-                child: ListTile(
-                  leading: const Icon(Icons.refresh),
-                  title: const Text('Export interrupted'),
-                  subtitle: Text(
-                    'Review export for ${interruptedProject.name}',
-                    maxLines: 2,
-                    overflow: TextOverflow.ellipsis,
-                  ),
-                  onTap: () =>
-                      _openProject(interruptedProject, reviewExport: true),
-                  trailing: IconButton(
-                    tooltip: 'Dismiss interrupted export',
-                    icon: const Icon(Icons.close),
-                    onPressed: () =>
-                        _dismissInterruptedExport(interrupted.outputName),
-                  ),
-                ),
-              ),
-            if (_searchVisible)
-              Padding(
-                padding: const EdgeInsets.fromLTRB(20, 8, 20, 16),
-                child: TextField(
-                  controller: _searchController,
-                  autofocus: true,
-                  onChanged: (value) => setState(() => _query = value.trim()),
-                  decoration: InputDecoration(
-                    hintText: 'Search projects by name',
-                    prefixIcon: const Icon(Icons.search),
-                    suffixIcon: IconButton(
-                      tooltip: 'Clear search',
-                      icon: const Icon(Icons.close),
-                      onPressed: () {
-                        _searchController.clear();
-                        setState(() {
-                          _query = '';
-                          _searchVisible = false;
-                        });
-                      },
-                    ),
-                  ),
-                ),
-              ),
-            _buildTabBar(context),
+              _buildInterruptedCard(interrupted, interruptedProject),
             Expanded(
-              child: TabBarView(
-                controller: _tabController,
-                children: [
-                  _buildRecentProjects(context, projectState),
-                  _buildTemplates(context),
-                ],
-              ),
+              child: _buildRecentProjects(context, projectState),
             ),
           ],
         ),
       ),
+      bottomNavigationBar: _buildBottomNav(context),
     );
   }
 
-  /// Primary creation action. A full-width tile replaces the old floating
-  /// button, which covered project cards on the last row.
-  Widget _buildNewVideoTile(BuildContext context) {
+  Widget _buildSearchField() {
     return Padding(
-      padding: const EdgeInsets.fromLTRB(16, 4, 16, 12),
-      child: Material(
-        color: StudioColors.blue,
-        borderRadius: BorderRadius.circular(StudioRadius.card),
-        child: InkWell(
-          onTap: () => _showCreateProjectDialog(context),
-          borderRadius: BorderRadius.circular(StudioRadius.card),
-          child: SizedBox(
-            height: 78,
-            child: Row(
-              children: [
-                const SizedBox(width: 14),
-                Container(
-                  width: 40,
-                  height: 40,
-                  decoration: BoxDecoration(
-                    color: Colors.white.withValues(alpha: 0.18),
-                    borderRadius: BorderRadius.circular(11),
-                  ),
-                  child: const Icon(Icons.add_rounded,
-                      size: 22, color: Colors.white),
-                ),
-                const SizedBox(width: 14),
-                const Expanded(
-                  child: Column(
-                    mainAxisAlignment: MainAxisAlignment.center,
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        'New video',
-                        style: TextStyle(
-                          fontSize: 16,
-                          fontWeight: FontWeight.w700,
-                          color: Colors.white,
-                        ),
-                      ),
-                      SizedBox(height: 2),
-                      Text(
-                        'Start creating',
-                        style: TextStyle(
-                          fontSize: 12,
-                          color: Color(0xCCFFFFFF),
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-                const Icon(Icons.chevron_right_rounded,
-                    color: Colors.white, size: 24),
-                const SizedBox(width: 12),
-              ],
+      padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+      child: SizedBox(
+        height: 42,
+        child: TextField(
+          controller: _searchController,
+          autofocus: true,
+          onChanged: (value) => setState(() => _query = value.trim()),
+          decoration: InputDecoration(
+            isDense: true,
+            hintText: 'Search projects',
+            prefixIcon: const Icon(Icons.search, size: 18),
+            filled: true,
+            fillColor: StudioColors.elevated,
+            border: OutlineInputBorder(
+              borderRadius: BorderRadius.circular(10),
+              borderSide: BorderSide.none,
+            ),
+            suffixIcon: IconButton(
+              tooltip: 'Clear search',
+              icon: const Icon(Icons.close, size: 16),
+              onPressed: () {
+                _searchController.clear();
+                setState(() {
+                  _query = '';
+                  _searchVisible = false;
+                });
+              },
             ),
           ),
         ),
@@ -191,23 +126,129 @@ class _ProjectHomeScreenState extends ConsumerState<ProjectHomeScreen>
     );
   }
 
-  /// Evenly spaced quick tools (master plan §4.4.B). Only implemented
-  /// destinations appear, so nothing here is decorative.
+  Widget _buildInterruptedCard(
+    InterruptedExport interrupted,
+    ProjectModel project,
+  ) {
+    return Container(
+      margin: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+      padding: const EdgeInsets.fromLTRB(12, 4, 4, 4),
+      decoration: BoxDecoration(
+        color: StudioColors.elevated,
+        borderRadius: BorderRadius.circular(StudioRadius.control),
+      ),
+      child: Row(
+        children: [
+          const Icon(Icons.refresh_rounded, size: 18, color: StudioColors.blue),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Text(
+              'Interrupted export · ${project.name}',
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(fontSize: 12),
+            ),
+          ),
+          TextButton(
+            onPressed: () => _openProject(project, reviewExport: true),
+            child: const Text('Review'),
+          ),
+          IconButton(
+            tooltip: 'Dismiss interrupted export',
+            icon: const Icon(Icons.close, size: 16),
+            onPressed: () => _dismissInterruptedExport(interrupted.outputName),
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// Primary creation action. A compact gradient tile replaces the old
+  /// floating button, which covered project cards on the last row.
+  Widget _buildNewVideoTile(BuildContext context) {
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 4, 16, 12),
+      child: DecoratedBox(
+        decoration: BoxDecoration(
+          borderRadius: BorderRadius.circular(16),
+          gradient: const LinearGradient(
+            colors: [Color(0xFF328BFF), Color(0xFF1F6BE0)],
+            begin: Alignment.topLeft,
+            end: Alignment.bottomRight,
+          ),
+        ),
+        child: Material(
+          color: Colors.transparent,
+          borderRadius: BorderRadius.circular(16),
+          child: InkWell(
+            onTap: () => _showCreateProjectDialog(context),
+            borderRadius: BorderRadius.circular(16),
+            child: SizedBox(
+              height: 76,
+              child: Row(
+                children: [
+                  const SizedBox(width: 14),
+                  Container(
+                    width: 36,
+                    height: 36,
+                    decoration: BoxDecoration(
+                      color: Colors.white.withValues(alpha: 0.18),
+                      borderRadius: BorderRadius.circular(10),
+                    ),
+                    child: const Icon(Icons.add_rounded,
+                        size: 20, color: Colors.white),
+                  ),
+                  const SizedBox(width: 12),
+                  const Expanded(
+                    child: Column(
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          'New video',
+                          style: TextStyle(
+                            fontSize: 15,
+                            fontWeight: FontWeight.w700,
+                            color: Colors.white,
+                          ),
+                        ),
+                        SizedBox(height: 1),
+                        Text(
+                          'Start creating',
+                          style: TextStyle(
+                            fontSize: 11.5,
+                            color: Color(0xCCFFFFFF),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  const Icon(Icons.chevron_right_rounded,
+                      color: Colors.white, size: 20),
+                  const SizedBox(width: 10),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  /// Evenly spaced quick tools. Only implemented destinations appear, so
+  /// nothing here is decorative. Templates opens the real template browser;
+  /// AI opens the existing AI settings surface.
   Widget _buildQuickTools(BuildContext context) {
+    // Audio has no standalone home destination, so it is intentionally not
+    // listed here rather than opening an unrelated screen.
     final tools = <(IconData, String, VoidCallback)>[
-      (
-        Icons.photo_outlined,
-        'PhotoLab',
-        () => context.push('/photo-lab'),
-      ),
-      (
-        Icons.search_rounded,
-        'Search',
-        () => setState(() => _searchVisible = !_searchVisible),
-      ),
+      (Icons.photo_outlined, 'PhotoLab', () => context.push('/photo-lab')),
+      (Icons.grid_view_rounded, 'Templates', () => context.push('/templates')),
+      (Icons.auto_awesome_outlined, 'AI Settings',
+          () => context.push('/photo-ai-settings')),
     ];
     return Padding(
-      padding: const EdgeInsets.fromLTRB(12, 0, 12, 8),
+      padding: const EdgeInsets.fromLTRB(16, 0, 16, 10),
       child: Row(
         children: [
           for (final (icon, label, onTap) in tools)
@@ -216,28 +257,28 @@ class _ProjectHomeScreenState extends ConsumerState<ProjectHomeScreen>
                 color: Colors.transparent,
                 child: InkWell(
                   onTap: onTap,
-                  borderRadius: BorderRadius.circular(StudioRadius.card),
+                  borderRadius: BorderRadius.circular(StudioRadius.control),
                   child: SizedBox(
-                    height: 66,
+                    height: 56,
                     child: Column(
                       mainAxisAlignment: MainAxisAlignment.center,
                       children: [
                         Container(
-                          width: 34,
-                          height: 30,
+                          width: 32,
+                          height: 28,
                           decoration: BoxDecoration(
                             color: StudioColors.elevated,
-                            borderRadius: BorderRadius.circular(9),
+                            borderRadius: BorderRadius.circular(8),
                           ),
-                          child: Icon(icon, size: 17, color: StudioColors.blue),
+                          child: Icon(icon, size: 16, color: StudioColors.blue),
                         ),
-                        const SizedBox(height: 4),
+                        const SizedBox(height: 3),
                         Text(
                           label,
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
                           style: const TextStyle(
-                            fontSize: 11,
+                            fontSize: 10.5,
                             fontWeight: FontWeight.w600,
                             color: StudioColors.textSecondary,
                           ),
@@ -256,33 +297,15 @@ class _ProjectHomeScreenState extends ConsumerState<ProjectHomeScreen>
   // ─── Header ───────────────────────────────────────────────────
   Widget _buildHeader(BuildContext context) {
     return Padding(
-      padding: const EdgeInsets.fromLTRB(16, 12, 8, 8),
+      padding: const EdgeInsets.fromLTRB(16, 8, 8, 4),
       child: Row(
         children: [
-          const AppBrandMark(size: 34),
-          const SizedBox(width: 12),
+          const AppBrandMark(size: 32),
+          const SizedBox(width: 10),
           // Let the brand name yield space to the action buttons on narrow
           // phones instead of forcing the header row wider than the screen.
-          Expanded(
-            child: Padding(
-              padding: const EdgeInsets.only(right: 8),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  const AppBrandWordmark(fontSize: 17),
-                  const SizedBox(height: 1),
-                  Text(
-                    'Your editing studio',
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: context.textTheme.bodySmall?.copyWith(
-                      color: AppTheme.textSecondary,
-                      letterSpacing: 0.3,
-                    ),
-                  ),
-                ],
-              ),
-            ),
+          const Expanded(
+            child: AppBrandWordmark(fontSize: 20),
           ),
           // Search
           _buildHeaderIconButton(
@@ -319,44 +342,7 @@ class _ProjectHomeScreenState extends ConsumerState<ProjectHomeScreen>
   }
 
   // ─── Clean Underline Tab Bar ─────────────────────────────────
-  Widget _buildTabBar(BuildContext context) {
-    return Container(
-      decoration: const BoxDecoration(
-        color: AppTheme.surface,
-        border: Border(
-          bottom: BorderSide(color: AppTheme.border, width: 1),
-        ),
-      ),
-      child: TabBar(
-        controller: _tabController,
-        indicator: const UnderlineTabIndicator(
-          borderSide: BorderSide(color: AppTheme.primary, width: 2),
-          insets: EdgeInsets.zero,
-        ),
-        indicatorSize: TabBarIndicatorSize.label,
-        dividerColor: Colors.transparent,
-        labelColor: AppTheme.textPrimary,
-        unselectedLabelColor: AppTheme.textSecondary,
-        labelPadding: const EdgeInsets.symmetric(vertical: 12),
-        labelStyle: const TextStyle(
-          fontWeight: FontWeight.w600,
-          fontSize: 12,
-          letterSpacing: 0.5,
-        ),
-        unselectedLabelStyle: const TextStyle(
-          fontWeight: FontWeight.w500,
-          fontSize: 12,
-          letterSpacing: 0.5,
-        ),
-        tabs: const [
-          Tab(text: 'Projects'),
-          Tab(text: 'Canvas presets'),
-        ],
-      ),
-    );
-  }
-
-  // ─── Recent Projects Tab ──────────────────────────────────────
+  // ─── Recent Projects ──────────────────────────────────────────
   Widget _buildRecentProjects(BuildContext context, ProjectState state) {
     if (state.isLoading) {
       return const Center(child: CircularProgressIndicator());
@@ -395,7 +381,13 @@ class _ProjectHomeScreenState extends ConsumerState<ProjectHomeScreen>
     }
 
     if (state.recentProjects.isEmpty) {
-      return _buildEmptyState(context);
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          _buildProjectsHeading(0),
+          Expanded(child: _buildEmptyState(context)),
+        ],
+      );
     }
 
     final projects = state.recentProjects
@@ -404,10 +396,81 @@ class _ProjectHomeScreenState extends ConsumerState<ProjectHomeScreen>
               project.name.toLowerCase().contains(_query.toLowerCase()),
         )
         .toList();
-    if (projects.isEmpty) {
-      return const Center(child: Text('No projects match your search'));
+    switch (_sort) {
+      case _ProjectSort.recent:
+        projects.sort((a, b) => b.updatedAt.compareTo(a.updatedAt));
+      case _ProjectSort.name:
+        projects.sort(
+            (a, b) => a.name.toLowerCase().compareTo(b.name.toLowerCase()));
+      case _ProjectSort.duration:
+        projects.sort((a, b) => b.durationMs.compareTo(a.durationMs));
     }
 
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        _buildProjectsHeading(projects.length),
+        Expanded(
+          child: projects.isEmpty
+              ? const Center(
+                  child: Text('No projects match your search',
+                      style: TextStyle(color: StudioColors.textSecondary)),
+                )
+              : _gridView
+                  ? _buildProjectGrid(projects)
+                  : _buildProjectList(projects),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildProjectsHeading(int count) {
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 6, 8, 6),
+      child: Row(
+        children: [
+          const Text(
+            'Your Projects',
+            style: TextStyle(
+              fontSize: 15,
+              fontWeight: FontWeight.w700,
+              letterSpacing: -0.2,
+            ),
+          ),
+          const SizedBox(width: 8),
+          Text(
+            '$count',
+            style: const TextStyle(
+              fontSize: 12,
+              color: StudioColors.textSecondary,
+            ),
+          ),
+          const Spacer(),
+          PopupMenuButton<_ProjectSort>(
+            tooltip: 'Sort projects',
+            initialValue: _sort,
+            onSelected: (value) => setState(() => _sort = value),
+            itemBuilder: (_) => const [
+              PopupMenuItem(value: _ProjectSort.recent, child: Text('Recently edited')),
+              PopupMenuItem(value: _ProjectSort.name, child: Text('Name')),
+              PopupMenuItem(value: _ProjectSort.duration, child: Text('Duration')),
+            ],
+            icon: const Icon(Icons.swap_vert_rounded, size: 20),
+          ),
+          IconButton(
+            tooltip: _gridView ? 'Show as list' : 'Show as grid',
+            onPressed: () => setState(() => _gridView = !_gridView),
+            icon: Icon(
+              _gridView ? Icons.view_list_rounded : Icons.grid_view_rounded,
+              size: 20,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildProjectGrid(List<ProjectModel> projects) {
     return LayoutBuilder(
       builder: (context, constraints) {
         // Two columns on ordinary phones keeps more projects above the fold;
@@ -420,7 +483,7 @@ class _ProjectHomeScreenState extends ConsumerState<ProjectHomeScreen>
                     ? 2
                     : 1;
         return GridView.builder(
-          padding: const EdgeInsets.fromLTRB(16, 8, 16, 24),
+          padding: const EdgeInsets.fromLTRB(16, 4, 16, 96),
           gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
             crossAxisCount: crossAxisCount,
             crossAxisSpacing: 12,
@@ -432,7 +495,7 @@ class _ProjectHomeScreenState extends ConsumerState<ProjectHomeScreen>
                             crossAxisCount) *
                         9 /
                         16 +
-                    64,
+                    56,
           ),
           itemCount: projects.length,
           itemBuilder: (context, index) {
@@ -443,13 +506,145 @@ class _ProjectHomeScreenState extends ConsumerState<ProjectHomeScreen>
               onPreview: () => showProjectPreview(context, project),
               onMore: () => _showProjectActions(context, project),
             )
-                .animate(delay: (index * 80).ms)
-                .fadeIn(duration: 400.ms)
-                .slideY(begin: 0.15, end: 0, duration: 400.ms);
+                .animate(delay: (index * 60).ms)
+                .fadeIn(duration: 300.ms)
+                .slideY(begin: 0.1, end: 0, duration: 300.ms);
           },
         );
       },
     );
+  }
+
+  Widget _buildProjectList(List<ProjectModel> projects) {
+    return ListView.separated(
+      padding: const EdgeInsets.fromLTRB(16, 4, 16, 96),
+      itemCount: projects.length,
+      separatorBuilder: (_, __) => const SizedBox(height: 8),
+      itemBuilder: (context, index) {
+        final project = projects[index];
+        return _ProjectListTile(
+          project: project,
+          onTap: () => _openProject(project),
+          onMore: () => _showProjectActions(context, project),
+        );
+      },
+    );
+  }
+
+  /// iOS-inspired floating capsule: translucent, blurred only behind the
+  /// capsule itself, active destination in Editors Blue.
+  Widget _buildBottomNav(BuildContext context) {
+    return SafeArea(
+      top: false,
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(24, 0, 24, 10),
+        child: ClipRRect(
+          borderRadius: BorderRadius.circular(28),
+          child: BackdropFilter(
+            filter: ImageFilter.blur(sigmaX: 18, sigmaY: 18),
+            child: Container(
+              height: 56,
+              decoration: BoxDecoration(
+                color: StudioColors.surface.withValues(alpha: 0.82),
+                borderRadius: BorderRadius.circular(28),
+                border: Border.all(color: StudioColors.hairline),
+              ),
+              child: Row(
+                children: [
+                  _navItem(Icons.movie_filter_outlined, 'Studio', true,
+                      () {}),
+                  _navItem(Icons.folder_outlined, 'Projects', false,
+                      () => setState(() { _searchVisible = false; })),
+                  _navItem(Icons.ios_share_rounded, 'Exports', false,
+                      () => _showExports(context)),
+                  _navItem(Icons.settings_outlined, 'Settings', false,
+                      () => context.push('/settings')),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _navItem(
+    IconData icon,
+    String label,
+    bool active,
+    VoidCallback onTap,
+  ) {
+    final color = active ? StudioColors.blue : StudioColors.textSecondary;
+    return Expanded(
+      child: InkResponse(
+        onTap: onTap,
+        radius: 28,
+        child: Column(
+          mainAxisAlignment: MainAxisAlignment.center,
+          children: [
+            Icon(icon, size: 20, color: color),
+            const SizedBox(height: 2),
+            Text(
+              label,
+              style: TextStyle(
+                fontSize: 10,
+                fontWeight: active ? FontWeight.w700 : FontWeight.w500,
+                color: color,
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  /// Real export entry point: offers the interrupted export when present and
+  /// otherwise asks which project to export. No fabricated history.
+  void _showExports(BuildContext context) {
+    final interrupted = ref.read(interruptedExportProvider).valueOrNull;
+    final projects = ref.read(projectProvider).recentProjects;
+    final choices = <StudioAction>[
+      if (interrupted != null)
+        const StudioAction(
+          value: 'interrupted',
+          label: 'Review interrupted export',
+          icon: Icons.refresh_rounded,
+          primary: true,
+        ),
+      for (final project in projects.take(6))
+        StudioAction(
+          value: 'export:${project.id}',
+          label: 'Export ${project.name}',
+          icon: Icons.ios_share_rounded,
+        ),
+    ];
+    if (choices.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Create a project before exporting.')),
+      );
+      return;
+    }
+    unawaited(() async {
+      final choice = await showStudioActions(
+        context,
+        title: 'Exports',
+        subtitle: 'Start or resume an export',
+        actions: choices,
+      );
+      if (!context.mounted || choice == null) return;
+      if (choice == 'interrupted' && interrupted != null) {
+        final project = projects
+            .where((p) => p.id == interrupted.projectId)
+            .firstOrNull;
+        if (project != null) {
+          await _openProject(project, reviewExport: true);
+        }
+      } else if (choice.startsWith('export:')) {
+        final id = choice.substring('export:'.length);
+        final project = projects.where((p) => p.id == id).firstOrNull;
+        if (project != null) await _openProject(project, reviewExport: true);
+      }
+    }());
   }
 
   Future<void> _dismissInterruptedExport(String outputName) async {
@@ -488,14 +683,16 @@ class _ProjectHomeScreenState extends ConsumerState<ProjectHomeScreen>
     return SingleChildScrollView(
       child: Center(
         child: Padding(
-          padding: const EdgeInsets.all(32),
+          // Bottom room keeps the CTA clear of the floating navigation
+          // capsule on short screens.
+          padding: const EdgeInsets.fromLTRB(32, 8, 32, 88),
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
-              // 80x80 rounded icon container — clean and minimal
+              // Rounded icon container — clean and minimal
               Container(
-                width: 80,
-                height: 80,
+                width: 64,
+                height: 64,
                 decoration: BoxDecoration(
                   color: AppTheme.surfaceVariant,
                   borderRadius: BorderRadius.circular(AppTheme.radiusLarge),
@@ -503,7 +700,7 @@ class _ProjectHomeScreenState extends ConsumerState<ProjectHomeScreen>
                 alignment: Alignment.center,
                 child: const AppIcon(
                   AppIcons.film,
-                  size: 36,
+                  size: 30,
                   color: AppTheme.textSecondary,
                 ),
               ).animate().scaleXY(
@@ -512,23 +709,24 @@ class _ProjectHomeScreenState extends ConsumerState<ProjectHomeScreen>
                     begin: 0.5,
                     end: 1.0,
                   ),
-              const SizedBox(height: 24),
+              const SizedBox(height: 16),
               Text(
                 'A new story starts here',
-                style: context.textTheme.headlineSmall?.copyWith(
+                textAlign: TextAlign.center,
+                style: context.textTheme.titleLarge?.copyWith(
                   fontWeight: FontWeight.w700,
                 ),
               ),
-              const SizedBox(height: 10),
+              const SizedBox(height: 6),
               Text(
                 'Create a project, then bring in your videos, photos and audio. Your edits stay on this device.',
                 textAlign: TextAlign.center,
-                style: context.textTheme.bodyMedium?.copyWith(
+                style: context.textTheme.bodySmall?.copyWith(
                   color: AppTheme.textSecondary,
-                  height: 1.5,
+                  height: 1.4,
                 ),
               ),
-              const SizedBox(height: 28),
+              const SizedBox(height: 16),
               ElevatedButton(
                 style: ElevatedButton.styleFrom(
                   backgroundColor: AppTheme.primary,
@@ -558,83 +756,6 @@ class _ProjectHomeScreenState extends ConsumerState<ProjectHomeScreen>
   }
 
   // ─── Templates Tab ────────────────────────────────────────────
-  Widget _buildTemplates(BuildContext context) {
-    final templates = <_TemplateData>[
-      const _TemplateData(
-        name: 'Social Vertical',
-        icon: AppIcons.phone,
-        aspectRatio: '9:16',
-        dimensions: '1080 × 1920',
-        width: 1080,
-        height: 1920,
-        gradient: AppTheme.accentGradient,
-        color: AppTheme.accent,
-      ),
-      const _TemplateData(
-        name: 'Social Square',
-        icon: AppIcons.crop,
-        aspectRatio: '1:1',
-        dimensions: '1080 × 1080',
-        width: 1080,
-        height: 1080,
-        gradient: AppTheme.secondaryGradient,
-        color: AppTheme.secondary,
-      ),
-      const _TemplateData(
-        name: 'YouTube',
-        icon: AppIcons.monitor,
-        aspectRatio: '16:9',
-        dimensions: '1920 × 1080',
-        width: 1920,
-        height: 1080,
-        gradient: AppTheme.primaryGradient,
-        color: AppTheme.primary,
-      ),
-      const _TemplateData(
-        name: 'Cinematic',
-        icon: AppIcons.film,
-        aspectRatio: '21:9',
-        dimensions: '2560 × 1080',
-        width: 2560,
-        height: 1080,
-        gradient: LinearGradient(
-          colors: [Color(0xFFFFB84D), Color(0xFFFF7E5F)],
-          begin: Alignment.topLeft,
-          end: Alignment.bottomRight,
-        ),
-        color: AppTheme.warning,
-      ),
-    ];
-
-    return GridView.builder(
-      padding: const EdgeInsets.fromLTRB(16, 8, 16, 96),
-      gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
-        crossAxisCount: 2,
-        crossAxisSpacing: 16,
-        mainAxisSpacing: 16,
-        childAspectRatio: 1.0,
-      ),
-      itemCount: templates.length,
-      itemBuilder: (context, index) {
-        final t = templates[index];
-        return _TemplateCard(
-          data: t,
-          onTap: () => _createProjectFromTemplate(
-            context,
-            t.name,
-            width: t.width,
-            height: t.height,
-          ),
-        ).animate(delay: (index * 80).ms).fadeIn(duration: 400.ms).scaleXY(
-              begin: 0.9,
-              end: 1.0,
-              duration: 400.ms,
-              curve: Curves.easeOutBack,
-            );
-      },
-    );
-  }
-
   // ─── Dialogs & Project Ops ────────────────────────────────────
   Future<void> _showCreateProjectDialog(BuildContext _) async {
     if (_projectDialogOpen) return;
@@ -697,15 +818,6 @@ class _ProjectHomeScreenState extends ConsumerState<ProjectHomeScreen>
         ),
       ),
     );
-  }
-
-  void _createProjectFromTemplate(
-    BuildContext context,
-    String templateName, {
-    int width = 1920,
-    int height = 1080,
-  }) {
-    unawaited(_createProject(templateName, width: width, height: height));
   }
 
   Future<ProjectModel?> _createProject(
@@ -780,209 +892,74 @@ class _ProjectHomeScreenState extends ConsumerState<ProjectHomeScreen>
     );
   }
 
-  /// Phase F.2: Show a bottom sheet with project actions (Open, Duplicate,
-  /// Delete). Replaces the old "more" button that only offered delete.
-  /// This is the pro workflow pattern — duplicate to fork a delivery
-  /// variant, delete to remove, open to edit.
+  /// Project actions (Open, Preview, Duplicate, Share, Delete) through the
+  /// shared studio action sheet used by every overflow menu.
   void _showProjectActions(BuildContext context, ProjectModel project) {
-    showModalBottomSheet<void>(
-      context: context,
-      backgroundColor: Colors.transparent,
-      isScrollControlled: true,
-      barrierColor: Colors.black54,
-      builder: (ctx) {
-        void close() => Navigator.pop(ctx);
+    unawaited(_showProjectActionsAsync(context, project));
+  }
 
-        Widget action({
-          required IconData icon,
-          required String label,
-          required VoidCallback onTap,
-          bool destructive = false,
-          bool primary = false,
-        }) {
-          final tint = destructive ? StudioColors.error : StudioColors.blue;
-          return StudioPressable(
-            semanticLabel: label,
-            borderRadius: StudioRadius.control,
-            onTap: onTap,
-            child: SizedBox(
-              height: 52,
-              child: Row(
-                children: [
-                  const SizedBox(width: 14),
-                  Container(
-                    width: 32,
-                    height: 32,
-                    decoration: BoxDecoration(
-                      color: destructive
-                          ? StudioColors.error.withValues(alpha: 0.12)
-                          : primary
-                              ? StudioColors.blueSoft
-                              : StudioColors.elevated,
-                      borderRadius: BorderRadius.circular(9),
-                    ),
-                    child: Icon(icon, size: 17, color: tint),
-                  ),
-                  const SizedBox(width: 12),
-                  Expanded(
-                    child: Text(
-                      label,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                        fontSize: 14,
-                        fontWeight: FontWeight.w600,
-                        color: destructive
-                            ? StudioColors.error
-                            : StudioColors.textPrimary,
-                      ),
-                    ),
-                  ),
-                  const SizedBox(width: 12),
-                ],
-              ),
-            ),
-          );
-        }
-
-        return SafeArea(
-          top: false,
-          child: ConstrainedBox(
-            // Short phones, split-screen and landscape tablets all fit: the
-            // sheet scrolls instead of overflowing (no overlap stripe banner).
-            constraints: BoxConstraints(
-              maxHeight: MediaQuery.sizeOf(ctx).height * 0.92,
-            ),
-            child: Container(
-              decoration: const BoxDecoration(
-                color: StudioColors.surface,
-                borderRadius: BorderRadius.vertical(
-                  top: Radius.circular(StudioRadius.sheet),
-                ),
-              ),
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  const StudioSheetHandle(
-                    margin: EdgeInsets.only(top: 10, bottom: 2),
-                  ),
-                  Padding(
-                    padding: const EdgeInsets.fromLTRB(16, 2, 6, 8),
-                    child: Row(
-                      children: [
-                        Expanded(
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              Text(
-                                project.name,
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: const TextStyle(
-                                  fontSize: 16,
-                                  fontWeight: FontWeight.w700,
-                                  color: StudioColors.textPrimary,
-                                  letterSpacing: -0.2,
-                                ),
-                              ),
-                              const SizedBox(height: 2),
-                              Text(
-                                '${project.width} × ${project.height}  ·  '
-                                '${project.fps.toStringAsFixed(project.fps % 1 == 0 ? 0 : 2)} fps',
-                                style: const TextStyle(
-                                  fontSize: 11.5,
-                                  color: StudioColors.textSecondary,
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
-                        IconButton(
-                          tooltip: 'Close',
-                          onPressed: close,
-                          icon: const Icon(Icons.close_rounded, size: 20),
-                        ),
-                      ],
-                    ),
-                  ),
-                  const Divider(height: 1, color: StudioColors.hairline),
-                  Flexible(
-                    child: ListView(
-                      shrinkWrap: true,
-                      padding: const EdgeInsets.symmetric(vertical: 4),
-                      children: [
-                        action(
-                          icon: Icons.edit_outlined,
-                          label: 'Open project',
-                          primary: true,
-                          onTap: () {
-                            close();
-                            unawaited(_openProject(project));
-                          },
-                        ),
-                        action(
-                          icon: Icons.play_circle_outline_rounded,
-                          label: 'Play preview',
-                          onTap: () {
-                            close();
-                            unawaited(showProjectPreview(context, project));
-                          },
-                        ),
-                        action(
-                          icon: Icons.content_copy_rounded,
-                          label: 'Duplicate project',
-                          onTap: () {
-                            close();
-                            unawaited(
-                              ref
-                                  .read(projectProvider.notifier)
-                                  .duplicateProject(project.id)
-                                  .then((_) {
-                                if (!context.mounted) return;
-                                ScaffoldMessenger.of(context).showSnackBar(
-                                  SnackBar(
-                                    content:
-                                        Text('"${project.name}" duplicated.'),
-                                  ),
-                                );
-                              }).catchError((Object e) {
-                                if (!context.mounted) return;
-                                ScaffoldMessenger.of(context).showSnackBar(
-                                  SnackBar(
-                                      content: Text('Duplicate failed: $e')),
-                                );
-                              }),
-                            );
-                          },
-                        ),
-                        action(
-                          icon: Icons.ios_share_rounded,
-                          label: 'Share project backup',
-                          onTap: () {
-                            close();
-                            unawaited(_shareProjectBackup(context, project));
-                          },
-                        ),
-                        const Divider(height: 10, color: StudioColors.hairline),
-                        action(
-                          icon: Icons.delete_outline_rounded,
-                          label: 'Delete project',
-                          destructive: true,
-                          onTap: () {
-                            close();
-                            _showDeleteConfirmation(context, project);
-                          },
-                        ),
-                      ],
-                    ),
-                  ),
-                ],
-              ),
-            ),
-          ),
-        );
-      },
+  Future<void> _showProjectActionsAsync(
+    BuildContext context,
+    ProjectModel project,
+  ) async {
+    final choice = await showStudioActions(
+      context,
+      title: project.name,
+      subtitle: '${project.width} × ${project.height}  ·  '
+          '${project.fps.toStringAsFixed(project.fps % 1 == 0 ? 0 : 2)} fps',
+      actions: const [
+        StudioAction(
+          value: 'open',
+          label: 'Open project',
+          icon: Icons.edit_outlined,
+          primary: true,
+        ),
+        StudioAction(
+          value: 'preview',
+          label: 'Play preview',
+          icon: Icons.play_circle_outline_rounded,
+        ),
+        StudioAction(
+          value: 'duplicate',
+          label: 'Duplicate project',
+          icon: Icons.content_copy_rounded,
+        ),
+        StudioAction(
+          value: 'share',
+          label: 'Share project backup',
+          icon: Icons.ios_share_rounded,
+        ),
+        StudioAction(
+          value: 'delete',
+          label: 'Delete project',
+          icon: Icons.delete_outline_rounded,
+          destructive: true,
+        ),
+      ],
     );
+    if (!mounted || !context.mounted) return;
+    if (choice == 'open') {
+      unawaited(_openProject(project));
+    } else if (choice == 'preview') {
+      unawaited(showProjectPreview(context, project));
+    } else if (choice == 'duplicate') {
+      try {
+        await ref.read(projectProvider.notifier).duplicateProject(project.id);
+        if (!context.mounted) return;
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('"${project.name}" duplicated.')),
+        );
+      } catch (error) {
+        if (!context.mounted) return;
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Duplicate failed: $error')),
+        );
+      }
+    } else if (choice == 'share') {
+      unawaited(_shareProjectBackup(context, project));
+    } else if (choice == 'delete') {
+      _showDeleteConfirmation(context, project);
+    }
   }
 
   Future<void> _shareProjectBackup(
@@ -1042,7 +1019,9 @@ class _ProjectCard extends StatelessWidget {
                 AspectRatio(
                   aspectRatio: 16 / 9,
                   child: ClipRRect(
-                    borderRadius: BorderRadius.circular(StudioRadius.card),
+                    // Thumbnail-only crop: the project canvas and exported
+                    // media are untouched.
+                    borderRadius: BorderRadius.circular(12),
                     child: ColoredBox(
                       color: StudioColors.elevated,
                       child: ProjectCover(
@@ -1119,24 +1098,27 @@ class _ProjectCard extends StatelessWidget {
             ),
             // ─ Info section — name + last modified ─
             Padding(
-              padding: const EdgeInsets.fromLTRB(10, 8, 4, 8),
+              padding: const EdgeInsets.fromLTRB(4, 5, 4, 0),
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 mainAxisSize: MainAxisSize.min,
                 children: [
                   Text(
                     project.name,
-                    style: context.textTheme.titleSmall?.copyWith(
+                    style: const TextStyle(
+                      fontSize: 14,
                       fontWeight: FontWeight.w600,
+                      color: StudioColors.textPrimary,
                     ),
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                   ),
-                  const SizedBox(height: 3),
+                  const SizedBox(height: 1),
                   Text(
                     'Edited ${_formatDate(project.updatedAt)}',
-                    style: context.textTheme.labelSmall?.copyWith(
-                      color: AppTheme.textSecondary,
+                    style: const TextStyle(
+                      fontSize: 12,
+                      color: StudioColors.textSecondary,
                     ),
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
@@ -1164,94 +1146,88 @@ class _ProjectCard extends StatelessWidget {
   }
 }
 
-// ─── Template Data + Card ────────────────────────────────────────
-class _TemplateData {
-  const _TemplateData({
-    required this.name,
-    required this.icon,
-    required this.aspectRatio,
-    required this.dimensions,
-    required this.width,
-    required this.height,
-    required this.gradient,
-    required this.color,
+// ─── Compact list row ───────────────────────────────────────────
+class _ProjectListTile extends StatelessWidget {
+  const _ProjectListTile({
+    required this.project,
+    required this.onTap,
+    required this.onMore,
   });
-  final String name;
-  final String icon;
-  final String aspectRatio;
-  final String dimensions;
-  final int width;
-  final int height;
-  final Gradient gradient;
-  final Color color;
-}
-
-class _TemplateCard extends StatelessWidget {
-  const _TemplateCard({required this.data, required this.onTap});
-  final _TemplateData data;
+  final ProjectModel project;
   final VoidCallback onTap;
+  final VoidCallback onMore;
 
   @override
   Widget build(BuildContext context) {
-    return Container(
-      decoration: BoxDecoration(
-        color: AppTheme.cardColor,
-        borderRadius: BorderRadius.circular(AppTheme.radiusLarge),
-        border: Border.all(color: AppTheme.border, width: 1),
-      ),
-      child: Material(
-        color: Colors.transparent,
-        child: InkWell(
-          onTap: onTap,
-          borderRadius: BorderRadius.circular(AppTheme.radiusLarge),
-          child: Padding(
-            padding: const EdgeInsets.all(14),
-            child: Column(
-              mainAxisAlignment: MainAxisAlignment.center,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                // Solid tinted icon container — no gradient
-                Container(
-                  width: 48,
+    return Material(
+      color: StudioColors.surface,
+      borderRadius: BorderRadius.circular(12),
+      child: InkWell(
+        onTap: onTap,
+        borderRadius: BorderRadius.circular(12),
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(8, 8, 0, 8),
+          child: Row(
+            children: [
+              ClipRRect(
+                borderRadius: BorderRadius.circular(8),
+                child: SizedBox(
+                  width: 84,
                   height: 48,
-                  decoration: BoxDecoration(
-                    color: data.color.withValues(alpha: 0.15),
-                    borderRadius: BorderRadius.circular(AppTheme.radiusMedium),
-                  ),
-                  alignment: Alignment.center,
-                  child: AppIcon(data.icon, size: 22, color: data.color),
+                  child: ProjectCover(project: project, fit: BoxFit.cover),
                 ),
-                const SizedBox(height: 12),
-                Text(
-                  data.name,
-                  style: context.textTheme.titleSmall?.copyWith(
-                    fontWeight: FontWeight.w600,
-                  ),
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      project.name,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        fontSize: 14,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      '${_formatDuration(project.durationMs)}  ·  Edited ${_formatDate(project.updatedAt)}',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        fontSize: 12,
+                        color: StudioColors.textSecondary,
+                      ),
+                    ),
+                  ],
                 ),
-                const SizedBox(height: 3),
-                Text(
-                  data.aspectRatio,
-                  style: context.textTheme.labelSmall?.copyWith(
-                    color: AppTheme.textSecondary,
-                    fontWeight: FontWeight.w600,
-                  ),
-                ),
-                const SizedBox(height: 2),
-                Text(
-                  data.dimensions,
-                  style: context.textTheme.labelSmall?.copyWith(
-                    color: AppTheme.textDisabled,
-                  ),
-                ),
-              ],
-            ),
+              ),
+              IconButton(
+                tooltip: 'Project actions',
+                onPressed: onMore,
+                icon: const Icon(Icons.more_horiz, size: 20),
+              ),
+            ],
           ),
         ),
       ),
     );
   }
+}
+
+String _formatDuration(int durationMs) {
+  if (durationMs <= 0) return '0:00';
+  final duration = Duration(milliseconds: durationMs);
+  final minutes = duration.inMinutes;
+  final seconds = duration.inSeconds.remainder(60);
+  return '$minutes:${seconds.toString().padLeft(2, '0')}';
+}
+
+String _formatDate(int timestamp) {
+  final date = DateTime.fromMillisecondsSinceEpoch(timestamp);
+  return '${date.day}/${date.month}/${date.year}';
 }
 
 // ─── Reusable Gradient Button ────────────────────────────────────
@@ -1371,40 +1347,42 @@ class _CreateProjectDialogState extends State<_CreateProjectDialog> {
 
   @override
   Widget build(BuildContext context) {
-    return AlertDialog(
-      scrollable: true,
-      insetPadding: const EdgeInsets.symmetric(horizontal: 20, vertical: 24),
-      contentPadding: const EdgeInsets.fromLTRB(16, 8, 16, 8),
-      actionsPadding: const EdgeInsets.fromLTRB(16, 4, 16, 16),
-      backgroundColor: AppTheme.cardColor,
-      shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(AppTheme.radiusLarge),
-      ),
-      title: Row(
-        children: [
-          DecoratedBox(
-            decoration: BoxDecoration(
-              color: AppTheme.primary.withValues(alpha: 0.16),
-              borderRadius: BorderRadius.circular(AppTheme.radiusMedium),
-            ),
-            child: const SizedBox(
-              width: 40,
-              height: 40,
-              child: Icon(
-                Icons.movie_creation_outlined,
-                color: AppTheme.primaryLight,
-                size: 21,
-              ),
-            ),
-          ),
-          const SizedBox(width: 12),
-          const Expanded(child: Text('New Project')),
-        ],
-      ),
-      content: Column(
+    // Rendered inside a rounded modal sheet, so this is a plain scrollable
+    // column rather than a nested AlertDialog.
+    return SingleChildScrollView(
+      padding: const EdgeInsets.fromLTRB(20, 0, 20, 12),
+      child: Column(
         mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
+          Row(
+            children: [
+              DecoratedBox(
+                decoration: BoxDecoration(
+                  color: AppTheme.primary.withValues(alpha: 0.16),
+                  borderRadius: BorderRadius.circular(AppTheme.radiusMedium),
+                ),
+                child: const SizedBox(
+                  width: 40,
+                  height: 40,
+                  child: Icon(
+                    Icons.movie_creation_outlined,
+                    color: AppTheme.primaryLight,
+                    size: 21,
+                  ),
+                ),
+              ),
+              const SizedBox(width: 12),
+              const Expanded(
+                child: Text(
+                  'New Project',
+                  style:
+                      TextStyle(fontSize: 18, fontWeight: FontWeight.w700),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 16),
           _sectionLabel(context, 'Project name'),
           const SizedBox(height: 8),
           TextField(
@@ -1426,20 +1404,18 @@ class _CreateProjectDialogState extends State<_CreateProjectDialog> {
           const SizedBox(height: 18),
           _sectionLabel(context, 'Canvas'),
           const SizedBox(height: 8),
-          SegmentedButton<_CanvasPreset>(
-            showSelectedIcon: false,
-            segments: const [
-              ButtonSegment(
-                value: _CanvasPreset.landscape,
-                label: Text('16:9'),
-              ),
-              ButtonSegment(value: _CanvasPreset.portrait, label: Text('9:16')),
-              ButtonSegment(value: _CanvasPreset.square, label: Text('1:1')),
+          Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            children: [
+              for (final preset in _CanvasPreset.values)
+                ChoiceChip(
+                  label: Text(preset.label),
+                  selected: _selectedCanvas == preset,
+                  onSelected: (_) =>
+                      setState(() => _selectedCanvas = preset),
+                ),
             ],
-            selected: {_selectedCanvas},
-            onSelectionChanged: (selection) => setState(
-              () => _selectedCanvas = selection.first,
-            ),
           ),
           const SizedBox(height: 18),
           _sectionLabel(context, 'Resolution'),
@@ -1499,23 +1475,29 @@ class _CreateProjectDialogState extends State<_CreateProjectDialog> {
               ),
             ),
           ],
+          const SizedBox(height: 16),
+          Row(
+            mainAxisAlignment: MainAxisAlignment.end,
+            children: [
+              TextButton(
+                onPressed: _isCreating ? null : () => Navigator.pop(context),
+                child: const Text('Cancel'),
+              ),
+              const SizedBox(width: 8),
+              _GradientButton(
+                icon: AppIcons.plus,
+                label: _isCreating ? 'Creating...' : 'Create',
+                gradient: AppTheme.primaryGradient,
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+                onPressed: _submit,
+                isLoading: _isCreating,
+                enabled: !_isCreating,
+              ),
+            ],
+          ),
         ],
       ),
-      actions: [
-        TextButton(
-          onPressed: _isCreating ? null : () => Navigator.pop(context),
-          child: const Text('Cancel'),
-        ),
-        _GradientButton(
-          icon: AppIcons.plus,
-          label: _isCreating ? 'Creating...' : 'Create',
-          gradient: AppTheme.primaryGradient,
-          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
-          onPressed: _submit,
-          isLoading: _isCreating,
-          enabled: !_isCreating,
-        ),
-      ],
     );
   }
 
@@ -1524,19 +1506,24 @@ class _CreateProjectDialogState extends State<_CreateProjectDialog> {
 
   ({int width, int height}) get _dimensions {
     final resolution = _selectedResolutionOption;
+    final long = resolution.width > resolution.height
+        ? resolution.width
+        : resolution.height;
+    final short = resolution.width > resolution.height
+        ? resolution.height
+        : resolution.width;
     return switch (_selectedCanvas) {
-      _CanvasPreset.landscape => (
-          width: resolution.width,
-          height: resolution.height
+      _CanvasPreset.landscape => (width: long, height: short),
+      _CanvasPreset.portrait => (width: short, height: long),
+      _CanvasPreset.portrait45 => (
+          width: (short * 4 / 5).round(),
+          height: long
         ),
-      _CanvasPreset.portrait => (
-          width: resolution.height,
-          height: resolution.width
+      _CanvasPreset.classic43 => (
+          width: long,
+          height: (long * 3 / 4).round()
         ),
-      _CanvasPreset.square => (
-          width: resolution.height,
-          height: resolution.height
-        ),
+      _CanvasPreset.square => (width: short, height: short),
     };
   }
 
@@ -1572,7 +1559,16 @@ class _CreateProjectDialogState extends State<_CreateProjectDialog> {
   }
 }
 
-enum _CanvasPreset { landscape, portrait, square }
+enum _CanvasPreset {
+  landscape('16:9'),
+  portrait('9:16'),
+  portrait45('4:5'),
+  classic43('4:3'),
+  square('1:1');
+
+  const _CanvasPreset(this.label);
+  final String label;
+}
 
 class _ResolutionOption {
   const _ResolutionOption(this.label, this.width, this.height);

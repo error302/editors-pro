@@ -65,6 +65,14 @@ Unverified device claims are marked as such.
 - **Next** Run a 30 fps clip with `dumpsys gfxinfo` and count decoded frames in
   `logcat`; compare against the 66 ms-cap baseline.
 
+### K-05b · Keyboard covers the effects grid in the tools dock
+
+- **Impact** Focusing the effect search field opens the IME over the effect
+  tiles on phones; the list is only reachable after dismissing the keyboard.
+- **Where** `effect_catalog.dart` search field inside the editor dock.
+- **Next** Inset the dock by `MediaQuery.viewInsets.bottom` (or unfocus on
+  submit/scroll) and add a widget test at a phone size with a simulated IME.
+
 ### K-06 · Audio meters are new and not device-checked
 
 - **Impact** Real native meters now drive the bridge, but visual behavior during

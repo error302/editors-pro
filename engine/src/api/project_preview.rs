@@ -249,9 +249,36 @@ fn render_job(id: &str, request: &PreviewRequest) -> Result<(), String> {
         return Ok(());
     }
 
-    let frame = engine
-        .get_frame(cover_time)
-        .map_err(|error| error.to_string())?;
+    // A cover at the first clip's start can be black (fade-in, black lead-in,
+    // or a gap). Try the preferred time first, then spread across the
+    // timeline, and keep the brightest frame. Bounded so a long project does
+    // not pay for many decodes.
+    let mut candidates = vec![cover_time];
+    for fraction in [0.25_f64, 0.5, 0.75, 0.1] {
+        let at = (f64::from(duration as u32) * fraction) as u64;
+        if !candidates.contains(&at) {
+            candidates.push(at.min(duration.saturating_sub(1)));
+        }
+    }
+    let mut best: Option<(u64, crate::decoder::FrameData, f64)> = None;
+    for time in candidates.into_iter().take(4) {
+        let Ok(candidate) = engine.get_frame(time) else {
+            continue;
+        };
+        let luminance = mean_luminance(&candidate);
+        if best.as_ref().is_none_or(|(_, _, current)| luminance > *current) {
+            best = Some((time, candidate, luminance));
+        }
+        // A clearly visible frame is good enough; stop decoding.
+        if luminance >= 24.0 {
+            break;
+        }
+    }
+    let frame = best.map(|(_, frame, _)| frame).unwrap_or_else(|| {
+        engine
+            .get_frame(cover_time)
+            .expect("cover frame was decoded above")
+    });
     let frame = engine.renderer.resize_frame(&frame, width, height);
     ensure_parent(&request.cover_path)?;
     image::save_buffer_with_format(
@@ -288,6 +315,28 @@ fn render_job(id: &str, request: &PreviewRequest) -> Result<(), String> {
         update(id, |status| status.video_ready = true);
     }
     Ok(())
+}
+
+/// Average luma (0–255) sampled sparsely; used only to reject black covers.
+fn mean_luminance(frame: &crate::decoder::FrameData) -> f64 {
+    let pixels = frame.data.chunks_exact(4);
+    let mut sum = 0.0;
+    let mut count = 0u64;
+    for (index, pixel) in pixels.enumerate() {
+        // Sample every 16th pixel: enough signal for a black-frame check.
+        if index % 16 != 0 {
+            continue;
+        }
+        sum += 0.2126 * f64::from(pixel[0])
+            + 0.7152 * f64::from(pixel[1])
+            + 0.0722 * f64::from(pixel[2]);
+        count += 1;
+    }
+    if count == 0 {
+        0.0
+    } else {
+        sum / count as f64
+    }
 }
 
 fn ensure_parent(path: &str) -> Result<(), String> {

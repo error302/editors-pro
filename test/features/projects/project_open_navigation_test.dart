@@ -53,7 +53,7 @@ void main() {
       child: MaterialApp.router(routerConfig: router),
     ));
     await tester.pumpAndSettle();
-    await tester.tap(find.text('Export interrupted'));
+    await tester.tap(find.text('Review'));
     await tester.pump();
     expect(find.byType(ProjectHomeScreen), findsOneWidget);
     notifier.opened.complete(true);

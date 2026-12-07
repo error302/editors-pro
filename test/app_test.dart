@@ -203,12 +203,14 @@ void main() {
       expect(materialApp.debugShowCheckedModeBanner, isFalse);
     });
 
-    testWidgets('home screen shows Projects and Canvas presets tabs',
+    testWidgets('home screen shows the Studio library and bottom navigation',
         (tester) async {
       await pumpApp(tester);
 
-      expect(find.text('Projects'), findsOneWidget);
-      expect(find.text('Canvas presets'), findsOneWidget);
+      expect(find.text('Your Projects'), findsOneWidget);
+      expect(find.text('Studio'), findsOneWidget);
+      expect(find.text('Exports'), findsOneWidget);
+      expect(find.text('Settings'), findsWidgets);
     });
 
     testWidgets('home screen shows empty state when no projects',
@@ -238,7 +240,9 @@ void main() {
       await tester.tap(find.text('New Project'));
       loading.complete(null);
       await tester.pumpAndSettle();
-      expect(find.byType(AlertDialog), findsOneWidget);
+      // The create flow is a rounded modal sheet now, not an AlertDialog.
+      expect(find.byType(BottomSheet), findsOneWidget);
+      expect(find.text('Create'), findsOneWidget);
     });
 
     testWidgets('Android Back returns from Settings to projects', (tester) async {
@@ -247,7 +251,7 @@ void main() {
       await tester.pumpAndSettle();
       await tester.binding.handlePopRoute();
       await tester.pumpAndSettle();
-      expect(find.text('New Project'), findsOneWidget);
+      expect(find.text('New video'), findsOneWidget);
     });
 
     testWidgets('new project uses saved resolution and 120 fps defaults',

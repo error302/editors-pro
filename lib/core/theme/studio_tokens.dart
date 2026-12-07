@@ -73,8 +73,6 @@ class StudioMotion {
   static const Duration instant = Duration(milliseconds: 90);
   static const Duration fast = Duration(milliseconds: 160);
   static const Duration normal = Duration(milliseconds: 220);
-  static const Duration sheet = Duration(milliseconds: 300);
-  static const Duration toast = Duration(milliseconds: 1800);
 
   /// Snappy timing — fast out of the gate, settled landing.
   static const Curve snappy = Cubic(0.2, 0.9, 0.1, 1);
@@ -82,18 +80,12 @@ class StudioMotion {
   /// Slow in & slow out — symmetric ease for larger movements.
   static const Curve standard = Cubic(0.32, 0.72, 0, 1);
 
-  /// Anticipation — a small wind-up before the movement.
-  static const Curve anticipate = Cubic(0.62, -0.22, 0.30, 1.12);
-
   /// Overshoot for press release / sheet spring.
   static const Curve spring = Cubic(0.18, 1.32, 0.4, 1);
 
   /// Honour the platform's reduced-motion setting.
   static bool reduced(BuildContext context) =>
       MediaQuery.maybeDisableAnimationsOf(context) ?? false;
-
-  static Duration scale(BuildContext context, Duration d) =>
-      reduced(context) ? Duration.zero : d;
 }
 
 /// Shared text styles that keep timecode and numeric fields on tabular

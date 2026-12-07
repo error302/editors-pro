@@ -71,8 +71,10 @@ class ProjectPreviewService {
             documentsDirectory ?? getApplicationDocumentsDirectory,
         _cacheDirectory = cacheDirectory ?? getApplicationCacheDirectory;
 
-  // Regenerate covers/previews produced before frame-accurate seeking.
-  static const rendererVersion = 'saved-timeline-v4-accurate-seek-480p-12fps-10sec';
+  // Regenerate covers/previews from older renderers. v5 picks a non-black
+  // cover frame, so covers cached as black are rebuilt automatically.
+  static const rendererVersion =
+      'saved-timeline-v5-luma-cover-480p-12fps-10sec';
   final ProjectPreviewBackend _backend;
   final Future<Directory> Function() _documentsDirectory;
   final Future<Directory> Function() _cacheDirectory;

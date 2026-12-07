@@ -1186,6 +1186,9 @@ class _EffectCatalogState extends ConsumerState<EffectCatalog> {
             Expanded(
               child: ListView.separated(
                 scrollDirection: Axis.horizontal,
+                // Leave a gap so the last chip is not flush against the
+                // category menu button.
+                padding: const EdgeInsets.only(right: 6),
                 itemCount: _kEffectCategories.length + 1,
                 separatorBuilder: (_, __) => const SizedBox(width: 6),
                 itemBuilder: (context, index) {
@@ -1229,16 +1232,22 @@ class _EffectCatalogState extends ConsumerState<EffectCatalog> {
                 },
               ),
             ),
-            PopupMenuButton<String>(
-              tooltip: 'All categories',
-              initialValue: _category,
-              onSelected: (value) => setState(() => _category = value),
-              itemBuilder: (_) => [
-                for (final category in ['All', ..._kEffectCategories])
-                  PopupMenuItem(value: category, child: Text(category)),
-              ],
-              icon: const Icon(Icons.segment, size: 18),
-              padding: EdgeInsets.zero,
+            SizedBox(
+              width: 32,
+              height: 32,
+              // A `child` (not `icon`) avoids PopupMenuButton's 48 px IconButton
+              // minimum, which used to clip the icon inside this 32 px row.
+              child: PopupMenuButton<String>(
+                tooltip: 'All categories',
+                initialValue: _category,
+                onSelected: (value) => setState(() => _category = value),
+                itemBuilder: (_) => [
+                  for (final category in ['All', ..._kEffectCategories])
+                    PopupMenuItem(value: category, child: Text(category)),
+                ],
+                child: const Icon(Icons.segment, size: 18),
+                padding: EdgeInsets.zero,
+              ),
             ),
           ],
         ),
