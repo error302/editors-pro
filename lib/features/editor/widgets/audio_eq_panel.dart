@@ -5,6 +5,11 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../core/extensions/context_extensions.dart';
 import '../../../core/theme/app_theme.dart';
+import '../audio/biquad_response.dart';
+
+/// Sample rate used only to draw the EQ response graph. The engine applies the
+/// same coefficients at the media's rate.
+const double _graphSampleRate = 48000;
 
 // ─── EQ Band Model ────────────────────────────────────────────────────
 
@@ -811,19 +816,16 @@ class _EqCurvePainter extends CustomPainter {
     }
   }
 
-  /// Simplified parametric EQ band response at a given frequency.
-  /// Uses a second-order peak/dip filter approximation.
+  /// Exact RBJ peaking-filter response at [freq], matching the engine's EQ
+  /// DSP (see biquad_response.dart) rather than a bell approximation.
   double _bandResponse(double freq, EqBand band) {
     if (band.gain.abs() < 0.01) return 0.0;
-    final ratio = freq / band.frequency;
-    final q = band.q;
-    // RBJ peak EQ approximation
-    final a = math.pow(10.0, band.gain / 40.0);
-    // Simplified: use a bell shape
-    final x = (ratio - 1.0 / ratio) * q;
-    final denom = 1.0 + x * x;
-    final response = (a * a - 1.0) / denom + 1.0;
-    return 20.0 * math.log(response) / math.ln10;
+    return BiquadCoefficients.peaking(
+      band.frequency,
+      _graphSampleRate,
+      band.gain,
+      band.q,
+    ).magnitudeDbAt(freq, _graphSampleRate);
   }
 
   @override
