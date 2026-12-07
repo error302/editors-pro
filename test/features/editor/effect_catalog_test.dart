@@ -409,6 +409,20 @@ void main() {
     expect(find.text('My warm evening'), findsNothing);
   });
 
+  testWidgets('adding an effect records it in recently used', (tester) async {
+    await pump(tester);
+    await tester.tap(find.text('Visual FX'));
+    await tester.pumpAndSettle();
+    await tester.ensureVisible(find.byKey(const ValueKey('fx-Hue')));
+    await tester.tap(find.descendant(
+        of: find.byKey(const ValueKey('fx-Hue')),
+        matching: find.byTooltip('Add Hue')));
+    await tester.pumpAndSettle();
+
+    final prefs = await SharedPreferences.getInstance();
+    expect(prefs.getStringList('effects.recents.v1'), contains('Hue'));
+  });
+
   testWidgets('unavailable engine offers retry without fake presets',
       (tester) async {
     final notifier = await pump(tester, unavailable: true);

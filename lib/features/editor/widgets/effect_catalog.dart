@@ -12,6 +12,7 @@ import '../../../core/widgets/studio_motion.dart';
 import '../../../data/models/project_model.dart';
 import '../../../src/rust/api/bridge_api.dart';
 import '../../../src/rust/api/effect_thumbnails.dart';
+import '../../onboarding/providers/onboarding_provider.dart';
 import '../../projects/providers/project_provider.dart';
 import '../providers/editor_provider.dart';
 
@@ -74,17 +75,45 @@ class _EffectCatalogState extends ConsumerState<EffectCatalog> {
   int _tab = 0;
   int _effectRequest = 0;
 
-  // Session-scoped favourites and recents; persisted favourites are a
-  // follow-up, so nothing here claims to survive a restart.
+  // Favourites and recents persist across launches.
   final Set<String> _favoriteFilterNames = {};
   final Set<String> _favoriteLookIds = {};
   final List<String> _recentFilterNames = [];
 
+  static const _favoritesFiltersKey = 'effects.favorites.filters.v1';
+  static const _favoritesLooksKey = 'effects.favorites.looks.v1';
+  static const _recentsKey = 'effects.recents.v1';
+
   @override
   void initState() {
     super.initState();
+    _loadPreferences();
     _loadCatalog();
     _loadMyLooks();
+  }
+
+  void _loadPreferences() {
+    try {
+      final prefs = ref.read(sharedPreferencesProvider);
+      _favoriteFilterNames
+          .addAll(prefs.getStringList(_favoritesFiltersKey) ?? const []);
+      _favoriteLookIds
+          .addAll(prefs.getStringList(_favoritesLooksKey) ?? const []);
+      _recentFilterNames.addAll(prefs.getStringList(_recentsKey) ?? const []);
+    } catch (_) {
+      // Preferences may not be ready yet; the session still works.
+    }
+  }
+
+  void _persistPreferences() {
+    try {
+      final prefs = ref.read(sharedPreferencesProvider);
+      prefs.setStringList(_favoritesFiltersKey, _favoriteFilterNames.toList());
+      prefs.setStringList(_favoritesLooksKey, _favoriteLookIds.toList());
+      prefs.setStringList(_recentsKey, _recentFilterNames);
+    } catch (_) {
+      // Persisting is best-effort; never block an edit on it.
+    }
   }
 
   @override
@@ -222,6 +251,7 @@ class _EffectCatalogState extends ConsumerState<EffectCatalog> {
       ..remove(name)
       ..insert(0, name);
     if (_recentFilterNames.length > 8) _recentFilterNames.removeLast();
+    _persistPreferences();
   }
 
   Future<void> _addFilter(FilterTypeInfo filter) async {
@@ -767,6 +797,7 @@ class _EffectCatalogState extends ConsumerState<EffectCatalog> {
                     if (!_favoriteLookIds.remove(look.id)) {
                       _favoriteLookIds.add(look.id);
                     }
+                    _persistPreferences();
                   }),
                   onTap: () => _applyLook(
                     look.id,
@@ -809,6 +840,7 @@ class _EffectCatalogState extends ConsumerState<EffectCatalog> {
                     if (!_favoriteFilterNames.remove(filter.name)) {
                       _favoriteFilterNames.add(filter.name);
                     }
+                    _persistPreferences();
                   }),
                   onAdd: () => _addFilter(filter),
                   onTap: () => _addFilter(filter),

@@ -257,6 +257,13 @@ errors/warnings. Device layout check on the S22 is part of this milestone.
 Flutter tests: **504 passed**, 0 analyzer errors/warnings. Live provider calls
 were not made (no owner-approved credentials).
 
+## Session entry — persisted effect favourites and recents
+
+- `EffectCatalog` now loads favourites (filters and looks) and recently-used
+  effects from `SharedPreferences` and writes them back on every toggle/add, so
+  they survive a restart. A new widget test covers the recents write.
+- Flutter tests: **505 passed**, 0 analyzer errors/warnings.
+
 ## Historical evidence carried forward (not re-run this session)
 
 From `docs/ANDROID_EDITOR_AUDIT_2026-11-21.md`; treat as historical until
