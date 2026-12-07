@@ -1595,6 +1595,33 @@ class EditorsProEngineApi {
     );
   }
 
+  /// Render one look or filter over the selected clip, as tile artwork.
+  Future<typed_data.Uint8List> renderEffectPreview({
+    required String clipId,
+    String presetId = '',
+    String effectName = '',
+    double intensity = 1,
+    required BigInt timeMs,
+    int maxWidth = 360,
+  }) async {
+    final result = await _call<dynamic>('render_effect_preview', {
+      'clip_id': clipId,
+      'preset_id': presetId,
+      'effect_name': effectName,
+      'intensity': intensity,
+      'time_ms': timeMs.toString(),
+      'max_width': maxWidth,
+    });
+    if (result is typed_data.Uint8List) return result;
+    if (result is List) {
+      return typed_data.Uint8List.fromList(result.cast<int>());
+    }
+    throw FormatException(
+      'Expected Uint8List or List from render_effect_preview, '
+      'got ${result.runtimeType}',
+    );
+  }
+
   /// Phase C.14: stream frames from `startMs` to `endMs` at the given `fps`.
   ///
   /// Returns a `Stream<BridgeFrame>` that the caller can listen on.

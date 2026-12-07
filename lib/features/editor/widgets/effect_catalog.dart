@@ -1,4 +1,6 @@
+import 'dart:async';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -9,6 +11,7 @@ import '../../../core/theme/studio_tokens.dart';
 import '../../../core/widgets/studio_motion.dart';
 import '../../../data/models/project_model.dart';
 import '../../../src/rust/api/bridge_api.dart';
+import '../../../src/rust/api/effect_thumbnails.dart';
 import '../../projects/providers/project_provider.dart';
 import '../providers/editor_provider.dart';
 
@@ -45,6 +48,10 @@ class EffectCatalog extends ConsumerStatefulWidget {
 
 class _EffectCatalogState extends ConsumerState<EffectCatalog> {
   final _draftValues = <String, double>{};
+  final _thumbnails = <String, Uint8List>{};
+  final _thumbFailures = <String>{};
+  String? _thumbnailClipId;
+  int _thumbnailGeneration = 0;
   List<FilterTypeInfo> _filters = [];
   List<FilterPresetInfo> _looks = [];
   List<EffectInfo> _effects = [];
@@ -105,6 +112,7 @@ class _EffectCatalogState extends ConsumerState<EffectCatalog> {
         _loading = false;
       });
       await _loadEffects();
+      _primeThumbnails();
     } catch (error) {
       if (mounted) {
         setState(() {
@@ -435,6 +443,79 @@ class _EffectCatalogState extends ConsumerState<EffectCatalog> {
   /// Real frame of the selected clip, used as the library tile artwork.
   /// It is the clip's own thumbnail, never a stock image implying that an
   /// effect has been rendered; the true graded frame is the canvas preview.
+  /// Renders the library artwork through the native grade for the selected
+  /// clip. Runs once per clip; each tile updates as its frame arrives and a
+  /// failed grade simply keeps the ungraded fallback.
+  void _primeThumbnails() {
+    final clipId = ref.read(editorProvider).selectedClipId;
+    if (clipId == null) return;
+    if (_thumbnailClipId != clipId) {
+      _thumbnailClipId = clipId;
+      _thumbnails.clear();
+      _thumbFailures.clear();
+    }
+    final generation = ++_thumbnailGeneration;
+    final timeMs = ref.read(editorProvider).currentTimeMs;
+    unawaited(_primeLookThumbnails(clipId, generation, timeMs));
+    unawaited(_primeFilterThumbnails(clipId, generation, timeMs));
+  }
+
+  Future<void> _primeLookThumbnails(
+    String clipId,
+    int generation,
+    int timeMs,
+  ) async {
+    for (final look in _looks) {
+      if (!mounted || generation != _thumbnailGeneration) return;
+      final key = 'look:${look.id}';
+      if (_thumbnails.containsKey(key) || _thumbFailures.contains(key)) {
+        continue;
+      }
+      final bytes = await ref.read(effectThumbnailServiceProvider).thumbnail(
+            clipId: clipId,
+            kind: EffectThumbnailKind.look,
+            gradeId: look.id,
+            timeMs: timeMs,
+          );
+      if (!mounted || generation != _thumbnailGeneration) return;
+      setState(() {
+        if (bytes == null) {
+          _thumbFailures.add(key);
+        } else {
+          _thumbnails[key] = bytes;
+        }
+      });
+    }
+  }
+
+  Future<void> _primeFilterThumbnails(
+    String clipId,
+    int generation,
+    int timeMs,
+  ) async {
+    for (final filter in _filters) {
+      if (!mounted || generation != _thumbnailGeneration) return;
+      final key = 'fx:${filter.name}';
+      if (_thumbnails.containsKey(key) || _thumbFailures.contains(key)) {
+        continue;
+      }
+      final bytes = await ref.read(effectThumbnailServiceProvider).thumbnail(
+            clipId: clipId,
+            kind: EffectThumbnailKind.effect,
+            gradeId: filter.displayName,
+            timeMs: timeMs,
+          );
+      if (!mounted || generation != _thumbnailGeneration) return;
+      setState(() {
+        if (bytes == null) {
+          _thumbFailures.add(key);
+        } else {
+          _thumbnails[key] = bytes;
+        }
+      });
+    }
+  }
+
   String? get _clipThumbnailPath {
     final project = ref.watch(currentProjectProvider);
     final clipId = ref.watch(editorProvider.select((s) => s.selectedClipId));
@@ -468,7 +549,11 @@ class _EffectCatalogState extends ConsumerState<EffectCatalog> {
       _focusedEffectId = null;
       _showCompactLookControls = false;
       _draftValues.clear();
+      _thumbnails.clear();
+      _thumbFailures.clear();
+      _thumbnailClipId = null;
       _loadEffects();
+      _primeThumbnails();
     });
     ref.listen(editorProvider.select((state) => state.renderRevision), (_, __) {
       _loadEffects();
@@ -676,6 +761,7 @@ class _EffectCatalogState extends ConsumerState<EffectCatalog> {
                   icon: Icons.photo_filter_outlined,
                   selected: look.id == _lookId,
                   enabled: enabled,
+                  artwork: _thumbnails['look:${look.id}'],
                   favorite: _favoriteLookIds.contains(look.id),
                   onFavorite: () => setState(() {
                     if (!_favoriteLookIds.remove(look.id)) {
@@ -716,6 +802,7 @@ class _EffectCatalogState extends ConsumerState<EffectCatalog> {
                   caption: filter.category,
                   icon: _effectIcon(filter.icon),
                   enabled: enabled,
+                  artwork: _thumbnails['fx:${filter.name}'],
                   favorite: _favoriteFilterNames.contains(filter.name),
                   addTooltip: 'Add ${filter.displayName}',
                   onFavorite: () => setState(() {
@@ -917,6 +1004,9 @@ class _EffectCatalogState extends ConsumerState<EffectCatalog> {
     required VoidCallback onTap,
     Key? key,
     bool selected = false,
+
+    /// Graded frame rendered by the native pipeline for this exact tile.
+    Uint8List? artwork,
     bool favorite = false,
     VoidCallback? onFavorite,
     VoidCallback? onAdd,
@@ -949,21 +1039,35 @@ class _EffectCatalogState extends ConsumerState<EffectCatalog> {
                       ),
                       borderRadius: BorderRadius.circular(StudioRadius.control),
                     ),
-                    // Real frame of the selected clip. The canvas is the
-                    // authoritative effect preview; this is the source image.
-                    child: thumbnail == null
-                        ? Center(
-                            child: Icon(icon,
-                                size: 24, color: StudioColors.textSecondary),
-                          )
-                        : Image.file(
-                            File(thumbnail),
+                    // The grade the user is browsing, rendered by the same
+                    // native effect definitions that apply it. Without a
+                    // render the tile falls back to the ungraded clip frame,
+                    // never a stand-in image.
+                    child: artwork != null
+                        ? Image.memory(
+                            artwork,
                             fit: BoxFit.cover,
+                            gaplessPlayback: true,
                             errorBuilder: (_, __, ___) => Center(
                               child: Icon(icon,
                                   size: 24, color: StudioColors.textSecondary),
                             ),
-                          ),
+                          )
+                        : thumbnail == null
+                            ? Center(
+                                child: Icon(icon,
+                                    size: 24,
+                                    color: StudioColors.textSecondary),
+                              )
+                            : Image.file(
+                                File(thumbnail),
+                                fit: BoxFit.cover,
+                                errorBuilder: (_, __, ___) => Center(
+                                  child: Icon(icon,
+                                      size: 24,
+                                      color: StudioColors.textSecondary),
+                                ),
+                              ),
                   ),
                 ),
                 Positioned(

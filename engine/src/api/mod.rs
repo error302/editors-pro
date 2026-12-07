@@ -1462,6 +1462,95 @@ impl EditorsProEngine {
         Ok(())
     }
 
+    /// Render a clip frame through a look or a single filter effect without
+    /// touching the project or the undo stack.
+    ///
+    /// The Effects library artwork comes from this same pipeline, so the tile
+    /// a user taps is the grade the canvas will show.
+    pub fn render_effect_preview(
+        &mut self,
+        clip_id: &str,
+        preset_id: &str,
+        effect_name: &str,
+        intensity: f32,
+        time_ms: u64,
+    ) -> Result<crate::decoder::FrameData, String> {
+        let intensity = if intensity.is_finite() {
+            intensity.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        let generated = if !preset_id.is_empty() {
+            crate::effects::filters::FilterPreset::built_in_presets()
+                .into_iter()
+                .find(|p| p.id == preset_id)
+                .ok_or_else(|| format!("Preset {} not found", preset_id))?
+                .to_effects_with_intensity(intensity, true)?
+        } else if !effect_name.is_empty() {
+            let effect = if effect_name.eq_ignore_ascii_case("Chroma Key") {
+                crate::effects::chroma_key::create_chroma_key_effect(
+                    &crate::effects::chroma_key::ChromaKeyConfig::default(),
+                )
+            } else {
+                crate::effects::filters::FilterType::all_filters()
+                    .iter()
+                    .find(|ft| ft.display_name().eq_ignore_ascii_case(effect_name))
+                    .ok_or_else(|| format!("Unknown filter type: {}", effect_name))?
+                    .clone()
+                    .to_effect()
+            };
+            vec![effect]
+        } else {
+            return Err("A look preset or an effect name is required".into());
+        };
+
+        // Swap the clip's effects for the render, then put them back. Nothing
+        // is recorded in the command history, and a failed render still
+        // restores the real effects.
+        let (start_ms, duration_ms, previous) = {
+            let project = self.project.as_mut().ok_or("No project open")?;
+            let clip = project
+                .timeline_mut()
+                .find_clip_mut(clip_id)
+                .ok_or_else(|| format!("Clip {} not found", clip_id))?;
+            let previous = clip.effects.clone();
+            let mut effects: Vec<_> = if preset_id.is_empty() {
+                previous.iter().cloned().collect()
+            } else {
+                previous
+                    .iter()
+                    .filter(|effect| !crate::effects::filters::is_look_effect(effect))
+                    .cloned()
+                    .collect()
+            };
+            let insertion = previous
+                .iter()
+                .position(crate::effects::filters::is_look_effect)
+                .unwrap_or(effects.len())
+                .min(effects.len());
+            effects.splice(insertion..insertion, generated.into_iter());
+            for (index, effect) in effects.iter_mut().enumerate() {
+                effect.order = index as u32;
+            }
+            clip.effects = effects;
+            (clip.start_ms, clip.duration_ms, previous)
+        };
+
+        let sample_time = time_ms.clamp(
+            start_ms,
+            start_ms.saturating_add(duration_ms.saturating_sub(1)),
+        );
+        let rendered = self.get_frame(sample_time);
+
+        if let Some(project) = self.project.as_mut() {
+            if let Some(clip) = project.timeline_mut().find_clip_mut(clip_id) {
+                clip.effects = previous;
+            }
+        }
+
+        rendered.map_err(|error| format!("{}", error))
+    }
+
     /// Add a rendered transition between adjacent clips on one video track.
     pub fn add_transition(
         &mut self,

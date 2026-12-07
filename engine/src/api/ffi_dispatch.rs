@@ -577,6 +577,35 @@ fn dispatch_method(
             let time_ms = parse_u64(args, "time_ms");
             to_json_string(api.get_frame(time_ms))
         }
+        "render_effect_preview" => {
+            let clip_id = args
+                .get("clip_id")
+                .and_then(|value| value.as_str())
+                .unwrap_or_default()
+                .to_owned();
+            let preset_id = args
+                .get("preset_id")
+                .and_then(|value| value.as_str())
+                .unwrap_or_default()
+                .to_owned();
+            let effect_name = args
+                .get("effect_name")
+                .and_then(|value| value.as_str())
+                .unwrap_or_default()
+                .to_owned();
+            let intensity = args
+                .get("intensity")
+                .and_then(|value| value.as_f64())
+                .unwrap_or(1.0) as f32;
+            let time_ms = parse_u64(args, "time_ms");
+            let max_width = args
+                .get("max_width")
+                .and_then(|value| value.as_u64())
+                .unwrap_or(320) as u32;
+            to_json_string(api.render_effect_preview(
+                clip_id, preset_id, effect_name, intensity, time_ms, max_width,
+            ))
+        }
         "get_frame_preview" => {
             let time_ms = parse_u64(args, "time_ms");
             let max_width = args

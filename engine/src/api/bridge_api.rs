@@ -546,6 +546,33 @@ impl EditorsProEngineApi {
         })
     }
 
+    /// Graded thumbnail for one library tile.
+    ///
+    /// Renders the selected clip through `preset_id` (a look) or
+    /// `effect_name` (a single filter adjustment), downscaled and JPEG
+    /// encoded. The clip is only used as the source image; the project's
+    /// effects and undo history are left untouched.
+    pub fn render_effect_preview(
+        &self,
+        clip_id: String,
+        preset_id: String,
+        effect_name: String,
+        intensity: f32,
+        time_ms: u64,
+        max_width: u32,
+    ) -> Result<Vec<u8>, String> {
+        self.with_engine_recovery(|engine| {
+            let frame = engine.render_effect_preview(
+                &clip_id,
+                &preset_id,
+                &effect_name,
+                intensity,
+                time_ms,
+            )?;
+            encode_preview_jpeg(&frame.data, frame.width, frame.height, max_width)
+        })
+    }
+
     /// Phase C.14: stream frames from `start_ms` to `end_ms` at the given
     /// `fps` via a `StreamSink<BridgeFrame>`.
     ///
@@ -1880,14 +1907,16 @@ fn encode_preview_jpeg(
         resized
     };
 
-    let mut jpeg = Vec::with_capacity(pixels.len() / 8);
+    // JPEG has no alpha channel: hand the encoder interleaved RGB.
+    let samples = out_width as usize * out_height as usize;
+    let mut rgb = Vec::with_capacity(samples * 3);
+    for pixel in pixels.chunks_exact(4) {
+        rgb.extend_from_slice(&pixel[..3]);
+    }
+
+    let mut jpeg = Vec::with_capacity(rgb.len() / 8);
     image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 82)
-        .write_image(
-            &pixels,
-            out_width,
-            out_height,
-            image::ExtendedColorType::Rgba8,
-        )
+        .write_image(&rgb, out_width, out_height, image::ExtendedColorType::Rgb8)
         .map_err(|e| format!("JPEG encoding failed: {}", e))?;
     Ok(jpeg)
 }

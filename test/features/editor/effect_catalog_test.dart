@@ -4,11 +4,39 @@ import 'package:editors_pro/features/projects/providers/project_provider.dart';
 import 'package:editors_pro/features/editor/providers/editor_provider.dart';
 import 'package:editors_pro/features/editor/widgets/effect_catalog.dart';
 import 'package:editors_pro/src/rust/api/bridge_api.dart';
+import 'package:editors_pro/src/rust/api/effect_thumbnails.dart';
 import 'package:editors_pro/features/onboarding/providers/onboarding_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'dart:convert';
+import 'dart:typed_data';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+
+/// 1x1 transparent PNG used as rendered tile artwork in the widget tests.
+const _onePixelPng =
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmM'
+    'IQAAAABJRU5ErkJggg==';
+
+class _FakeThumbnails extends EffectThumbnailService {
+  _FakeThumbnails(this.bytes);
+
+  final Uint8List? bytes;
+  final List<String> requested = [];
+
+  @override
+  Future<Uint8List?> thumbnail({
+    required String clipId,
+    required EffectThumbnailKind kind,
+    required String gradeId,
+    double intensity = 1,
+    required int timeMs,
+  }) async {
+    requested.add('${kind.name}:$gradeId');
+    return bytes;
+  }
+}
 
 class _CatalogNotifier extends EditorNotifier {
   _CatalogNotifier(super.ref) {
@@ -140,7 +168,8 @@ void main() {
       TrackType trackType = TrackType.video,
       bool initialLook = false,
       double panelWidth = 400,
-      double panelHeight = 700}) async {
+      double panelHeight = 700,
+      EffectThumbnailService? thumbnails}) async {
     late _CatalogNotifier notifier;
     final prefs = await SharedPreferences.getInstance();
     await tester.pumpWidget(ProviderScope(
@@ -169,6 +198,8 @@ void main() {
                       ])
                 ],
               )),
+          effectThumbnailServiceProvider
+              .overrideWithValue(thumbnails ?? EffectThumbnailService()),
           editorProvider.overrideWith((ref) {
             notifier = _CatalogNotifier(ref)
               ..unavailable = unavailable
@@ -186,6 +217,35 @@ void main() {
     await tester.pumpAndSettle();
     return notifier;
   }
+
+  testWidgets('tiles show the native graded artwork when it renders',
+      (tester) async {
+    final thumbnails = _FakeThumbnails(base64Decode(_onePixelPng));
+    await pump(tester, thumbnails: thumbnails);
+    await tester.pumpAndSettle();
+
+    expect(thumbnails.requested, isNotEmpty);
+    expect(
+      find.byWidgetPredicate(
+          (widget) => widget is Image && widget.image is MemoryImage),
+      findsWidgets,
+    );
+  });
+
+  testWidgets('tiles fall back to the ungraded frame when no grade renders',
+      (tester) async {
+    final thumbnails = _FakeThumbnails(null);
+    await pump(tester, thumbnails: thumbnails);
+    await tester.pumpAndSettle();
+
+    expect(thumbnails.requested, isNotEmpty);
+    expect(
+      find.byWidgetPredicate(
+          (widget) => widget is Image && widget.image is MemoryImage),
+      findsNothing,
+    );
+    expect(tester.takeException(), isNull);
+  });
 
   testWidgets('compact Effects keeps active look controls and search usable',
       (tester) async {
