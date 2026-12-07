@@ -284,11 +284,25 @@ class EqSettings {
     this.enabled = true,
     this.highPassHz = 80,
     this.lowPassHz = 20000,
+    this.compressorEnabled = false,
+    this.thresholdDb = -20,
+    this.ratio = 4,
+    this.attackMs = 10,
+    this.releaseMs = 100,
+    this.makeupGainDb = 0,
   });
   final bool enabled;
   final double highPassHz;
   final List<EqBand> bands;
   final double lowPassHz;
+
+  /// Dynamics stage applied after the EQ in the engine.
+  final bool compressorEnabled;
+  final double thresholdDb;
+  final double ratio;
+  final double attackMs;
+  final double releaseMs;
+  final double makeupGainDb;
 
   /// Flat EQ — all bands at 0 dB, sensible default frequencies.
   static const flat = EqSettings(
@@ -312,12 +326,24 @@ class EqSettings {
     double? highPassHz,
     List<EqBand>? bands,
     double? lowPassHz,
+    bool? compressorEnabled,
+    double? thresholdDb,
+    double? ratio,
+    double? attackMs,
+    double? releaseMs,
+    double? makeupGainDb,
   }) {
     return EqSettings(
       enabled: enabled ?? this.enabled,
       highPassHz: highPassHz ?? this.highPassHz,
       bands: bands ?? this.bands,
       lowPassHz: lowPassHz ?? this.lowPassHz,
+      compressorEnabled: compressorEnabled ?? this.compressorEnabled,
+      thresholdDb: thresholdDb ?? this.thresholdDb,
+      ratio: ratio ?? this.ratio,
+      attackMs: attackMs ?? this.attackMs,
+      releaseMs: releaseMs ?? this.releaseMs,
+      makeupGainDb: makeupGainDb ?? this.makeupGainDb,
     );
   }
 }

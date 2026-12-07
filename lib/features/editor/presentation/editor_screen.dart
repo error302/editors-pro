@@ -1407,6 +1407,16 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
             },
           )
           .toList(),
+      // The engine applies this after the EQ cascade (serde default keeps
+      // older payloads valid).
+      'compressor': {
+        'enabled': settings.compressorEnabled,
+        'threshold_db': settings.thresholdDb,
+        'ratio': settings.ratio,
+        'attack_ms': settings.attackMs,
+        'release_ms': settings.releaseMs,
+        'makeup_gain_db': settings.makeupGainDb,
+      },
     };
   }
 
