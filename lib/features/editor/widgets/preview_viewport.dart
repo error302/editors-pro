@@ -199,10 +199,7 @@ class _PreviewViewportState extends ConsumerState<PreviewViewport> {
     _fetchingFrame = true;
     try {
       final pngBytes = await (widget.frameLoader?.call(timeMs) ??
-          EngineService.instance.api.getFramePreview(
-            timeMs: BigInt.from(timeMs),
-            maxWidth: 720,
-          ));
+          EngineService.instance.api.getFrame(timeMs: BigInt.from(timeMs)));
 
       if (!mounted) return;
       if (generation != _frameGeneration ||

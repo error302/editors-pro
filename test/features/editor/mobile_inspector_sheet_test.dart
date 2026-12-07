@@ -149,6 +149,10 @@ void main() {
         expect(tester.widget<Slider>(find.byKey(const ValueKey('text-Size'))).value, 64);
         final blue = find.byKey(const ValueKey('text-color-#0000FF'));
         await tester.scrollUntilVisible(blue, 100, scrollable: scrollable);
+        // The dock is shorter than the inspector's content, so scrollUntilVisible
+        // alone can leave the swatch built but below the phone viewport.
+        await tester.ensureVisible(blue);
+        await tester.pumpAndSettle();
         await tester.tap(blue);
         await tester.pump();
         expect(editor.savedColor, '#0000FF');
@@ -210,7 +214,11 @@ class _Editor extends EditorNotifier {
   Future<bool> updateTextOverlay({required String clipId, String? content,
     String? fontFamily, double? fontSize, String? colorHex, double? positionX, double? positionY,
   }) async {
-    savedColor = colorHex; savedContent = content; savedSize = fontSize;
+    // The overlay update is a partial patch: omitted fields keep their value,
+    // so the fake must not clear what an earlier call saved.
+    savedColor = colorHex ?? savedColor;
+    savedContent = content ?? savedContent;
+    savedSize = fontSize ?? savedSize;
     return true;
   }
 }

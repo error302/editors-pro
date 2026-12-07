@@ -30,7 +30,8 @@ class _CatalogNotifier extends EditorNotifier {
   }
 
   @override
-  Future<bool> setEffectParameter(String effectId, String paramName, double value) async {
+  Future<bool> setEffectParameter(
+      String effectId, String paramName, double value) async {
     parameterCommits.add((state.selectedClipId, value));
     hue = value;
     return true;
@@ -49,12 +50,8 @@ class _CatalogNotifier extends EditorNotifier {
   Future<List<FilterTypeInfo>> getFilterCatalog() async {
     if (unavailable) throw StateError('Native catalog unavailable');
     return [
-      FilterTypeInfo.fromJson({
-        'name': 'Hue',
-        'icon': 'hue',
-        'category': 'Color',
-        'parameters': []
-      })
+      FilterTypeInfo.fromJson(
+          {'name': 'Hue', 'icon': 'hue', 'category': 'Color', 'parameters': []})
     ];
   }
 
@@ -82,12 +79,22 @@ class _CatalogNotifier extends EditorNotifier {
 
   @override
   Future<List<EffectInfo>> getSelectedClipEffects() async => [
-          if (manualAdded) EffectInfo(id: 'adjustment', name: 'Hue',
-            effectType: 'Filter', enabled: true, parameters: [
-              EffectParameterInfo(name: 'degrees', displayName: 'Hue angle', value: hue,
-                minValue: -180, maxValue: 180, defaultValue: 0),
-            ]),
-          if (active != null)
+        if (manualAdded)
+          EffectInfo(
+              id: 'adjustment',
+              name: 'Hue',
+              effectType: 'Filter',
+              enabled: true,
+              parameters: [
+                EffectParameterInfo(
+                    name: 'degrees',
+                    displayName: 'Hue angle',
+                    value: hue,
+                    minValue: -180,
+                    maxValue: 180,
+                    defaultValue: 0),
+              ]),
+        if (active != null)
           EffectInfo(
               id: 'look:$active:fixture',
               name: 'Temperature',
@@ -102,7 +109,7 @@ class _CatalogNotifier extends EditorNotifier {
                     maxValue: 1,
                     defaultValue: 1)
               ])
-        ];
+      ];
 }
 
 void main() {
@@ -131,7 +138,9 @@ void main() {
       {bool unavailable = false,
       bool reject = false,
       TrackType trackType = TrackType.video,
-      bool initialLook = false}) async {
+      bool initialLook = false,
+      double panelWidth = 400,
+      double panelHeight = 700}) async {
     late _CatalogNotifier notifier;
     final prefs = await SharedPreferences.getInstance();
     await tester.pumpWidget(ProviderScope(
@@ -168,13 +177,46 @@ void main() {
             return notifier;
           })
         ],
-        child: const MaterialApp(
+        child: MaterialApp(
             home: Scaffold(
                 body: SizedBox(
-                    width: 400, height: 700, child: EffectCatalog())))));
+                    width: panelWidth,
+                    height: panelHeight,
+                    child: const EffectCatalog())))));
     await tester.pumpAndSettle();
     return notifier;
   }
+
+  testWidgets('compact Effects keeps active look controls and search usable',
+      (tester) async {
+    final notifier = await pump(tester,
+        initialLook: true, panelWidth: 320, panelHeight: 180);
+
+    expect(tester.takeException(), isNull);
+    final warm = find.byKey(const ValueKey('look-warm'));
+    expect(find.text('Adjust current look').hitTestable(), findsOneWidget);
+    await tester.tap(find.text('Adjust current look'));
+    await tester.pumpAndSettle();
+    final controls = find.text('Intensity');
+    expect(controls, findsOneWidget);
+    await Scrollable.ensureVisible(tester.element(find.byType(Slider)),
+        alignment: 0.5);
+    await tester.pumpAndSettle();
+    expect(find.byType(Slider).hitTestable(), findsOneWidget);
+    expect(tester.takeException(), isNull);
+
+    await tester.tap(find.byTooltip('Search effects'));
+    await tester.pumpAndSettle();
+    await tester.enterText(
+        find.byKey(const ValueKey('effect-search')), 'golden');
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+    expect(find.text('Adjust current look'), findsNothing);
+    await Scrollable.ensureVisible(tester.element(warm), alignment: 0.5);
+    await tester.pumpAndSettle();
+    expect(warm.hitTestable(), findsOneWidget);
+    expect(notifier.applied, isEmpty, reason: 'Browsing must not alter a look');
+  });
 
   for (final type in [TrackType.audio, TrackType.text]) {
     testWidgets('looks and adjustments are disabled for ${type.name} clips',
@@ -195,8 +237,8 @@ void main() {
       await tester.tap(find.text('Visual FX'));
       await tester.pumpAndSettle();
       await tester.pumpAndSettle();
-      final adjustment = tester
-          .widget<StudioPressable>(find.byKey(const ValueKey('fx-Hue')));
+      final adjustment =
+          tester.widget<StudioPressable>(find.byKey(const ValueKey('fx-Hue')));
       expect(adjustment.onTap, isNull);
       expect(notifier.applied, isEmpty);
       expect(notifier.added, isEmpty);
@@ -210,26 +252,33 @@ void main() {
     await tester.tap(find.text('Visual FX'));
     await tester.pumpAndSettle();
     await tester.pumpAndSettle();
-    await tester.tap(find.descendant(of: find.byKey(const ValueKey('fx-Hue')), matching: find.byTooltip('Add Hue')));
+    await tester.tap(find.descendant(
+        of: find.byKey(const ValueKey('fx-Hue')),
+        matching: find.byTooltip('Add Hue')));
     await tester.pumpAndSettle();
     expect(notifier.added, ['Hue']);
     notifier.selectClip('missing-clip');
     await tester.pumpAndSettle();
-    final adjustment = tester
-        .widget<StudioPressable>(find.byKey(const ValueKey('fx-Hue')));
+    final adjustment =
+        tester.widget<StudioPressable>(find.byKey(const ValueKey('fx-Hue')));
     expect(adjustment.onTap, isNull);
     expect(find.textContaining('Select a photo or video clip'), findsOneWidget);
   });
 
-  testWidgets('neutral adjustment opens real controls in the same dock and commits once', (tester) async {
+  testWidgets(
+      'neutral adjustment opens real controls in the same dock and commits once',
+      (tester) async {
     final notifier = await pump(tester);
     await tester.tap(find.text('Visual FX'));
     await tester.pumpAndSettle();
     await tester.pumpAndSettle();
     await tester.ensureVisible(find.byKey(const ValueKey('fx-Hue')));
-    await tester.tap(find.descendant(of: find.byKey(const ValueKey('fx-Hue')), matching: find.byTooltip('Add Hue')));
+    await tester.tap(find.descendant(
+        of: find.byKey(const ValueKey('fx-Hue')),
+        matching: find.byTooltip('Add Hue')));
     await tester.pumpAndSettle();
-    final slider = tester.widget<Slider>(find.byKey(const ValueKey('adjustment-adjustment-degrees')));
+    final slider = tester.widget<Slider>(
+        find.byKey(const ValueKey('adjustment-adjustment-degrees')));
     expect(find.text('Hue angle'), findsOneWidget);
     expect(slider.value, 0);
     slider.onChanged!(20);
@@ -238,18 +287,27 @@ void main() {
     slider.onChangeEnd!(40);
     await tester.pumpAndSettle();
     expect(notifier.parameterCommits, [('clip', 40.0)]);
-    expect(tester.widget<Slider>(find.byKey(const ValueKey('adjustment-adjustment-degrees'))).value, 40);
+    expect(
+        tester
+            .widget<Slider>(
+                find.byKey(const ValueKey('adjustment-adjustment-degrees')))
+            .value,
+        40);
   });
 
-  testWidgets('an old slider gesture cannot edit a newly selected clip', (tester) async {
+  testWidgets('an old slider gesture cannot edit a newly selected clip',
+      (tester) async {
     final notifier = await pump(tester);
     await tester.tap(find.text('Visual FX'));
     await tester.pumpAndSettle();
     await tester.pumpAndSettle();
     await tester.ensureVisible(find.byKey(const ValueKey('fx-Hue')));
-    await tester.tap(find.descendant(of: find.byKey(const ValueKey('fx-Hue')), matching: find.byTooltip('Add Hue')));
+    await tester.tap(find.descendant(
+        of: find.byKey(const ValueKey('fx-Hue')),
+        matching: find.byTooltip('Add Hue')));
     await tester.pumpAndSettle();
-    final slider = tester.widget<Slider>(find.byKey(const ValueKey('adjustment-adjustment-degrees')));
+    final slider = tester.widget<Slider>(
+        find.byKey(const ValueKey('adjustment-adjustment-degrees')));
     notifier.selectClip('missing-clip');
     await tester.pumpAndSettle();
     slider.onChangeEnd!(50);
@@ -257,13 +315,16 @@ void main() {
     expect(notifier.parameterCommits, isEmpty);
   });
 
-  testWidgets('a named current stack can be saved, applied and deleted locally', (tester) async {
+  testWidgets('a named current stack can be saved, applied and deleted locally',
+      (tester) async {
     final notifier = await pump(tester);
     await tester.tap(find.text('Visual FX'));
     await tester.pumpAndSettle();
     await tester.pumpAndSettle();
     await tester.ensureVisible(find.byKey(const ValueKey('fx-Hue')));
-    await tester.tap(find.descendant(of: find.byKey(const ValueKey('fx-Hue')), matching: find.byTooltip('Add Hue')));
+    await tester.tap(find.descendant(
+        of: find.byKey(const ValueKey('fx-Hue')),
+        matching: find.byTooltip('Add Hue')));
     await tester.pumpAndSettle();
     // The segmented control carries every section without horizontal hunting.
     await tester.tap(find.text('Saved'));
@@ -272,7 +333,8 @@ void main() {
     await tester.pumpAndSettle();
     await tester.tap(find.text('Save current look'));
     await tester.pumpAndSettle();
-    await tester.enterText(find.byKey(const ValueKey('look-name')), 'My warm evening');
+    await tester.enterText(
+        find.byKey(const ValueKey('look-name')), 'My warm evening');
     await tester.tap(find.widgetWithText(TextButton, 'Save'));
     await tester.pumpAndSettle();
     expect(find.text('My warm evening'), findsOneWidget);

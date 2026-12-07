@@ -236,8 +236,16 @@ void main() {
           greaterThanOrEqualTo(150));
       expect(find.byType(TimelinePanel), findsOneWidget);
       expect(find.byTooltip('Timeline zoom').hitTestable(), findsOneWidget);
-      expect(find.byTooltip('Split at playhead').hitTestable(), findsOneWidget);
+      // Portrait tool panels replace the single contextual dock.
+      expect(find.byTooltip('Split at playhead').hitTestable(),
+          size.height < 500 ? findsOneWidget : findsNothing);
       expect(find.byTooltip('Close transitions').hitTestable(), findsOneWidget);
+      if (size.height >= 500) {
+        await tester.tap(find.byTooltip('Close transitions'));
+        await tester.pumpAndSettle();
+        expect(
+            find.byTooltip('Split at playhead').hitTestable(), findsOneWidget);
+      }
       expect(tester.takeException(), isNull);
       await tester.pumpWidget(const SizedBox.shrink());
     });
@@ -273,18 +281,58 @@ void main() {
             greaterThanOrEqualTo(150));
         expect(find.byType(TimelinePanel), findsOneWidget);
         expect(find.byTooltip('Timeline zoom').hitTestable(), findsOneWidget);
-        expect(
-            find.byTooltip('Split at playhead').hitTestable(), findsOneWidget);
+        expect(find.byTooltip('Split at playhead').hitTestable(),
+            size.height < 500 ? findsOneWidget : findsNothing);
         expect(find.byTooltip('Next frame').hitTestable(), findsOneWidget);
         expect(find.byTooltip('Close tools').hitTestable(), findsOneWidget);
         await tester.tap(find.byTooltip('Close tools'));
         await tester.pumpAndSettle();
         expect(tester.takeException(), isNull);
         expect(find.byType(TimelinePanel), findsOneWidget);
+        expect(
+            find.byTooltip('Split at playhead').hitTestable(), findsOneWidget);
         await tester.pumpWidget(const SizedBox.shrink());
       });
     }
   }
+  testWidgets('phone keyboard leaves Effects search usable and restores editor',
+      (tester) async {
+    EngineService.instance.dispose();
+    tester.view.physicalSize = const Size(360, 640);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    addTearDown(tester.view.resetViewInsets);
+    await tester.pumpWidget(ProviderScope(
+      overrides: [
+        currentProjectProvider.overrideWithValue(_project),
+        editorProvider.overrideWith((ref) => _Editor(ref)),
+      ],
+      child: const MaterialApp(home: EditorScreen(projectId: 'adaptive')),
+    ));
+    await tester.pump();
+    await tester.tap(find.byTooltip('Looks, visual FX and the effect stack'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byTooltip('Search effects'));
+    await tester.pumpAndSettle();
+    tester.view.viewInsets = const FakeViewPadding(bottom: 280);
+    await tester.pumpAndSettle();
+    final field = find.byKey(const ValueKey('effect-search'));
+    expect(field.hitTestable(), findsOneWidget);
+    await tester.enterText(field, 'warm');
+    await tester.pumpAndSettle();
+    expect(
+        find.byKey(const ValueKey('look-warm')).hitTestable(), findsOneWidget);
+    expect(tester.takeException(), isNull);
+    await tester.tap(find.byTooltip('Close search'));
+    tester.view.resetViewInsets();
+    await tester.pumpAndSettle();
+    expect(find.byType(PreviewViewport), findsOneWidget);
+    expect(find.byTooltip('Timeline zoom').hitTestable(), findsOneWidget);
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
   for (final size in [
     const Size(360, 640),
     const Size(640, 360),

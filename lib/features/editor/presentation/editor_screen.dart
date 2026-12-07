@@ -199,6 +199,17 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
         ? _mobileDock
         : null;
 
+    final effectsOpen = mobile &&
+        dock == _MobileEditorDock.tools &&
+        editorState.leftPanelTab == LeftPanelTab.effects;
+    // Let the keyboard and results share the phone while typing. The editor
+    // provider retains selection and playhead when the canvas is hidden.
+    final keyboard = MediaQuery.viewInsetsOf(context).bottom;
+    final effectsSearchFocus = effectsOpen &&
+        !sideBySide &&
+        keyboard > 0 &&
+        screenSize.height - keyboard < 500;
+
     final preview = Stack(
       fit: StackFit.expand,
       children: [
@@ -281,6 +292,7 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
           context,
           editorState,
           onClose: _closeDock,
+          effectsKeyboardFocus: effectsSearchFocus,
         ),
       _MobileEditorDock.inspector => _buildDockPanel(
           title: 'Inspector',
@@ -392,30 +404,41 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
                   ),
                 )
               else ...[
-                Expanded(
-                  child: mobile
-                      ? preview
-                      : Row(
-                          children: [
-                            _buildLeftPanel(context, editorState,
-                                isTablet: true),
-                            Expanded(flex: 3, child: preview),
-                            Expanded(
-                              flex: 2,
-                              child: mobileTools ??
-                                  InspectorPanel(
-                                      onReplaceSource:
-                                          _chooseReplacementSource),
-                            ),
-                          ],
-                        ),
-                ),
+                if (!effectsSearchFocus)
+                  Expanded(
+                    flex: effectsOpen ? 2 : 1,
+                    child: mobile
+                        ? preview
+                        : Row(
+                            children: [
+                              _buildLeftPanel(context, editorState,
+                                  isTablet: true),
+                              Expanded(flex: 3, child: preview),
+                              Expanded(
+                                flex: 2,
+                                child: mobileTools ??
+                                    InspectorPanel(
+                                        onReplaceSource:
+                                            _chooseReplacementSource),
+                              ),
+                            ],
+                          ),
+                  ),
                 if (editorState.showAudioMeterBridge &&
                     (!mobile || dock == null))
                   _buildAudioMeterBridge(context, editorState),
-                timeline,
-                if (mobile && mobileTools != null) Expanded(child: mobileTools),
-                if (mobile) mobileActions,
+                if (!effectsSearchFocus) timeline,
+                if (mobile && mobileTools != null)
+                  Expanded(
+                    key: const ValueKey('mobile-editor-tool-panel'),
+                    flex: effectsOpen ? 3 : 1,
+                    child: mobileTools,
+                  ),
+                // On portrait phones the open tool panel replaces the dock so
+                // only one navigation layer is on screen. Short landscape
+                // keeps the dock beside the side-by-side panel.
+                if (mobile && (mobileTools == null || shortScreen))
+                  mobileActions,
               ],
             ],
           ),
@@ -751,6 +774,7 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
     EditorState state, {
     bool isTablet = false,
     VoidCallback? onClose,
+    bool effectsKeyboardFocus = false,
   }) {
     return Container(
       // Phase E.19: tablets get a wider left panel (320 vs 240) so
@@ -797,7 +821,13 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
           ),
 
           // Panel content
-          Expanded(child: _buildLeftPanelContent(context, state)),
+          Expanded(
+            child: _buildLeftPanelContent(
+              context,
+              state,
+              effectsKeyboardFocus: effectsKeyboardFocus,
+            ),
+          ),
         ],
       ),
     );
@@ -831,14 +861,21 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
     }
   }
 
-  Widget _buildLeftPanelContent(BuildContext context, EditorState state) {
+  Widget _buildLeftPanelContent(
+    BuildContext context,
+    EditorState state, {
+    bool effectsKeyboardFocus = false,
+  }) {
     switch (state.leftPanelTab) {
       case LeftPanelTab.media:
         return _buildMediaLibrary(context);
       case LeftPanelTab.audio:
         return _buildAudioPanel(context);
       case LeftPanelTab.effects:
-        return _buildEffectsPanel(context);
+        return _buildEffectsPanel(
+          context,
+          keyboardFocusedLayout: effectsKeyboardFocus,
+        );
       case LeftPanelTab.text:
         return _buildTextPanel(context);
       case LeftPanelTab.speed:
@@ -1703,8 +1740,11 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
     );
   }
 
-  Widget _buildEffectsPanel(BuildContext context) {
-    return const EffectCatalog();
+  Widget _buildEffectsPanel(
+    BuildContext context, {
+    bool keyboardFocusedLayout = false,
+  }) {
+    return EffectCatalog(keyboardFocusedLayout: keyboardFocusedLayout);
   }
 
   Widget _buildTextPanel(BuildContext context) {
