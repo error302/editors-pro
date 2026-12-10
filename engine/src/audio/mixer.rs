@@ -172,6 +172,10 @@ pub struct TrackMeterResult {
     pub track_id: String,
     pub peak_db: f64,
     pub rms_db: f64,
+    /// Measured maximum compressor gain reduction (dB, positive) applied to
+    /// this track on the last mix. Zero when no compressor ran.
+    #[serde(default)]
+    pub gain_reduction_db: f64,
 }
 
 /// Metering snapshot produced whenever the mixer renders an audio chunk.
@@ -260,6 +264,7 @@ pub fn measure_audio_meters(
             } else {
                 (sum_squares / count as f64).sqrt() as f32
             }),
+            gain_reduction_db: 0.0,
         })
         .collect();
 
@@ -320,8 +325,23 @@ impl AudioMixer {
         sources: &[TrackAudioSource],
         output_duration_ms: u64,
     ) -> AudioBuffer {
+        self.mix_sources_measured(sources, output_duration_ms).0
+    }
+
+    /// Mix sources and also report the compressor's measured maximum gain
+    /// reduction per source. The returned vector runs parallel to `sources`;
+    /// entries are 0.0 when no dynamics stage ran (bypassed, muted or silent).
+    pub fn mix_sources_measured(
+        &self,
+        sources: &[TrackAudioSource],
+        output_duration_ms: u64,
+    ) -> (AudioBuffer, Vec<f32>) {
+        let mut gain_reductions = vec![0.0f32; sources.len()];
         if sources.is_empty() || output_duration_ms == 0 {
-            return AudioBuffer::new(self.sample_rate, self.channels, 0);
+            return (
+                AudioBuffer::new(self.sample_rate, self.channels, 0),
+                gain_reductions,
+            );
         }
 
         // Phase F.4: if any source is soloed, mute all non-soloed sources.
@@ -331,7 +351,7 @@ impl AudioMixer {
         let output_sample_count = sample_offset(output_duration_ms);
         let mut output = vec![0.0f32; output_sample_count];
 
-        for source in sources {
+        for (index, source) in sources.iter().enumerate() {
             // Phase F.4: respect solo — if any track is soloed, skip non-soloed.
             if any_soloed && !source.solo {
                 continue;
@@ -368,12 +388,13 @@ impl AudioMixer {
             // Phase F.4: apply per-track EQ if configured
             if let Some(eq) = &source.eq_settings {
                 if eq.enabled {
-                    crate::audio::effects::apply_interleaved_eq(
-                        &mut processed.samples,
-                        processed.channels as usize,
-                        processed.sample_rate,
-                        eq,
-                    );
+                    gain_reductions[index] =
+                        crate::audio::effects::apply_interleaved_eq_measured(
+                            &mut processed.samples,
+                            processed.channels as usize,
+                            processed.sample_rate,
+                            eq,
+                        );
                 }
             }
 
@@ -424,13 +445,16 @@ impl AudioMixer {
             *sample = sample.tanh();
         }
 
-        AudioBuffer {
-            samples: output,
-            sample_rate: self.sample_rate,
-            channels: self.channels,
-            start_ms: 0,
-            duration_ms: output_duration_ms,
-        }
+        (
+            AudioBuffer {
+                samples: output,
+                sample_rate: self.sample_rate,
+                channels: self.channels,
+                start_ms: 0,
+                duration_ms: output_duration_ms,
+            },
+            gain_reductions,
+        )
     }
 
     /// Mix multiple audio buffers into a single output (simple version)
@@ -729,6 +753,48 @@ mod tests {
         assert!(result.samples[first] > 0.0 && result.samples[first] < dry);
         assert!(result.samples.iter().skip(1).step_by(2).all(|&sample| sample == 0.0));
         assert_eq!(result.samples.len(), 1102 * 2);
+    }
+
+    #[test]
+    fn test_mix_sources_measured_reports_compressor_reduction() {
+        let mixer = AudioMixer::new(44100, 2);
+        let mut buffer = AudioBuffer::new(44100, 2, 100);
+        for (i, sample) in buffer.samples.iter_mut().enumerate() {
+            *sample = 0.8 * (i as f32 * 0.1).sin();
+        }
+        let (mixed, reductions) = mixer.mix_sources_measured(
+            &[TrackAudioSource {
+                buffer,
+                volume: 1.0,
+                offset_ms: 0,
+                envelope: VolumeEnvelope::default(),
+                muted: false,
+                pan: 0.0,
+                solo: false,
+                eq_settings: Some(crate::audio::effects::EqSettings {
+                    enabled: true,
+                    high_pass_hz: 20.0,
+                    low_pass_hz: 20_000.0,
+                    bands: vec![],
+                    compressor: crate::audio::effects::CompressorSettings {
+                        enabled: true,
+                        threshold_db: -20.0,
+                        ratio: 4.0,
+                        attack_ms: 1.0,
+                        release_ms: 50.0,
+                        makeup_gain_db: 0.0,
+                    },
+                }),
+            }],
+            100,
+        );
+        assert_eq!(reductions.len(), 1);
+        assert!(
+            reductions[0] > 5.0,
+            "expected measured reduction, got {}",
+            reductions[0]
+        );
+        assert!(!mixed.samples.is_empty());
     }
 
     #[test]

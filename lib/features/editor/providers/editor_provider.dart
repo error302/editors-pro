@@ -265,19 +265,19 @@ class EditorNotifier extends StateNotifier<EditorState> {
 
   /// Start real-time playback from current position.
   ///
-  /// This uses a high-frequency Timer that advances the playhead based
-  /// on real elapsed time. When the engine is available, the AV sync
-  /// coordinator handles synchronized audio feeding alongside the
-  /// video playback loop.
+  /// When the native engine is available the AV sync coordinator owns the
+  /// playhead clock: it derives the position from one wall-clock origin and
+  /// keeps it aligned with the audio hardware cursor. Running a second timer
+  /// here as well made the two clocks overwrite each other, which showed up as
+  /// the playhead jumping backward. Without an engine (widget tests, UI-only
+  /// builds) this falls back to a plain elapsed-time timer.
   void _startPlayback() {
     _playbackTimer?.cancel();
     _lastFrameTime = DateTime.now();
 
-    // Start AV sync for synchronized audio-video playback.
-    // The sync coordinator drives its own timer for audio feeding,
-    // while this timer drives the video playhead advancement.
     if (_engineReady) {
-      _ref.read(avSyncCoordinatorProvider).start();
+      unawaited(_ref.read(avSyncCoordinatorProvider).start());
+      return;
     }
 
     // Use ~60Hz tick for smooth video playhead advancement
@@ -566,6 +566,22 @@ class EditorNotifier extends StateNotifier<EditorState> {
 
   bool _smartEditApplying = false;
 
+  Future<SmartEditPlan?> analyzeClipAudio(
+    SmartEditTarget target,
+    int revision, {
+    required bool beats,
+  }) async {
+    if (!_engineReady) throw StateError('Editing engine is not ready');
+    final result = await _api.analyzeClipAudio(clipId: target.clipId, beats: beats);
+    if (result.keep == null && result.cutsMs.isEmpty) return null;
+    return SmartEditPlan.fromAudioAnalysis(
+      target: target,
+      revision: revision,
+      keep: result.keep,
+      cutsMs: result.cutsMs,
+    );
+  }
+
   Future<bool> applySmartEdit(SmartEditPlan plan) async {
     if (_smartEditApplying || state.isImporting || state.isExporting) return false;
     final current = smartEditTarget(_ref.read(currentProjectProvider), state.selectedClipId);
@@ -723,7 +739,9 @@ class EditorNotifier extends StateNotifier<EditorState> {
 
   /// Delete the currently selected clip via the Rust engine.
   Future<void> deleteSelected() async {
-    if (!_engineReady) return;
+    if (!_engineReady || _deletingClip || state.isImporting || state.isExporting) {
+      return;
+    }
     final clipId = state.selectedClipId;
     if (clipId == null) return;
 
@@ -732,32 +750,32 @@ class EditorNotifier extends StateNotifier<EditorState> {
     // logos, etc.) from accidental deletion.
     final project = _ref.read(currentProjectProvider);
     if (project != null) {
-      final clip = project.tracks
-          .expand((t) => t.clips)
-          .cast<ClipModel?>()
-          .firstWhere((c) => c?.id == clipId, orElse: () => null);
-      if (clip != null && clip.locked) {
+      final track = project.tracks
+          .where((track) => track.clips.any((clip) => clip.id == clipId))
+          .firstOrNull;
+      final clip = track?.clips.firstWhere((clip) => clip.id == clipId);
+      if (track?.locked == true || clip?.locked == true) {
         state = state.copyWith(
-          lastError: 'Clip is locked — unlock it first to delete.',
+          lastError: 'Unlock the clip or its track before deleting it.',
         );
         return;
       }
     }
 
+    _deletingClip = true;
     try {
       final api = _api;
       await api.removeClip(clipId: clipId);
-      state = state.copyWith(
-        selectedClipId: null,
-        selectedTrackId: null,
-        showInspector: false,
-      );
-      await _finishClipEdit(clearSelection: true);
+      await _finishClipEdit(clearSelection: state.selectedClipId == clipId);
     } catch (e) {
       developer.log('deleteSelected failed: $e', name: 'EditorNotifier');
       state = state.copyWith(lastError: 'Delete failed: $e');
+    } finally {
+      _deletingClip = false;
     }
   }
+
+  bool _deletingClip = false;
 
   /// Import a media file via the Rust engine.
   Future<MediaAssetInfo?> importMedia(String filePath) async {
@@ -1264,11 +1282,12 @@ class EditorNotifier extends StateNotifier<EditorState> {
   }
 
   Future<void> _textMutationQueue = Future<void>.value();
+  Future<void> _transformMutationQueue = Future<void>.value();
   Object? _textEditFailure;
 
   /// Save/export/project transitions wait for edits already accepted by the UI.
-  Future<void> flushPendingTextEdits() async {
-    await _textMutationQueue;
+  Future<void> flushPendingCanvasEdits() async {
+    await Future.wait([_textMutationQueue, _transformMutationQueue]);
     if (_textEditFailure != null) {
       throw StateError('Pending text edits were not saved: $_textEditFailure');
     }
@@ -1506,31 +1525,52 @@ class EditorNotifier extends StateNotifier<EditorState> {
     }
   }
 
-  /// Update a clip transform property (position, scale, rotation) via keyframes.
-  ///
-  /// This is called by the transform handles in the preview viewport when
-  /// the user drags to move, scale, or rotate a clip. It adds or updates
-  /// a keyframe at the current playhead time.
+  /// Commit one canvas gesture using the renderer's absolute units.
   Future<void> updateClipTransform({
     required String clipId,
-    required String property,
-    required double delta,
-  }) async {
-    if (!_engineReady) return;
+    required int timeMs,
+    required Map<String, double> values,
+  }) {
+    final edit = _transformMutationQueue.then(
+      (_) => _applyClipTransform(clipId, timeMs, values),
+    );
+    _transformMutationQueue = edit.then<void>((_) {}, onError: (Object _) {});
+    return edit;
+  }
+
+  Future<void> _applyClipTransform(
+    String clipId,
+    int timeMs,
+    Map<String, double> values,
+  ) async {
+    if (!_engineReady || values.isEmpty) return;
     try {
-      final api = _api;
-      final timeMs = state.currentTimeMs;
-      // Get existing keyframes at this time, or add a new one
-      await api.addKeyframe(
-        clipId: clipId,
-        property: property,
-        timeMs: timeMs,
-        value: delta,
-        easingName: 'Linear',
-      );
+      for (final entry in values.entries) {
+        final points =
+            await _api.getKeyframes(clipId: clipId, property: entry.key);
+        final sampleTime = points.length == 1 ? points.single.timeMs : timeMs;
+        final existing = points.where((point) => point.timeMs == sampleTime)
+            .firstOrNull;
+        if (existing != null) {
+          await _api.updateKeyframe(
+            clipId: clipId,
+            property: entry.key,
+            keyframeId: existing.id,
+            value: entry.value,
+          );
+        } else {
+          await _api.addKeyframe(
+            clipId: clipId,
+            property: entry.key,
+            timeMs: sampleTime,
+            value: entry.value,
+            easingName: points.lastOrNull?.easingName ?? 'Linear',
+          );
+        }
+      }
+    } finally {
       _refreshEngineState();
-    } catch (e) {
-      developer.log('updateClipTransform failed: $e', name: 'EditorNotifier');
+      notifyRenderChanged();
     }
   }
 

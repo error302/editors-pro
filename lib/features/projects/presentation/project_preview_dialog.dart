@@ -196,8 +196,8 @@ class _ProjectPreviewDialogState extends ConsumerState<ProjectPreviewDialog>
                           ),
                           Expanded(
                             child: Text(
-                              _preview!.durationMs > 10000
-                                  ? 'First 10 seconds · ${_duration(_preview!.durationMs)} project'
+                              _preview!.durationMs > _preview!.previewDurationMs
+                                  ? 'First ${_preview!.previewDurationMs ~/ 1000} seconds · ${_duration(_preview!.durationMs)} project'
                                   : '${_duration(_preview!.durationMs)} · saved timeline',
                             ),
                           ),
@@ -285,14 +285,27 @@ class _ProjectCoverState extends ConsumerState<ProjectCover> {
           );
         },
       );
-  Widget _placeholder(String label) => Center(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            const Icon(Icons.movie_outlined, size: 28),
-            const SizedBox(height: 6),
-            Text(label, style: Theme.of(context).textTheme.labelSmall),
-          ],
-        ),
+  Widget _placeholder(String label) => LayoutBuilder(
+        builder: (context, constraints) {
+          const icon = Icon(Icons.movie_outlined, size: 28);
+          if (constraints.maxWidth < 100 || constraints.maxHeight < 64) {
+            return Center(child: Semantics(label: label, child: icon));
+          }
+          return Center(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                icon,
+                const SizedBox(height: 6),
+                Text(
+                  label,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: Theme.of(context).textTheme.labelSmall,
+                ),
+              ],
+            ),
+          );
+        },
       );
 }

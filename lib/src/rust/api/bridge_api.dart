@@ -1819,6 +1819,21 @@ class EditorsProEngineApi {
     return (result as List).map((e) => (e as num).toDouble()).toList();
   }
 
+  Future<({(int, int)? keep, List<int> cutsMs})> analyzeClipAudio({
+    required String clipId,
+    required bool beats,
+  }) async {
+    final result = await _call<Map<String, dynamic>>('analyze_clip_audio', {
+      'clip_id': clipId,
+      'beats': beats,
+    });
+    final keep = result['keep'] as List<dynamic>?;
+    return (
+      keep: keep == null ? null : (keep[0] as int, keep[1] as int),
+      cutsMs: (result['cuts_ms'] as List<dynamic>).cast<int>(),
+    );
+  }
+
   /// Get waveform peak data for an audio asset.
   Future<List<double>> getWaveform({
     required String assetId,

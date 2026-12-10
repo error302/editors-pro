@@ -81,7 +81,7 @@ void main() {
       if (size.width < 900) {
         expect(find.byTooltip('Add media').hitTestable(), findsOneWidget);
         expect(find.byTooltip('Add audio').hitTestable(), findsOneWidget);
-        expect(find.byTooltip('Add text').hitTestable(), findsOneWidget);
+        expect(find.byTooltip('All editor tools').hitTestable(), findsOneWidget);
         expect(find.byTooltip('Previous frame').hitTestable(), findsOneWidget);
         expect(find.byTooltip('Next frame').hitTestable(), findsOneWidget);
         await tester.tap(find.byTooltip('Effects').hitTestable());
@@ -91,10 +91,10 @@ void main() {
         await tester.tap(find.byTooltip('Close tools'));
         await tester.pumpAndSettle();
         if (size.height >= 500) {
-          await tester.tap(find.byTooltip('Editing tools'));
+          await tester.tap(find.byTooltip('All editor tools'));
           await tester.pumpAndSettle();
-          expect(find.text('Media bin (0)').hitTestable(), findsOneWidget);
-          await tester.tap(find.text('Browse editing tools'));
+          expect(find.text('Media').hitTestable(), findsOneWidget);
+          await tester.tap(find.text('Media'));
           await tester.pumpAndSettle();
           expect(find.byTooltip('Close tools').hitTestable(), findsOneWidget);
           await tester.tap(find.byTooltip('Close tools'));
@@ -182,18 +182,31 @@ void main() {
     await tester.pump();
     expect(editor.selectedClip, 'clip');
     expect(editor.timeMs, inInclusiveRange(1, 4399));
-    // One contextual dock: Split, Trim, Effects, Text, All tools.
+    // The clip dock keeps Delete visible while the tool list scrolls.
     for (final tooltip in [
       'Split at playhead',
       'Trim',
       'Looks, visual FX and the effect stack',
-      'Titles and captions',
+      'Delete clip',
       'All editor tools',
     ]) {
       final target = tester.getSize(find.byTooltip(tooltip).hitTestable());
       expect(target.width, greaterThanOrEqualTo(48));
       expect(target.height, greaterThanOrEqualTo(48));
     }
+    await tester.tap(find.byTooltip('All editor tools').hitTestable());
+    await tester.pumpAndSettle();
+    final tools = find.byKey(const ValueKey('all-tools-list'));
+    expect(tools, findsOneWidget);
+    await tester.scrollUntilVisible(
+      find.text('Save project').hitTestable(),
+      225,
+      scrollable: find.descendant(of: tools, matching: find.byType(Scrollable)),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('Save project').hitTestable(), findsOneWidget);
+    await tester.tap(find.byTooltip('Done').hitTestable());
+    await tester.pumpAndSettle();
     await tester.tap(find.byTooltip('Split at playhead').hitTestable());
     await tester.pump();
     expect(editor.actions.last, 'split');

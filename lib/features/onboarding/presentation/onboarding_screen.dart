@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_animate/flutter_animate.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_svg/flutter_svg.dart';
@@ -63,72 +64,82 @@ class _OnboardingScreenState extends ConsumerState<OnboardingScreen> {
 
   @override
   Widget build(BuildContext context) {
-    return Scaffold(
-      body: Container(
-        decoration: const BoxDecoration(
-          gradient: AppTheme.backgroundGradient,
-        ),
-        child: SafeArea(
-          child: Column(
-            children: [
-              // ─── Skip button (top-right) ──────────────────────────
-              Align(
-                alignment: Alignment.topRight,
-                child: TextButton(
-                  onPressed: _completeOnboarding,
-                  child: const Text(
-                    'Skip',
-                    style: TextStyle(
-                      color: AppTheme.textSecondary,
-                      fontSize: 14,
-                      fontWeight: FontWeight.w500,
+    return AnnotatedRegion<SystemUiOverlayStyle>(
+      value: SystemUiOverlayStyle.light,
+      child: Scaffold(
+        body: Container(
+          decoration: const BoxDecoration(
+            gradient: AppTheme.backgroundGradient,
+          ),
+          child: SafeArea(
+            child: Column(
+              children: [
+                // ─── Skip button (top-right) ──────────────────────────
+                Align(
+                  alignment: Alignment.topRight,
+                  child: TextButton(
+                    onPressed: _completeOnboarding,
+                    child: const Text(
+                      'Skip',
+                      style: TextStyle(
+                        color: AppTheme.textSecondary,
+                        fontSize: 14,
+                        fontWeight: FontWeight.w500,
+                      ),
                     ),
                   ),
                 ),
-              ),
 
-              // ─── PageView ─────────────────────────────────────────
-              Expanded(
-                child: PageView.builder(
-                  controller: _controller,
-                  physics: const BouncingScrollPhysics(),
-                  onPageChanged: (index) =>
-                      setState(() => _currentPage = index),
-                  itemCount: _pageCount,
-                  itemBuilder: (context, index) {
-                    switch (index) {
-                      case 0:
-                        return const _WelcomePage();
-                      case 1:
-                        return const _EditLikeAProPage();
-                      case 2:
-                        return const _ExportSharePage();
-                      default:
-                        return const SizedBox.shrink();
-                    }
-                  },
+                // ─── PageView ─────────────────────────────────────────
+                Expanded(
+                  child: PageView.builder(
+                    controller: _controller,
+                    physics: const BouncingScrollPhysics(),
+                    onPageChanged: (index) =>
+                        setState(() => _currentPage = index),
+                    itemCount: _pageCount,
+                    itemBuilder: (context, index) {
+                      final page = switch (index) {
+                        0 => const _WelcomePage(),
+                        1 => const _EditLikeAProPage(),
+                        2 => const _ExportSharePage(),
+                        _ => const SizedBox.shrink(),
+                      };
+                      return LayoutBuilder(
+                        builder: (context, constraints) =>
+                            SingleChildScrollView(
+                          child: ConstrainedBox(
+                            constraints: BoxConstraints(
+                                minHeight: constraints.maxHeight),
+                            child: page,
+                          ),
+                        ),
+                      );
+                    },
+                  ),
                 ),
-              ),
 
-              // ─── Page indicator ───────────────────────────────────
-              Padding(
-                padding: const EdgeInsets.symmetric(vertical: 16),
-                child: _PageIndicator(
-                  pageCount: _pageCount,
-                  currentPage: _currentPage,
-                  onDotTapped: _goToPage,
+                // ─── Page indicator ───────────────────────────────────
+                Padding(
+                  padding: const EdgeInsets.symmetric(vertical: 16),
+                  child: _PageIndicator(
+                    pageCount: _pageCount,
+                    currentPage: _currentPage,
+                    onDotTapped: _goToPage,
+                  ),
                 ),
-              ),
 
-              // ─── Bottom CTA ───────────────────────────────────────
-              Padding(
-                padding: const EdgeInsets.fromLTRB(32, 0, 32, 32),
-                child: _GradientCtaButton(
-                  label: _currentPage < _pageCount - 1 ? 'Next' : 'Get Started',
-                  onPressed: _onActionPressed,
+                // ─── Bottom CTA ───────────────────────────────────────
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(32, 0, 32, 32),
+                  child: _GradientCtaButton(
+                    label:
+                        _currentPage < _pageCount - 1 ? 'Next' : 'Get Started',
+                    onPressed: _onActionPressed,
+                  ),
                 ),
-              ),
-            ],
+              ],
+            ),
           ),
         ),
       ),

@@ -241,6 +241,47 @@ mod tests {
         // 20 dB over threshold at 4:1 → 15 dB reduction.
         assert!((settings.gain_reduction_db(0.0) - 15.0).abs() < 0.01);
     }
+
+    #[test]
+    fn test_interleaved_eq_reports_compressor_reduction() {
+        let settings = EqSettings {
+            enabled: true,
+            high_pass_hz: 20.0,
+            low_pass_hz: 20000.0,
+            bands: vec![],
+            compressor: CompressorSettings {
+                enabled: true,
+                threshold_db: -20.0,
+                ratio: 4.0,
+                attack_ms: 1.0,
+                release_ms: 50.0,
+                makeup_gain_db: 0.0,
+            },
+        };
+        let mut samples = loud_tone(0.8, 4410);
+        let reduction =
+            apply_interleaved_eq_measured(&mut samples, 1, 44100, &settings);
+        assert!(
+            reduction > 5.0,
+            "expected measured compressor reduction, got {reduction}"
+        );
+    }
+
+    #[test]
+    fn test_interleaved_eq_without_compressor_reports_zero() {
+        let settings = EqSettings {
+            enabled: true,
+            high_pass_hz: 20.0,
+            low_pass_hz: 20000.0,
+            bands: vec![],
+            compressor: CompressorSettings::default(),
+        };
+        let mut samples = loud_tone(0.8, 4410);
+        assert_eq!(
+            apply_interleaved_eq_measured(&mut samples, 1, 44100, &settings),
+            0.0
+        );
+    }
 }
 
 // ─── Phase F.3: 8-band parametric EQ (RBJ biquad cascade) ──────────────
@@ -459,8 +500,19 @@ pub fn apply_eq_chain(samples: &[f32], sample_rate: u32, settings: &EqSettings) 
 
 /// Apply the EQ in place, with separate filter history for each PCM channel.
 pub fn apply_interleaved_eq(samples: &mut [f32], channels: usize, sample_rate: u32, settings: &EqSettings) {
+    let _ = apply_interleaved_eq_measured(samples, channels, sample_rate, settings);
+}
+
+/// Apply the EQ in place and return the dynamics stage's measured maximum
+/// gain reduction in dB (0.0 when the compressor is bypassed or disabled).
+pub fn apply_interleaved_eq_measured(
+    samples: &mut [f32],
+    channels: usize,
+    sample_rate: u32,
+    settings: &EqSettings,
+) -> f32 {
     if !settings.enabled || samples.is_empty() || channels == 0 || sample_rate == 0 {
-        return;
+        return 0.0;
     }
 
     let mut cascade = vec![BiquadCoeffs::high_pass(settings.high_pass_hz, sample_rate as f32, 0.707)];
@@ -489,7 +541,9 @@ pub fn apply_interleaved_eq(samples: &mut [f32], channels: usize, sample_rate: u
     }
 
     // Dynamics stage runs on the filtered signal.
+    let mut gain_reduction = 0.0;
     if settings.compressor.enabled {
-        apply_compressor(samples, sample_rate, &settings.compressor);
+        gain_reduction = apply_compressor(samples, sample_rate, &settings.compressor);
     }
+    gain_reduction
 }

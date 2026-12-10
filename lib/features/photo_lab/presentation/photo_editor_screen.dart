@@ -4,6 +4,8 @@ import 'dart:typed_data';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+
+import '../../ai/providers/ai_providers.dart';
 import 'package:go_router/go_router.dart';
 
 import '../../../core/theme/app_theme.dart';
@@ -225,7 +227,33 @@ class _PhotoWorkspaceState extends ConsumerState<_PhotoWorkspace> {
   Future<void> _suggest({bool cloud = false}) async {
     final request = _request.text.trim();
     if (request.isEmpty || _busy) return;
+    final mode = ref.read(aiExecutionModeProvider);
+    if (cloud ? !mode.allowsConnected : !mode.offersLocal) return;
     FocusScope.of(context).unfocus();
+    if (cloud) {
+      final approved = await showDialog<bool>(
+        context: context,
+        builder: (dialogContext) => AlertDialog(
+          title: const Text('Request an OpenAI photo suggestion?'),
+          content: const Text(
+            'OpenAI receives your request and current adjustment values. '
+            'Your photo stays on this device. Your OpenAI account may be charged.',
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(dialogContext, false),
+              child: const Text('Cancel'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(dialogContext, true),
+              child: const Text('Send request'),
+            ),
+          ],
+        ),
+      );
+      if (!mounted || approved != true || _busy ||
+          !ref.read(aiExecutionModeProvider).allowsConnected) return;
+    }
     setState(() {
       _busy = cloud;
       _proposal = null;
@@ -926,6 +954,7 @@ class _PhotoWorkspaceState extends ConsumerState<_PhotoWorkspace> {
 
   List<Widget> _suggestionTools() {
     final proposal = _proposal;
+    final mode = ref.watch(aiExecutionModeProvider);
     final model = ref.watch(openAiPhotoModelProvider).valueOrNull;
     return [
       TextField(
@@ -933,7 +962,7 @@ class _PhotoWorkspaceState extends ConsumerState<_PhotoWorkspace> {
         maxLength: 200,
         enabled: !_busy,
         textInputAction: TextInputAction.done,
-        onSubmitted: (_) => _suggest(),
+        onSubmitted: (_) => _suggest(cloud: !mode.offersLocal),
         decoration: const InputDecoration(
           labelText: 'Describe the photo change',
           hintText: 'Make it brighter and warmer',
@@ -954,11 +983,11 @@ class _PhotoWorkspaceState extends ConsumerState<_PhotoWorkspace> {
         spacing: 8,
         runSpacing: 8,
         children: [
-          OutlinedButton(
+          if (mode.offersLocal) OutlinedButton(
             onPressed: _busy ? null : _suggest,
             child: const Text('Preview changes'),
           ),
-          if (model != null)
+          if (mode.allowsConnected && model != null)
             OutlinedButton(
               onPressed: _busy ? null : () => _suggest(cloud: true),
               child: const Text('Preview with OpenAI'),

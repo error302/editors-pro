@@ -852,6 +852,28 @@ impl EditorsProEngineApi {
         })
     }
 
+    pub fn analyze_clip_audio(&self, clip_id: &str, beats: bool) -> Result<crate::analysis::clip_audio::ClipAudioProposal, String> {
+        let (path, source_in, duration) = self.with_engine_recovery(|engine| {
+            let project = engine.project.as_ref().ok_or("No project open")?;
+            let (track, clip) = project.timeline.find_clip(clip_id).ok_or("Clip not found")?;
+            if track.locked || clip.is_edit_locked() {
+                return Err("Unlock the clip and track before analyzing audio".into());
+            }
+            if clip.constant_speed_for_edit()? != 1.0 {
+                return Err("Local audio analysis requires a clip at normal speed".into());
+            }
+            let asset = project.find_media_asset(&clip.asset_id).ok_or("Clip has no source media")?;
+            if asset.is_image() {
+                return Err("The selected clip has no audio".into());
+            }
+            if asset.duration_ms.is_some_and(|duration| duration > 120_000) {
+                return Err("Local audio analysis supports source files up to two minutes".into());
+            }
+            Ok((asset.file_path.clone(), clip.trim_start_ms, clip.duration_ms))
+        })?;
+        crate::analysis::clip_audio::analyze(&path, source_in, duration, beats)
+    }
+
     /// Configure audio ducking for a track.
     ///
     /// When ducking is enabled, other audio tracks will have their

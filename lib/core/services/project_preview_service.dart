@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:collection';
 import 'dart:convert';
 import 'dart:io';
 
@@ -71,10 +72,10 @@ class ProjectPreviewService {
             documentsDirectory ?? getApplicationDocumentsDirectory,
         _cacheDirectory = cacheDirectory ?? getApplicationCacheDirectory;
 
-  // Regenerate covers/previews from older renderers. v5 picks a non-black
-  // cover frame, so covers cached as black are rebuilt automatically.
+  // Regenerate cached clips when the preview renderer or duration changes.
   static const rendererVersion =
-      'saved-timeline-v5-luma-cover-480p-12fps-10sec';
+      'saved-timeline-v6-luma-cover-480p-12fps-5sec';
+  static const _maxPreviewMs = 5000;
   final ProjectPreviewBackend _backend;
   final Future<Directory> Function() _documentsDirectory;
   final Future<Directory> Function() _cacheDirectory;
@@ -82,7 +83,10 @@ class ProjectPreviewService {
   final Map<String, Future<ProjectPreview>> _pending = {};
   final Map<String, Future<void>> _inputWrites = {};
   final Map<String, int> _epochs = {};
-  Future<void> _renderQueue = Future<void>.value();
+  final Queue<Future<void> Function()> _covers = Queue();
+  final Queue<Future<void> Function()> _playbacks = Queue();
+  bool _rendering = false;
+  Future<void> _renderQueue = Future.value();
 
   Future<Directory> _projectCache(String id) async {
     final cache = await _cacheDirectory();
@@ -181,16 +185,18 @@ class ProjectPreviewService {
     final folder = Directory(p.join(root.path, key.substring(0, 32)));
     final cached = await _readCache(folder, key, duration, playable);
     if (cached != null) return cached;
+    if (playable && onCover != null) {
+      final cover = await _readCache(folder, key, duration, false);
+      if (cover != null) onCover(cover);
+    }
     final pendingKey = '${project.id}:$key:$playable';
     final existing = _pending[pendingKey];
     if (existing != null) return existing;
     final completer = Completer<ProjectPreview>();
     _pending[pendingKey] = completer.future;
-    final previous = _renderQueue;
-    _renderQueue = completer.future.then<void>((_) {}, onError: (Object _) {});
-    unawaited(() async {
+    final queue = playable ? _playbacks : _covers;
+    queue.addLast(() async {
       try {
-        await previous;
         if ((_epochs[project.id] ?? 0) != epoch) {
           throw StateError('Project changed. Try the preview again.');
         }
@@ -216,8 +222,22 @@ class ProjectPreviewService {
       } finally {
         final _ = _pending.remove(pendingKey);
       }
-    }());
+    });
+    if (!_rendering) _renderQueue = _drainRenderQueue();
     return completer.future;
+  }
+
+  Future<void> _drainRenderQueue() async {
+    if (_rendering) return;
+    _rendering = true;
+    try {
+      while (_playbacks.isNotEmpty || _covers.isNotEmpty) {
+        final queue = _playbacks.isNotEmpty ? _playbacks : _covers;
+        await queue.removeFirst()();
+      }
+    } finally {
+      _rendering = false;
+    }
   }
 
   Future<ProjectPreview> _render(
@@ -262,7 +282,7 @@ class ProjectPreviewService {
               key: key,
               coverPath: cover.path,
               durationMs: duration,
-              previewDurationMs: duration.clamp(0, 10000),
+              previewDurationMs: duration.clamp(0, _maxPreviewMs),
             ),
           );
         }
@@ -318,7 +338,7 @@ class ProjectPreviewService {
         coverPath: finalCover.path,
         videoPath: playable ? finalVideo.path : null,
         durationMs: duration,
-        previewDurationMs: duration.clamp(0, 10000),
+        previewDurationMs: duration.clamp(0, _maxPreviewMs),
       );
     } finally {
       if (jobId != null && finished) {
@@ -359,7 +379,7 @@ class ProjectPreviewService {
         coverPath: cover.path,
         videoPath: playable ? video.path : null,
         durationMs: duration,
-        previewDurationMs: duration.clamp(0, 10000),
+        previewDurationMs: duration.clamp(0, _maxPreviewMs),
       );
     } catch (_) {
       return null;

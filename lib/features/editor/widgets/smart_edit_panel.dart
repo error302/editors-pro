@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../core/services/openai_edit_client.dart';
+import '../../ai/providers/ai_providers.dart';
 import '../../projects/providers/project_provider.dart';
 import '../providers/editor_provider.dart';
 import '../services/openai_smart_edit.dart';
@@ -74,7 +75,7 @@ class _SmartEditPanelState extends ConsumerState<SmartEditPanel> {
 
   Future<void> _reviewWithOpenAi(
       SmartEditTarget target, EditorState editor) async {
-    if (_requesting || _applying) return;
+    if (_requesting || _applying || !ref.read(aiExecutionModeProvider).allowsConnected) return;
     FocusScope.of(context).unfocus();
     final prompt = _request.text.trim();
     if (prompt.isEmpty) {
@@ -114,7 +115,7 @@ class _SmartEditPanelState extends ConsumerState<SmartEditPanel> {
           ],
         ),
       );
-      if (!mounted || approved != true) return;
+      if (!mounted || approved != true || !ref.read(aiExecutionModeProvider).allowsConnected) return;
       final revision = editor.renderRevision;
       if (!_sameTimeline(target, revision)) {
         setState(
@@ -163,9 +164,41 @@ class _SmartEditPanelState extends ConsumerState<SmartEditPanel> {
     });
   }
 
+  Future<void> _analyzeAudio(SmartEditTarget target, int revision,
+      {required bool beats}) async {
+    FocusScope.of(context).unfocus();
+    setState(() {
+      _requesting = true;
+      _plan = null;
+      _status = null;
+    });
+    try {
+      final plan = await ref.read(editorProvider.notifier).analyzeClipAudio(
+            target,
+            revision,
+            beats: beats,
+          );
+      if (!mounted) return;
+      if (!_sameTimeline(target, revision)) {
+        setState(() => _status = 'The clip or timeline changed. Analyze it again.');
+      } else if (plan == null) {
+        setState(() => _status = beats
+            ? 'No clear beats found in the selected clip.'
+            : 'No safe trim found at the clip edges.');
+      } else {
+        _showPlan(plan);
+      }
+    } catch (error) {
+      if (mounted) setState(() => _status = error.toString());
+    } finally {
+      if (mounted) setState(() => _requesting = false);
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final editor = ref.watch(editorProvider);
+    final mode = ref.watch(aiExecutionModeProvider);
     final project = ref.watch(currentProjectProvider);
     final target = smartEditTarget(project, editor.selectedClipId);
     final name = project?.mediaAssets
@@ -209,13 +242,25 @@ class _SmartEditPanelState extends ConsumerState<SmartEditPanel> {
         Wrap(
           spacing: 8,
           children: [
+            if (mode.offersLocal) OutlinedButton(
+              onPressed: target == null || !ready
+                  ? null
+                  : () => _analyzeAudio(target, editor.renderRevision, beats: false),
+              child: const Text('Trim silent edges'),
+            ),
+            if (mode.offersLocal) OutlinedButton(
+              onPressed: target == null || !ready
+                  ? null
+                  : () => _analyzeAudio(target, editor.renderRevision, beats: true),
+              child: const Text('Find beat cuts'),
+            ),
             OutlinedButton(
               onPressed: target == null || !ready
                   ? null
                   : () => _review(target, editor),
               child: const Text('Review edit'),
             ),
-            OutlinedButton(
+            if (mode.allowsConnected) OutlinedButton(
               onPressed: target == null || !ready
                   ? null
                   : () => _reviewWithOpenAi(target, editor),

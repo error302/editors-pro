@@ -183,7 +183,7 @@ impl Clip {
 
     /// Editing source ranges is supported only when every segment has the
     /// same finite positive speed. Variable curves need integrated retiming.
-    pub(super) fn constant_speed_for_edit(&self) -> Result<f64, String> {
+    pub(crate) fn constant_speed_for_edit(&self) -> Result<f64, String> {
         let first = self.speed_curve.segments.first().ok_or("Clip has no speed segments")?;
         let speed = first.start_speed;
         if !speed.is_finite() || speed <= 0.0 || self.speed_curve.segments.iter().any(|s|

@@ -1,7 +1,9 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_localizations/flutter_localizations.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
+import 'package:image_picker/image_picker.dart';
 
 import 'core/theme/app_theme.dart';
 import 'features/cloud/presentation/cloud_screen.dart';
@@ -45,7 +47,7 @@ final routerProvider = Provider<GoRouter>((ref) {
       GoRoute(
         path: '/',
         name: 'home',
-        builder: (context, state) => const ProjectHomeScreen(),
+        builder: (context, state) => _studioSurface(const ProjectHomeScreen()),
       ),
       GoRoute(
         path: '/photo-ai-settings',
@@ -70,7 +72,11 @@ final routerProvider = Provider<GoRouter>((ref) {
         name: 'editor',
         builder: (context, state) {
           final projectId = state.pathParameters['projectId'] ?? '';
-          return EditorScreen(projectId: projectId);
+          final extra = state.extra;
+          return _studioSurface(EditorScreen(
+            projectId: projectId,
+            initialMedia: extra is List<XFile> ? extra : const [],
+          ));
         },
       ),
       GoRoute(
@@ -108,6 +114,11 @@ final routerProvider = Provider<GoRouter>((ref) {
     ],
   );
 });
+
+Widget _studioSurface(Widget child) => AnnotatedRegion<SystemUiOverlayStyle>(
+      value: SystemUiOverlayStyle.light,
+      child: Theme(data: AppTheme.darkTheme, child: child),
+    );
 
 class EditorsProApp extends ConsumerStatefulWidget {
   const EditorsProApp({super.key});

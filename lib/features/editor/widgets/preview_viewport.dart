@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:collection';
 import 'dart:developer' as developer;
+import 'dart:math' as math;
 import 'dart:ui' show FontFeature;
 
 import 'package:flutter/foundation.dart';
@@ -11,8 +12,10 @@ import '../../../core/extensions/context_extensions.dart';
 import '../../../core/services/engine_service.dart';
 import '../../../core/theme/app_theme.dart';
 import '../../../data/models/project_model.dart';
+import '../../../src/rust/api/bridge_api.dart' show KeyframeInfo;
 import '../../projects/providers/project_provider.dart';
 import '../providers/editor_provider.dart';
+import 'mobile_clip_tools.dart' show selectedTimelineClip;
 import 'safe_zones_overlay.dart';
 import 'text_overlay_handle.dart';
 import 'transform_handles.dart';
@@ -40,7 +43,7 @@ class PreviewViewport extends ConsumerStatefulWidget {
 }
 
 class _PreviewViewportState extends ConsumerState<PreviewViewport> {
-  /// PNG-encoded bytes for the current frame, or null when no frame
+  /// Encoded bytes for the current frame, or null when no frame
   /// is available.
   Uint8List? _currentFrameBytes;
 
@@ -68,7 +71,7 @@ class _PreviewViewportState extends ConsumerState<PreviewViewport> {
   }
 
   /// LRU cache of the last 10 rendered frames keyed by time position.
-  final _frameCache = _LruCache<int, Uint8List>(maxSize: 10);
+  final _frameCache = _LruCache<(int, int), Uint8List>(maxSize: 10);
 
   /// Whether a frame request is currently in-flight.
   bool _fetchingFrame = false;
@@ -97,7 +100,8 @@ class _PreviewViewportState extends ConsumerState<PreviewViewport> {
         (_, __) {
       _invalidateFrames();
     });
-    ref.listenManual(currentProjectProvider, (_, __) {
+    ref.listenManual(currentProjectProvider, (previous, next) {
+      if (previous?.id != next?.id) setState(() => _currentFrameBytes = null);
       _invalidateFrames();
     });
 
@@ -106,6 +110,8 @@ class _PreviewViewportState extends ConsumerState<PreviewViewport> {
       editorProvider.select((s) => s.isPlaying),
       _onPlaybackChanged,
     );
+    // Changing editor layout can replace the viewport while the clock runs.
+    if (ref.read(editorProvider).isPlaying) _startContinuousDecode();
   }
 
   @override
@@ -117,7 +123,6 @@ class _PreviewViewportState extends ConsumerState<PreviewViewport> {
   void _invalidateFrames() {
     _frameGeneration++;
     _frameCache.clear();
-    setState(() => _currentFrameBytes = null);
     _requestFrame(ref.read(editorProvider).currentTimeMs);
   }
 
@@ -160,8 +165,9 @@ class _PreviewViewportState extends ConsumerState<PreviewViewport> {
       }
       final fps = ref.read(currentProjectProvider)?.fps ?? 0;
       final frameInterval = fps > 0 ? 1000 / fps : 0;
-      final frameIndex =
-          frameInterval > 0 ? (state.currentTimeMs / frameInterval).floor() : -1;
+      final frameIndex = frameInterval > 0
+          ? (state.currentTimeMs / frameInterval).floor()
+          : -1;
       if (frameIndex == _lastDecodedFrameIndex) return;
       _lastDecodedFrameIndex = frameIndex;
       _requestFrame(state.currentTimeMs);
@@ -182,11 +188,21 @@ class _PreviewViewportState extends ConsumerState<PreviewViewport> {
       return;
     }
     final revision = ref.read(editorProvider).renderRevision;
-    final projectId = ref.read(currentProjectProvider)?.id;
+    final project = ref.read(currentProjectProvider);
+    final projectId = project?.id;
     final generation = _frameGeneration;
+    // Bound the long edge, including portrait projects. The native preview
+    // renders the same composition, then resizes and encodes it as JPEG.
+    final width = project?.width ?? 1920;
+    final height = project?.height ?? 1080;
+    final previewWidth =
+        ref.read(editorProvider).isPlaying && widget.frameLoader == null
+            ? math.max(1, (720 * width / math.max(width, height)).round())
+            : 0;
+    final cacheKey = (timeMs, previewWidth);
 
     // Check the cache first.
-    final cached = _frameCache.get(timeMs);
+    final cached = _frameCache.get(cacheKey);
     if (cached != null) {
       if (mounted) {
         setState(() {
@@ -198,8 +214,12 @@ class _PreviewViewportState extends ConsumerState<PreviewViewport> {
 
     _fetchingFrame = true;
     try {
-      final pngBytes = await (widget.frameLoader?.call(timeMs) ??
-          EngineService.instance.api.getFrame(timeMs: BigInt.from(timeMs)));
+      final apiTime = BigInt.from(timeMs);
+      final bytes = await (widget.frameLoader?.call(timeMs) ??
+          (previewWidth == 0
+              ? EngineService.instance.api.getFrame(timeMs: apiTime)
+              : EngineService.instance.api
+                  .getFramePreview(timeMs: apiTime, maxWidth: previewWidth)));
 
       if (!mounted) return;
       if (generation != _frameGeneration ||
@@ -211,10 +231,13 @@ class _PreviewViewportState extends ConsumerState<PreviewViewport> {
 
       // Only apply if the user hasn't moved on to a very different position.
       final currentTimeMs = ref.read(editorProvider).currentTimeMs;
-      if ((currentTimeMs - timeMs).abs() < 500) {
-        _frameCache.put(timeMs, pngBytes);
+      if (bytes.isNotEmpty &&
+          (ref.read(editorProvider).isPlaying
+              ? (currentTimeMs - timeMs).abs() < 500
+              : currentTimeMs == timeMs && previewWidth == 0)) {
+        _frameCache.put(cacheKey, bytes);
         setState(() {
-          _currentFrameBytes = pngBytes;
+          _currentFrameBytes = bytes;
         });
       }
     } catch (e) {
@@ -321,7 +344,7 @@ class _PreviewViewportState extends ConsumerState<PreviewViewport> {
                         ),
 
                       // Decoding indicator
-                      if (_fetchingFrame)
+                      if (_fetchingFrame && _currentFrameBytes == null)
                         const Positioned(
                           bottom: 8,
                           right: 8,
@@ -367,89 +390,91 @@ class _PreviewViewportState extends ConsumerState<PreviewViewport> {
         data: Theme.of(context)
             .copyWith(materialTapTargetSize: MaterialTapTargetSize.shrinkWrap),
         child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 4),
-        child: Row(
-          children: [
-            Expanded(
-              child: Semantics(
-                label: 'Playhead time',
-                child: Text(
-                  Duration(milliseconds: state.currentTimeMs).formatted,
-                  textAlign: TextAlign.center,
-                  overflow: TextOverflow.ellipsis,
-                  style: context.textTheme.labelMedium?.copyWith(
-                    fontFeatures: const [FontFeature.tabularFigures()],
-                  ),
+          padding: const EdgeInsets.symmetric(horizontal: 4),
+          child: Row(
+            children: [
+              Expanded(
+                child: Semantics(
+                  label: 'Playhead time',
+                  child: FittedBox(
+                      fit: BoxFit.scaleDown,
+                      child: Text(
+                        Duration(milliseconds: state.currentTimeMs).formatted,
+                        textAlign: TextAlign.center,
+                        style: context.textTheme.labelMedium?.copyWith(
+                          fontFeatures: const [FontFeature.tabularFigures()],
+                        ),
+                      )),
                 ),
               ),
-            ),
-            IconButton(
-              tooltip: 'Previous frame',
-              padding: EdgeInsets.zero,
-              constraints: const BoxConstraints(minWidth: 36, minHeight: 36),
-              onPressed:
-                  hasMedia && state.currentTimeMs > 0 ? () => step(-1) : null,
-              icon: const Icon(Icons.skip_previous, size: 20),
-            ),
-            IconButton.filledTonal(
-              tooltip: state.isPlaying ? 'Pause' : 'Play',
-              padding: EdgeInsets.zero,
-              constraints: const BoxConstraints(minWidth: 40, minHeight: 36),
-              onPressed: hasMedia ? editor.togglePlayback : null,
-              icon: Icon(state.isPlaying ? Icons.pause : Icons.play_arrow,
-                  size: 22),
-            ),
-            IconButton(
-              tooltip: 'Next frame',
-              padding: EdgeInsets.zero,
-              constraints: const BoxConstraints(minWidth: 36, minHeight: 36),
-              onPressed: hasMedia && state.currentTimeMs < state.durationMs
-                  ? () => step(1)
-                  : null,
-              icon: const Icon(Icons.skip_next, size: 20),
-            ),
-            Expanded(
-              child: Semantics(
-                label: 'Project duration',
-                child: Text(
-                  Duration(milliseconds: state.durationMs).formatted,
-                  textAlign: TextAlign.center,
-                  overflow: TextOverflow.ellipsis,
-                  style: context.textTheme.labelSmall?.copyWith(
-                    color: AppTheme.textSecondary,
-                    fontFeatures: const [FontFeature.tabularFigures()],
-                  ),
-                ),
-              ),
-            ),
-            GestureDetector(
-              onLongPress: _showSafeZonePicker,
-              child: IconButton(
-                tooltip: 'Safe zones',
-                isSelected: _showSafeZones,
+              IconButton(
+                tooltip: 'Previous frame',
                 padding: EdgeInsets.zero,
-                constraints:
-                    const BoxConstraints(minWidth: 36, minHeight: 36),
-                onPressed: () =>
-                    setState(() => _showSafeZones = !_showSafeZones),
-                icon: const Icon(Icons.crop_free, size: 17),
+                constraints: const BoxConstraints(minWidth: 36, minHeight: 36),
+                onPressed:
+                    hasMedia && state.currentTimeMs > 0 ? () => step(-1) : null,
+                icon: const Icon(Icons.skip_previous, size: 20),
               ),
-            ),
-            // Real per-track/master meters. The desktop layout exposes this
-            // in the viewer toolbar; phones need it here or the meters are
-            // unreachable on the primary target.
-            IconButton(
-              tooltip: 'Audio meters',
-              isSelected: state.showAudioMeterBridge,
-              padding: EdgeInsets.zero,
-              constraints: const BoxConstraints(minWidth: 36, minHeight: 36),
-              onPressed: () =>
-                  ref.read(editorProvider.notifier).toggleAudioMeterBridge(),
-              icon: const Icon(Icons.graphic_eq, size: 17),
-            ),
-          ],
+              IconButton.filledTonal(
+                tooltip: state.isPlaying ? 'Pause' : 'Play',
+                padding: EdgeInsets.zero,
+                constraints: const BoxConstraints(minWidth: 40, minHeight: 36),
+                onPressed: hasMedia ? editor.togglePlayback : null,
+                icon: Icon(state.isPlaying ? Icons.pause : Icons.play_arrow,
+                    size: 22),
+              ),
+              IconButton(
+                tooltip: 'Next frame',
+                padding: EdgeInsets.zero,
+                constraints: const BoxConstraints(minWidth: 36, minHeight: 36),
+                onPressed: hasMedia && state.currentTimeMs < state.durationMs
+                    ? () => step(1)
+                    : null,
+                icon: const Icon(Icons.skip_next, size: 20),
+              ),
+              Expanded(
+                child: Semantics(
+                  label: 'Project duration',
+                  child: FittedBox(
+                      fit: BoxFit.scaleDown,
+                      child: Text(
+                        Duration(milliseconds: state.durationMs).formatted,
+                        textAlign: TextAlign.center,
+                        style: context.textTheme.labelSmall?.copyWith(
+                          color: AppTheme.textSecondary,
+                          fontFeatures: const [FontFeature.tabularFigures()],
+                        ),
+                      )),
+                ),
+              ),
+              GestureDetector(
+                onLongPress: _showSafeZonePicker,
+                child: IconButton(
+                  tooltip: 'Safe zones',
+                  isSelected: _showSafeZones,
+                  padding: EdgeInsets.zero,
+                  constraints:
+                      const BoxConstraints(minWidth: 36, minHeight: 36),
+                  onPressed: () =>
+                      setState(() => _showSafeZones = !_showSafeZones),
+                  icon: const Icon(Icons.crop_free, size: 17),
+                ),
+              ),
+              // Real per-track/master meters. The desktop layout exposes this
+              // in the viewer toolbar; phones need it here or the meters are
+              // unreachable on the primary target.
+              IconButton(
+                tooltip: 'Audio meters',
+                isSelected: state.showAudioMeterBridge,
+                padding: EdgeInsets.zero,
+                constraints: const BoxConstraints(minWidth: 36, minHeight: 36),
+                onPressed: () =>
+                    ref.read(editorProvider.notifier).toggleAudioMeterBridge(),
+                icon: const Icon(Icons.graphic_eq, size: 17),
+              ),
+            ],
+          ),
         ),
-      ),
       ),
     );
   }
@@ -782,74 +807,39 @@ class _PreviewViewportState extends ConsumerState<PreviewViewport> {
       return const SizedBox.shrink();
     }
 
-    // Don't show transform handles for text clips (those use TextOverlayHandle)
-    ClipModel? selectedClip;
-    TrackModel? selectedTrack;
-    for (final track in project.tracks) {
-      for (final clip in track.clips) {
-        if (clip.id == editorState.selectedClipId) {
-          selectedClip = clip;
-          selectedTrack = track;
-          break;
-        }
-      }
-      if (selectedClip != null) break;
-    }
-
-    if (selectedClip == null) return const SizedBox.shrink();
-    if (selectedTrack?.trackType == TrackType.text) {
+    final (track, clip) =
+        selectedTimelineClip(project, editorState.selectedClipId);
+    if (track == null ||
+        clip == null ||
+        track.trackType != TrackType.video ||
+        !track.visible ||
+        track.locked ||
+        clip.locked ||
+        editorState.isPlaying ||
+        editorState.isImporting ||
+        editorState.isExporting ||
+        editorState.currentTimeMs < clip.startMs ||
+        editorState.currentTimeMs >= clip.startMs + clip.durationMs ||
+        !EngineService.instance.isInitialized) {
       return const SizedBox.shrink();
     }
-    final selectedClipId = selectedClip.id;
-
-    // Calculate clip bounds relative to the preview area
-    // Use a default centered rect for video/image clips
-    // In a full implementation, this would be derived from keyframe data
-    final bounds = Rect.fromCenter(
-      center: const Offset(160, 90), // Center of 16:9 preview at 320x180
-      width: 200,
-      height: 112,
+    final asset = project.mediaAssets
+        .where((asset) => asset.id == clip.assetId)
+        .firstOrNull;
+    final canvas = Size(project.width.toDouble(), project.height.toDouble());
+    final source = Size(
+      (asset?.width ?? project.width).toDouble(),
+      (asset?.height ?? project.height).toDouble(),
     );
-
-    return TransformHandles(
-      bounds: bounds,
-      rotation: 0.0,
-      isSelected: true,
-      onMove: (delta) {
-        // Convert pixel delta to normalized position and update via keyframe
-        final normalizedDx = delta.dx / 320; // approximate preview width
-        final normalizedDy = delta.dy / 180; // approximate preview height
-        ref.read(editorProvider.notifier).updateClipTransform(
-              clipId: selectedClipId,
-              property: 'position_x',
-              delta: normalizedDx,
-            );
-        ref.read(editorProvider.notifier).updateClipTransform(
-              clipId: selectedClipId,
-              property: 'position_y',
-              delta: normalizedDy,
-            );
-      },
-      onScaleStart: (handleType) {
-        // Track initial scale for this handle type
-      },
-      onScaleUpdate: (delta) {
-        // Convert pixel delta to normalized scale change
-        final scaleDelta = 1.0 + (delta.dx + delta.dy) / 400;
-        ref.read(editorProvider.notifier).updateClipTransform(
-              clipId: selectedClipId,
-              property: 'scale',
-              delta: scaleDelta - 1.0,
-            );
-      },
-      onRotate: (angleDelta) {
-        // Add a rotation keyframe at the current time
-        ref.read(editorProvider.notifier).updateClipTransform(
-              clipId: selectedClip!.id,
-              property: 'rotation',
-              delta: angleDelta,
-            );
-      },
+    return Positioned.fill(
+      child: _ClipTransformOverlay(
+        key: ValueKey((project.id, clip.id, editorState.currentTimeMs)),
+        clipId: clip.id,
+        timeMs: editorState.currentTimeMs,
+        revision: editorState.renderRevision,
+        canvas: canvas,
+        source: source.isEmpty ? canvas : source,
+      ),
     );
   }
 
@@ -916,6 +906,158 @@ class _PreviewViewportState extends ConsumerState<PreviewViewport> {
 // ═══════════════════════════════════════════════════════════════════════
 // Overlay Toggle Button
 // ═══════════════════════════════════════════════════════════════════════
+
+class _ClipTransformOverlay extends ConsumerStatefulWidget {
+  const _ClipTransformOverlay({
+    required super.key,
+    required this.clipId,
+    required this.timeMs,
+    required this.revision,
+    required this.canvas,
+    required this.source,
+  });
+
+  final String clipId;
+  final int timeMs;
+  final int revision;
+  final Size canvas;
+  final Size source;
+
+  @override
+  ConsumerState<_ClipTransformOverlay> createState() =>
+      _ClipTransformOverlayState();
+}
+
+class _ClipTransformOverlayState extends ConsumerState<_ClipTransformOverlay> {
+  static const _defaults = {
+    'position_x': 0.0,
+    'position_y': 0.0,
+    'scale': 1.0,
+    'rotation': 0.0,
+  };
+
+  late Future<Map<String, double>> _values = _loadValues();
+  final _draft = <String, double>{};
+  bool _saving = false;
+
+  @override
+  void didUpdateWidget(_ClipTransformOverlay oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.revision != widget.revision && !_saving) {
+      _values = _loadValues();
+    }
+  }
+
+  Future<Map<String, double>> _loadValues() async {
+    final api = EngineService.instance.api;
+    final clipId = widget.clipId;
+    final time = widget.timeMs;
+    final entries = await Future.wait(_defaults.entries.map((entry) async {
+      final points =
+          await api.getKeyframes(clipId: clipId, property: entry.key);
+      return MapEntry(entry.key, _sample(points, time, entry.value));
+    }));
+    return Map.fromEntries(entries);
+  }
+
+  // Match the native keyframe interpolation at the selected timestamp.
+  double _sample(List<KeyframeInfo> points, int time, double defaultValue) {
+    if (points.isEmpty) return defaultValue;
+    if (time <= points.first.timeMs) return points.first.value;
+    final next = points.indexWhere((point) => point.timeMs > time);
+    if (next < 0) return points.last.value;
+    final before = points[next - 1];
+    final after = points[next];
+    final t = (time - before.timeMs) / (after.timeMs - before.timeMs);
+    final eased = switch (before.easingName) {
+      'Ease In' => t * t * t,
+      'Ease Out' => 1 - math.pow(1 - t, 3),
+      'Ease In-Out' ||
+      'Cubic Bezier' =>
+        t < 0.5 ? 4 * t * t * t : 1 - math.pow(2 - 2 * t, 3) / 2,
+      _ => t,
+    };
+    return before.value + (after.value - before.value) * eased;
+  }
+
+  Future<void> _commit() async {
+    if (_draft.isEmpty || _saving) return;
+    setState(() => _saving = true);
+    try {
+      await ref.read(editorProvider.notifier).updateClipTransform(
+            clipId: widget.clipId,
+            timeMs: widget.timeMs,
+            values: Map.of(_draft),
+          );
+    } catch (error) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Could not save the clip transform')),
+        );
+      }
+      developer.log('Clip transform failed: $error', name: 'PreviewViewport');
+    } finally {
+      if (mounted) {
+        setState(() {
+          _draft.clear();
+          _saving = false;
+          _values = _loadValues();
+        });
+      }
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return FutureBuilder(
+      future: _values,
+      builder: (context, snapshot) {
+        final stored = snapshot.data;
+        if (stored == null || snapshot.hasError) return const SizedBox.shrink();
+        return LayoutBuilder(builder: (context, constraints) {
+          final viewport = constraints.biggest;
+          if (viewport.isEmpty) return const SizedBox.shrink();
+          final xRatio = viewport.width / widget.canvas.width;
+          final yRatio = viewport.height / widget.canvas.height;
+          final fitted =
+              applyBoxFit(BoxFit.contain, widget.source, viewport).destination;
+          double value(String property) =>
+              _draft[property] ?? stored[property]!;
+          final center = viewport.center(Offset(
+            value('position_x') * xRatio,
+            value('position_y') * yRatio,
+          ));
+          final scale = value('scale').clamp(0.05, 8.0);
+          return TransformHandles(
+            bounds: Rect.fromCenter(
+              center: center,
+              width: fitted.width * scale,
+              height: fitted.height * scale,
+            ),
+            rotation: value('rotation') * math.pi / 180,
+            enabled:
+                !_saving && snapshot.connectionState == ConnectionState.done,
+            onMove: (delta) => setState(() {
+              _draft['position_x'] = (value('position_x') + delta.dx / xRatio)
+                  .clamp(-widget.canvas.width, widget.canvas.width);
+              _draft['position_y'] = (value('position_y') + delta.dy / yRatio)
+                  .clamp(-widget.canvas.height, widget.canvas.height);
+            }),
+            onScale: (ratio) => setState(() {
+              _draft['scale'] = (scale * ratio).clamp(0.05, 8.0);
+            }),
+            onRotate: (radians) => setState(() {
+              final degrees = value('rotation') + radians * 180 / math.pi;
+              _draft['rotation'] = (degrees + 180) % 360 - 180;
+            }),
+            onEnd: _commit,
+            onCancel: () => setState(_draft.clear),
+          );
+        });
+      },
+    );
+  }
+}
 
 /// A compact toggle button for the overlay toolbar.
 class _OverlayToggleButton extends StatelessWidget {

@@ -250,6 +250,15 @@ impl AudioDecoder {
         target_sample_rate: u32,
         target_channels: u32,
     ) -> Result<DecodedAudio, String> {
+        self.decode_with_limit(target_sample_rate, target_channels, None)
+    }
+
+    pub fn decode_with_limit(
+        &self,
+        target_sample_rate: u32,
+        target_channels: u32,
+        max_samples: Option<usize>,
+    ) -> Result<DecodedAudio, String> {
         if target_sample_rate == 0 || target_sample_rate > i32::MAX as u32 || !(1..=2).contains(&target_channels) {
             return Err("Decoded audio requires a valid sample rate and mono or stereo output".into());
         }
@@ -348,6 +357,9 @@ impl AudioDecoder {
                             append_packed_f32(&frame, target_channels, &mut all_samples)?;
                         }
 
+                        if max_samples.is_some_and(|limit| all_samples.len() > limit) {
+                            return Err("Audio exceeds the local analysis duration limit".into());
+                        }
                         frame = ff::util::frame::Audio::empty();
                     }
                     Err(ff::Error::Other {
@@ -371,6 +383,9 @@ impl AudioDecoder {
                                     .flush(&mut resampled)
                                     .map_err(|e| format!("Resampler flush failed: {}", e))?;
                                 let sample_count = append_packed_f32(&resampled, target_channels, &mut all_samples)?;
+                                if max_samples.is_some_and(|limit| all_samples.len() > limit) {
+                                    return Err("Audio exceeds the local analysis duration limit".into());
+                                }
                                 if delay.is_none() || sample_count == 0 {
                                     break;
                                 }
@@ -512,6 +527,15 @@ impl AudioDecoder {
         _target_channels: u32,
     ) -> Result<DecodedAudio, String> {
         Err("FFmpeg is not available. Enable the 'ffmpeg' feature.".to_string())
+    }
+
+    pub fn decode_with_limit(
+        &self,
+        sample_rate: u32,
+        channels: u32,
+        _max_samples: Option<usize>,
+    ) -> Result<DecodedAudio, String> {
+        self.decode_all(sample_rate, channels)
     }
 
     pub fn decode_range(

@@ -177,6 +177,13 @@ complete.
 - Support workflows and privacy/data-deletion requests.
 - Commercial experiments only with owner approval.
 
+## Local AI and Play launch work
+
+- Ship local audio analysis through reviewable, undoable timeline proposals. Keep edge silence trims and beat cuts available without a provider.
+- Bring up offline captions next with a pinned Whisper runtime and small multilingual weights. OpenAI publishes the Whisper code and weights under MIT, and whisper.cpp has a separate MIT notice. The Model Centre needs verified bytes, licence notices, a cancellable installation, and removable local storage. Test captions across selected-clip offsets, language selection, edits, undo, and preview/export. [Whisper licence](https://github.com/openai/whisper#license) · [whisper.cpp licence](https://github.com/ggml-org/whisper.cpp/blob/master/LICENSE)
+- Evaluate commercially licensed still and video models independently for segmentation, tracking, face detection, and reframing. Scene detection, interior silence, audio enhancement, and automatic colour correction need reviewable editing outputs and device performance checks.
+- Keep connected AI behind per-request consent. Add hosted credits when metering and verified commercial infrastructure exist. See [MONETIZATION.md](MONETIZATION.md) for Play products and entitlement prerequisites.
+
 ## Current position and next task
 
 - **Done this session:** host baseline, and real metering from the native mixer

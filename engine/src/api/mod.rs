@@ -25,7 +25,6 @@ use crate::audio::mixer::{
     measure_audio_meters, AudioBuffer, AudioMixer, AudioMetersResult, TrackAudioSource,
     VolumeEnvelope,
 };
-use crate::audio::transcription::TranscriptionEngine;
 use crate::audio::waveform::WaveformData;
 use crate::decoder::hardware::HardwareDecoder;
 use crate::decoder::VideoInfo;
@@ -115,8 +114,6 @@ pub struct EditorsProEngine {
     cache_dir: String,
     /// Whether to automatically generate proxies when importing high-res media
     auto_proxy_enabled: bool,
-    /// Transcription engine for audio-to-text conversion (Whisper placeholder)
-    transcription_engine: TranscriptionEngine,
     /// Phase B.12: decoded-frame cache.
     ///
     /// Keyed by `"{asset_id}:{source_time_ms}"`. Stores the most recently
@@ -181,7 +178,6 @@ impl EditorsProEngine {
             proxy_manager: ProxyManager::new(ProxyQuality::P480),
             cache_dir: String::new(),
             auto_proxy_enabled: true,
-            transcription_engine: TranscriptionEngine::new(),
             frame_cache: crate::storage::lru_cache::LruCache::with_budget_mb(256),
             marker_manager: crate::effects::markers::MarkerManager::new(),
             track_mixer_state: std::collections::HashMap::new(),
@@ -1325,34 +1321,13 @@ impl EditorsProEngine {
         Ok((r, g, b))
     }
 
-    /// Transcribe audio from a media asset using the TranscriptionEngine.
-    ///
-    /// Uses the engine's simulation mode for development (real Whisper
-    /// integration will replace the simulation when whisper-rs is added).
-    /// Returns a `TranscriptionResult` with timestamped segments.
+    /// Reject requests until an actual speech recognizer is installed.
     pub fn transcribe_audio(
         &mut self,
-        asset_id: &str,
-        language: &str,
+        _asset_id: &str,
+        _language: &str,
     ) -> Result<crate::audio::transcription::TranscriptionResult, String> {
-        let project = self.project.as_ref().ok_or("No project open")?;
-        let asset = project
-            .find_media_asset(asset_id)
-            .ok_or_else(|| format!("Asset {} not found", asset_id))?;
-        let file_path = asset.file_path.clone();
-        drop(project); // Release the borrow
-
-        let config = crate::audio::transcription::TranscriptionConfig {
-            language: if language.is_empty() {
-                "auto".to_string()
-            } else {
-                language.to_string()
-            },
-            ..Default::default()
-        };
-
-        self.transcription_engine
-            .transcribe(&file_path, &config, None)
+        Err("Offline captions require a real speech model, which is unavailable in this build".into())
     }
 
     /// Toggle an effect with complete undo support.
@@ -1929,16 +1904,29 @@ impl EditorsProEngine {
         }
 
         self.duck_background_audio(start_ms, end_ms, sample_rate, &source_tracks, &mut sources)?;
-        let mixed = if sources.is_empty() {
-            AudioBuffer::new(sample_rate, channels, duration_ms)
+        let (mixed, gain_reductions) = if sources.is_empty() {
+            (
+                AudioBuffer::new(sample_rate, channels, duration_ms),
+                Vec::new(),
+            )
         } else {
-            mixer.mix_sources(&sources, duration_ms)
+            mixer.mix_sources_measured(&sources, duration_ms)
         };
 
         // Phase F.6: measure real per-track and master meters from the audio
         // just rendered. Kept un-throttled because the measurement runs in the
         // same pass as mixing and needs to stay in sync with what is playing.
         let mut meters = measure_audio_meters(&source_tracks, &sources, &mixed);
+        // Attach the dynamics stage's measured reduction so the compressor UI
+        // can show what actually happened instead of a static estimate.
+        for track in &mut meters.tracks {
+            track.gain_reduction_db = source_tracks
+                .iter()
+                .zip(gain_reductions.iter())
+                .filter(|(track_id, _)| track_id.as_str() == track.track_id.as_str())
+                .map(|(_, reduction)| f64::from(*reduction))
+                .fold(0.0, f64::max);
+        }
         meters.sequence = self
             .meters_sequence
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed)

@@ -684,6 +684,13 @@ fn dispatch_method(
             let duration_ms = parse_u64(args, "duration_ms");
             to_json_string(api.mix_audio_at_time(start_ms, duration_ms))
         }
+        "analyze_clip_audio" => {
+            let Some(clip_id) = args.get("clip_id").and_then(|value| value.as_str()) else {
+                return to_json_err("missing 'clip_id'");
+            };
+            let beats = args.get("beats").and_then(|value| value.as_bool()).unwrap_or(false);
+            to_json_string(api.analyze_clip_audio(clip_id, beats))
+        }
         "get_waveform" => {
             let asset_id = match args.get("asset_id").and_then(|v| v.as_str()) {
                 Some(a) => a.to_string(),
@@ -1057,25 +1064,8 @@ fn dispatch_method(
         }
 
         // ─── Transcription ───────────────────────────────────────────────
-        "transcribe_audio" => {
-            let asset_id = match args.get("asset_id").and_then(|v| v.as_str()) {
-                Some(a) => a.to_string(),
-                None => return to_json_err("missing 'asset_id'"),
-            };
-            let language = args.get("language").and_then(|v| v.as_str()).unwrap_or("auto").to_string();
-            to_json_string(api.transcribe_audio(asset_id, language))
-        }
-        "add_subtitles_from_transcription" => {
-            let asset_id = match args.get("asset_id").and_then(|v| v.as_str()) {
-                Some(a) => a.to_string(),
-                None => return to_json_err("missing 'asset_id'"),
-            };
-            let track_id = match args.get("track_id").and_then(|v| v.as_str()) {
-                Some(t) => t.to_string(),
-                None => return to_json_err("missing 'track_id'"),
-            };
-            to_json_string(api.add_subtitles_from_transcription(asset_id, track_id))
-        }
+        "transcribe_audio" | "add_subtitles_from_transcription" =>
+            to_json_err("Offline captions require a real speech model, which is unavailable in this build"),
 
         // ─── Proxy Workflow ──────────────────────────────────────────────
         "generate_proxy" => {

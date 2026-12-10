@@ -1,4 +1,5 @@
 import 'dart:collection';
+import 'dart:io';
 import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
@@ -143,9 +144,9 @@ class _TimelinePanelState extends ConsumerState<TimelinePanel> {
     final totalWidth = duration * pixelsPerMs + (widget.compact ? 48 : 0);
     final tracksHeight = tracks.length * AppTheme.trackHeight;
 
-    final assetNames = <String, String>{
+    final assets = {
       for (final asset in project?.mediaAssets ?? <MediaAssetModel>[])
-        asset.id: asset.fileName,
+        asset.id: asset,
     };
 
     final hasTracks = tracks.isNotEmpty;
@@ -229,7 +230,7 @@ class _TimelinePanelState extends ConsumerState<TimelinePanel> {
                                                   compact: widget.compact,
                                                   selectedClipId: editorState
                                                       .selectedClipId,
-                                                  assetNames: assetNames,
+                                                  assets: assets,
                                                   waveformCache: _waveformCache,
                                                   onClipTap: (clipId, timeMs) {
                                                     ref
@@ -641,7 +642,7 @@ class _TrackRow extends StatelessWidget {
     required this.zoomLevel,
     required this.compact,
     required this.selectedClipId,
-    required this.assetNames,
+    required this.assets,
     required this.waveformCache,
     required this.onClipTap,
     required this.onTrim,
@@ -653,7 +654,7 @@ class _TrackRow extends StatelessWidget {
   final double zoomLevel;
   final bool compact;
   final String? selectedClipId;
-  final Map<String, String> assetNames;
+  final Map<String, MediaAssetModel> assets;
   final _LruCache<String, List<double>> waveformCache;
   final void Function(String clipId, int? timeMs) onClipTap;
   final void Function(String clipId, int timeMs, bool trimStart) onTrim;
@@ -687,7 +688,7 @@ class _TrackRow extends StatelessWidget {
               child: _DraggableClipWidget(
                 clip: clip,
                 trackType: track.trackType,
-                clipName: assetNames[clip.assetId],
+                asset: assets[clip.assetId],
                 isSelected: isSelected,
                 pixelsPerMs: pixelsPerMs,
                 onTap: (x) {
@@ -742,7 +743,7 @@ class _DraggableClipWidget extends StatefulWidget {
   const _DraggableClipWidget({
     required this.clip,
     required this.trackType,
-    required this.clipName,
+    required this.asset,
     required this.isSelected,
     required this.pixelsPerMs,
     required this.onTap,
@@ -753,7 +754,7 @@ class _DraggableClipWidget extends StatefulWidget {
 
   final ClipModel clip;
   final TrackType trackType;
-  final String? clipName;
+  final MediaAssetModel? asset;
   final bool isSelected;
   final double pixelsPerMs;
   final ValueChanged<double> onTap;
@@ -779,13 +780,16 @@ class _DraggableClipWidgetState extends State<_DraggableClipWidget> {
   @override
   Widget build(BuildContext context) {
     final clip = widget.clip;
-    final label = widget.clipName ?? _trackTypeLabel(widget.trackType);
+    final label = widget.asset?.fileName ?? _trackTypeLabel(widget.trackType);
+    final thumbnail = widget.asset?.thumbnailPath ??
+        (widget.asset?.mediaType == MediaType.image
+            ? widget.asset?.filePath
+            : null);
     final width = clip.durationMs * widget.pixelsPerMs;
     final color = _trackColor(widget.trackType);
     // Selected clips read as outlined media, not a filled blue block.
-    final borderColor = widget.isSelected
-        ? StudioColors.blue
-        : color.withValues(alpha: 0.5);
+    final borderColor =
+        widget.isSelected ? StudioColors.blue : color.withValues(alpha: 0.5);
 
     return Semantics(
       button: true,
@@ -843,8 +847,41 @@ class _DraggableClipWidgetState extends State<_DraggableClipWidget> {
             ),
             child: Stack(
               children: [
+                if (widget.trackType == TrackType.video &&
+                    thumbnail != null &&
+                    thumbnail.isNotEmpty &&
+                    width > 36)
+                  Positioned(
+                    left: 0,
+                    top: 0,
+                    bottom: 0,
+                    width: math.min(width, 76),
+                    child: ClipRRect(
+                      borderRadius: const BorderRadius.horizontal(
+                        left: Radius.circular(5),
+                      ),
+                      child: ShaderMask(
+                        blendMode: BlendMode.dstIn,
+                        shaderCallback: (rect) => const LinearGradient(
+                          colors: [
+                            Colors.white,
+                            Colors.white,
+                            Colors.transparent
+                          ],
+                          stops: [0, 0.55, 1],
+                        ).createShader(rect),
+                        child: Image.file(
+                          File(thumbnail),
+                          fit: BoxFit.cover,
+                          cacheHeight: 160,
+                          errorBuilder: (_, __, ___) => const SizedBox.shrink(),
+                        ),
+                      ),
+                    ),
+                  ),
                 if (widget.waveformPeaks case final peaks?
-                    when peaks.isNotEmpty)
+                    when widget.trackType == TrackType.audio &&
+                        peaks.isNotEmpty)
                   Positioned.fill(
                     child: ClipRRect(
                       borderRadius: BorderRadius.circular(4),
@@ -861,13 +898,17 @@ class _DraggableClipWidgetState extends State<_DraggableClipWidget> {
                     left: widget.isSelected ? 14 : 7,
                     right: widget.isSelected ? 14 : 7,
                     child: Align(
-                      alignment: Alignment.centerLeft,
+                      alignment: thumbnail == null
+                          ? Alignment.centerLeft
+                          : Alignment.bottomLeft,
                       child: Text(
                         label,
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
                         style: context.textTheme.labelSmall
-                            ?.copyWith(color: Colors.white),
+                            ?.copyWith(color: Colors.white, shadows: const [
+                          Shadow(color: Colors.black, blurRadius: 6),
+                        ]),
                       ),
                     ),
                   ),

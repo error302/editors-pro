@@ -35,6 +35,13 @@ const _kEffectCategories = [
   'Keying',
 ];
 
+const _lookCollections = <String, Set<String>>{
+  'Everyday': {'clean', 'cool', 'warm'},
+  'Cinema': {'cinematic', 'dramatic', 'soft_film', 'noir', 'bleach'},
+  'Film & tape': {'vintage', 'film_stock', 'vhs_89'},
+  'Creative': {'neon_nights', 'dreamscape', 'miniature', 'datamosh'},
+};
+
 /// Convenience so call sites can keep the historical name.
 typedef EffectStudio = EffectCatalog;
 
@@ -60,6 +67,7 @@ class _EffectCatalogState extends ConsumerState<EffectCatalog> {
   final _searchController = TextEditingController();
   String _query = '';
   String _category = 'All';
+  String _lookCollection = 'All';
   bool _favoritesOnly = false;
   bool _searching = false;
   bool _showCompactLookControls = false;
@@ -446,7 +454,10 @@ class _EffectCatalogState extends ConsumerState<EffectCatalog> {
       if (_favoritesOnly && !_favoriteFilterNames.contains(filter.name)) {
         return false;
       }
-      if (query.isEmpty && _category != 'All' && filter.category != _category) {
+      if (query.isEmpty &&
+          !_favoritesOnly &&
+          _category != 'All' &&
+          filter.category != _category) {
         return false;
       }
       if (query.isEmpty) return true;
@@ -462,7 +473,12 @@ class _EffectCatalogState extends ConsumerState<EffectCatalog> {
     final filtered = _favoritesOnly
         ? _looks.where((look) => _favoriteLookIds.contains(look.id))
         : _looks;
-    if (query.isEmpty) return filtered.toList();
+    if (query.isEmpty) {
+      final collection = _lookCollections[_lookCollection];
+      return collection == null || _favoritesOnly
+          ? filtered.toList()
+          : filtered.where((look) => collection.contains(look.id)).toList();
+    }
     return filtered
         .where((look) =>
             look.name.toLowerCase().contains(query) ||
@@ -470,24 +486,24 @@ class _EffectCatalogState extends ConsumerState<EffectCatalog> {
         .toList();
   }
 
-  /// Real frame of the selected clip, used as the library tile artwork.
-  /// It is the clip's own thumbnail, never a stock image implying that an
-  /// effect has been rendered; the true graded frame is the canvas preview.
-  /// Renders the library artwork through the native grade for the selected
-  /// clip. Runs once per clip; each tile updates as its frame arrives and a
-  /// failed grade simply keeps the ungraded fallback.
+  /// Grade thumbnails for the active collection through the native pipeline.
+  /// Leave the renderer available to the viewer during playback.
   void _primeThumbnails() {
-    final clipId = ref.read(editorProvider).selectedClipId;
-    if (clipId == null) return;
+    final state = ref.read(editorProvider);
+    final clipId = state.selectedClipId;
+    final generation = ++_thumbnailGeneration;
+    if (clipId == null || state.isPlaying || _tab > 1) return;
     if (_thumbnailClipId != clipId) {
       _thumbnailClipId = clipId;
       _thumbnails.clear();
       _thumbFailures.clear();
     }
-    final generation = ++_thumbnailGeneration;
-    final timeMs = ref.read(editorProvider).currentTimeMs;
-    unawaited(_primeLookThumbnails(clipId, generation, timeMs));
-    unawaited(_primeFilterThumbnails(clipId, generation, timeMs));
+    final timeMs = state.currentTimeMs;
+    if (_tab == 0) {
+      unawaited(_primeLookThumbnails(clipId, generation, timeMs));
+    } else {
+      unawaited(_primeFilterThumbnails(clipId, generation, timeMs));
+    }
   }
 
   Future<void> _primeLookThumbnails(
@@ -495,7 +511,7 @@ class _EffectCatalogState extends ConsumerState<EffectCatalog> {
     int generation,
     int timeMs,
   ) async {
-    for (final look in _looks) {
+    for (final look in _visibleLooks) {
       if (!mounted || generation != _thumbnailGeneration) return;
       final key = 'look:${look.id}';
       if (_thumbnails.containsKey(key) || _thumbFailures.contains(key)) {
@@ -523,7 +539,7 @@ class _EffectCatalogState extends ConsumerState<EffectCatalog> {
     int generation,
     int timeMs,
   ) async {
-    for (final filter in _filters) {
+    for (final filter in _visibleFilters) {
       if (!mounted || generation != _thumbnailGeneration) return;
       final key = 'fx:${filter.name}';
       if (_thumbnails.containsKey(key) || _thumbFailures.contains(key)) {
@@ -585,6 +601,14 @@ class _EffectCatalogState extends ConsumerState<EffectCatalog> {
       _loadEffects();
       _primeThumbnails();
     });
+    ref.listen(editorProvider.select((state) => state.isPlaying), (_, playing) {
+      // Thumbnail grades share the native compositor with the live viewer.
+      if (playing) {
+        _thumbnailGeneration++;
+      } else {
+        _primeThumbnails();
+      }
+    });
     ref.listen(editorProvider.select((state) => state.renderRevision), (_, __) {
       _loadEffects();
     });
@@ -620,9 +644,15 @@ class _EffectCatalogState extends ConsumerState<EffectCatalog> {
                     Expanded(
                       child: StudioSegmented(
                         semanticLabel: 'Effect library sections',
-                        items: const ['Looks', 'Visual FX', 'Stack', 'Saved'],
+                        items: [
+                          'Looks',
+                          constraints.maxWidth < 350 ? 'FX' : 'Visual FX',
+                          'Stack',
+                          'Saved',
+                        ],
                         index: _tab,
-                        onChanged: (index) => setState(() => _tab = index),
+                        onChanged: (index) =>
+                            _updateBrowser(() => _tab = index),
                       ),
                     ),
                     const SizedBox(width: 4),
@@ -639,10 +669,12 @@ class _EffectCatalogState extends ConsumerState<EffectCatalog> {
                     ),
                     StudioTapTarget(
                       label: _favoritesOnly ? 'Show all' : 'Show favourites',
-                      onTap: () =>
-                          setState(() => _favoritesOnly = !_favoritesOnly),
+                      onTap: () => _updateBrowser(
+                          () => _favoritesOnly = !_favoritesOnly),
                       child: Icon(
-                        _favoritesOnly ? Icons.star : Icons.star_border,
+                        _favoritesOnly
+                            ? Icons.bookmark
+                            : Icons.bookmark_border_rounded,
                         size: 20,
                         color: _favoritesOnly
                             ? StudioColors.warning
@@ -679,7 +711,7 @@ class _EffectCatalogState extends ConsumerState<EffectCatalog> {
                       borderSide: BorderSide.none,
                     ),
                   ),
-                  onChanged: (value) => setState(() => _query = value),
+                  onChanged: (value) => _updateBrowser(() => _query = value),
                 ),
               ),
             if (_busy) const LinearProgressIndicator(minHeight: 2),
@@ -699,9 +731,14 @@ class _EffectCatalogState extends ConsumerState<EffectCatalog> {
     });
   }
 
+  void _updateBrowser(VoidCallback update) {
+    setState(update);
+    _primeThumbnails();
+  }
+
   void _toggleSearch() {
     if (_searching) FocusScope.of(context).unfocus();
-    setState(() {
+    _updateBrowser(() {
       _searching = !_searching;
       if (!_searching) {
         _searchController.clear();
@@ -758,6 +795,15 @@ class _EffectCatalogState extends ConsumerState<EffectCatalog> {
           StudioSpace.x3, 0, StudioSpace.x3, StudioSpace.x4),
       children: [
         if (!supports) _selectionHint(),
+        if (_query.trim().isEmpty && !_favoritesOnly) ...[
+          _categoryChips(
+            categories: ['All', ..._lookCollections.keys],
+            selection: _lookCollection,
+            onChanged: (value) => _updateBrowser(() => _lookCollection = value),
+            menuLabel: 'Look collections',
+          ),
+          const SizedBox(height: StudioSpace.x2),
+        ],
         if (inlineLookControls && supports && _lookId != null) ...[
           ListTile(
             dense: true,
@@ -811,16 +857,24 @@ class _EffectCatalogState extends ConsumerState<EffectCatalog> {
   }
 
   Widget _buildVisualFx(bool enabled, bool supports, String? clipId) {
-    final manual =
-        _effects.where((effect) => !effect.id.startsWith('look:')).toList();
+    final focused =
+        _effects.where((effect) => effect.id == _focusedEffectId).firstOrNull;
     final visible = _visibleFilters;
     return ListView(
       padding: const EdgeInsets.fromLTRB(
           StudioSpace.x3, 0, StudioSpace.x3, StudioSpace.x4),
       children: [
         if (!supports) _selectionHint(),
-        _categoryChips(),
+        if (_query.trim().isEmpty && !_favoritesOnly)
+          _categoryChips(
+            categories: const ['All', ..._kEffectCategories],
+            selection: _category,
+            onChanged: (value) => _updateBrowser(() => _category = value),
+            menuLabel: 'Effect categories',
+          ),
         const SizedBox(height: StudioSpace.x2),
+        if (focused != null && _query.trim().isEmpty)
+          _effectRow(focused, enabled, clipId, focused: true),
         if (visible.isEmpty)
           _emptyHint('No effect matches that search.')
         else
@@ -847,14 +901,6 @@ class _EffectCatalogState extends ConsumerState<EffectCatalog> {
                 ),
             ],
           ),
-        if (manual.isNotEmpty) ...[
-          const SizedBox(height: StudioSpace.x4),
-          Text('ON THIS CLIP', style: StudioText.sectionLabel),
-          const SizedBox(height: StudioSpace.x2),
-          for (final effect in manual)
-            _effectRow(effect, enabled, clipId,
-                focused: effect.id == _focusedEffectId),
-        ],
         if (_query.isEmpty &&
             !_favoritesOnly &&
             _recentFilterNames.isNotEmpty) ...[
@@ -896,7 +942,7 @@ class _EffectCatalogState extends ConsumerState<EffectCatalog> {
           const SizedBox(height: StudioSpace.x4),
           Center(
             child: FilledButton.tonalIcon(
-              onPressed: () => setState(() => _tab = 0),
+              onPressed: () => _updateBrowser(() => _tab = 0),
               icon: const Icon(Icons.add, size: 18),
               label: const Text('Add effect'),
             ),
@@ -918,7 +964,7 @@ class _EffectCatalogState extends ConsumerState<EffectCatalog> {
               ),
             ),
             TextButton.icon(
-              onPressed: enabled ? () => setState(() => _tab = 0) : null,
+              onPressed: enabled ? () => _updateBrowser(() => _tab = 0) : null,
               icon: const Icon(Icons.add, size: 16),
               label: const Text('Add effect'),
             ),
@@ -1022,7 +1068,7 @@ class _EffectCatalogState extends ConsumerState<EffectCatalog> {
             physics: const NeverScrollableScrollPhysics(),
             mainAxisSpacing: StudioSpace.x3,
             crossAxisSpacing: StudioSpace.x3,
-            childAspectRatio: 1.12,
+            childAspectRatio: 1.03,
             children: children,
           );
         },
@@ -1045,163 +1091,119 @@ class _EffectCatalogState extends ConsumerState<EffectCatalog> {
     String? addTooltip,
   }) {
     final thumbnail = _clipThumbnailPath;
+    final placeholder = Center(
+      child: Icon(icon, size: 24, color: StudioColors.textSecondary),
+    );
+    final preview = switch ((artwork, thumbnail)) {
+      (final Uint8List pixels, _) => Image.memory(
+          pixels,
+          fit: BoxFit.cover,
+          gaplessPlayback: true,
+          errorBuilder: (_, __, ___) => placeholder,
+        ),
+      (_, final String path) => Image.file(
+          File(path),
+          fit: BoxFit.cover,
+          errorBuilder: (_, __, ___) => placeholder,
+        ),
+      _ => placeholder,
+    };
     return StudioPressable(
       key: key,
-      enabled: enabled,
-      scale: 0.94,
       semanticLabel: '$label. $caption',
       onTap: enabled ? onTap : null,
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Expanded(
-            child: Stack(
-              fit: StackFit.expand,
-              children: [
-                ClipRRect(
-                  borderRadius: BorderRadius.circular(StudioRadius.control),
-                  child: Container(
-                    decoration: BoxDecoration(
-                      color: StudioColors.elevated,
-                      border: Border.all(
-                        color: selected
-                            ? StudioColors.blue
-                            : StudioColors.hairline,
-                        width: selected ? 1.6 : 1,
-                      ),
-                      borderRadius: BorderRadius.circular(StudioRadius.control),
-                    ),
-                    // The grade the user is browsing, rendered by the same
-                    // native effect definitions that apply it. Without a
-                    // render the tile falls back to the ungraded clip frame,
-                    // never a stand-in image.
-                    child: artwork != null
-                        ? Image.memory(
-                            artwork,
-                            fit: BoxFit.cover,
-                            gaplessPlayback: true,
-                            errorBuilder: (_, __, ___) => Center(
-                              child: Icon(icon,
-                                  size: 24, color: StudioColors.textSecondary),
-                            ),
-                          )
-                        : thumbnail == null
-                            ? Center(
-                                child: Icon(icon,
-                                    size: 24,
-                                    color: StudioColors.textSecondary),
-                              )
-                            : Image.file(
-                                File(thumbnail),
-                                fit: BoxFit.cover,
-                                errorBuilder: (_, __, ___) => Center(
-                                  child: Icon(icon,
-                                      size: 24,
-                                      color: StudioColors.textSecondary),
-                                ),
-                              ),
-                  ),
-                ),
-                Positioned(
-                  left: 6,
-                  bottom: 6,
-                  child: Container(
-                    padding:
-                        const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-                    decoration: BoxDecoration(
-                      color: Colors.black.withValues(alpha: 0.62),
-                      borderRadius: BorderRadius.circular(StudioRadius.capsule),
-                    ),
-                    child: Row(
-                      mainAxisSize: MainAxisSize.min,
+      child: DecoratedBox(
+        decoration: BoxDecoration(
+          color: selected ? StudioColors.blueSoft : StudioColors.elevated,
+          borderRadius: BorderRadius.circular(StudioRadius.control),
+          border: Border.all(
+            color: selected ? StudioColors.blue : StudioColors.hairline,
+            width: selected ? 2 : 1,
+          ),
+        ),
+        child: Padding(
+          padding: const EdgeInsets.all(3),
+          child: Column(
+            children: [
+              Expanded(
+                child: ClipRRect(
+                  borderRadius: BorderRadius.circular(7),
+                  child: ColoredBox(
+                    color: StudioColors.surface,
+                    child: Stack(
+                      fit: StackFit.expand,
                       children: [
-                        Icon(icon, size: 10, color: StudioColors.textPrimary),
-                        if (onAdd == null) const SizedBox(width: 4),
+                        preview,
+                        if (selected)
+                          const Positioned(
+                            left: 5,
+                            top: 5,
+                            child: Icon(Icons.check_circle,
+                                size: 19, color: StudioColors.blue),
+                          ),
+                        if (onFavorite != null)
+                          Positioned(
+                            top: 0,
+                            right: 0,
+                            child: IconButton(
+                              tooltip: favorite
+                                  ? 'Remove $label from favourites'
+                                  : 'Add $label to favourites',
+                              onPressed: onFavorite,
+                              constraints: const BoxConstraints.tightFor(
+                                  width: 34, height: 34),
+                              padding: EdgeInsets.zero,
+                              iconSize: 16,
+                              style: IconButton.styleFrom(
+                                backgroundColor: Colors.black54,
+                                foregroundColor: favorite
+                                    ? StudioColors.warning
+                                    : StudioColors.textPrimary,
+                              ),
+                              icon: Icon(favorite
+                                  ? Icons.bookmark
+                                  : Icons.bookmark_border_rounded),
+                            ),
+                          ),
                       ],
                     ),
                   ),
                 ),
-                if (selected)
-                  const Positioned(
-                    left: 6,
-                    top: 6,
-                    child: Icon(Icons.check_circle,
-                        size: 16, color: StudioColors.blue),
-                  ),
-                if (onFavorite != null)
-                  Positioned(
-                    right: 0,
-                    top: 0,
-                    child: Semantics(
-                      button: true,
-                      label: favorite
-                          ? 'Remove $label from favourites'
-                          : 'Add $label to favourites',
-                      child: InkResponse(
-                        onTap: onFavorite,
-                        radius: 20,
-                        child: SizedBox(
-                          width: 32,
-                          height: 32,
-                          child: Icon(
-                            favorite ? Icons.star : Icons.star_border,
-                            size: 15,
-                            color: favorite
-                                ? StudioColors.warning
-                                : Colors.white70,
+              ),
+              SizedBox(
+                height: 32,
+                child: Padding(
+                  padding: const EdgeInsets.only(left: 5),
+                  child: Row(
+                    children: [
+                      Expanded(
+                        child: Text(
+                          label,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                            fontSize: 12,
+                            fontWeight: FontWeight.w600,
+                            color: StudioColors.textPrimary,
                           ),
                         ),
                       ),
-                    ),
-                  ),
-                if (onAdd != null)
-                  Positioned(
-                    right: 4,
-                    bottom: 4,
-                    child: Tooltip(
-                      message: addTooltip ?? 'Add $label',
-                      child: Semantics(
-                        button: true,
-                        label: addTooltip ?? 'Add $label',
-                        child: InkResponse(
-                          onTap: enabled ? onAdd : null,
-                          radius: 18,
-                          child: Container(
-                            width: 28,
-                            height: 28,
-                            decoration: const BoxDecoration(
-                              color: StudioColors.blue,
-                              shape: BoxShape.circle,
-                            ),
-                            child: const Icon(Icons.add,
-                                size: 16, color: Colors.white),
-                          ),
+                      if (onAdd != null)
+                        IconButton(
+                          tooltip: addTooltip ?? 'Add $label',
+                          onPressed: enabled ? onAdd : null,
+                          constraints: const BoxConstraints.tightFor(
+                              width: 32, height: 32),
+                          padding: EdgeInsets.zero,
+                          icon: const Icon(Icons.add, size: 17),
                         ),
-                      ),
-                    ),
+                    ],
                   ),
-              ],
-            ),
+                ),
+              ),
+            ],
           ),
-          const SizedBox(height: 6),
-          Text(
-            label,
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            style: const TextStyle(
-              fontSize: 11.5,
-              fontWeight: FontWeight.w600,
-              color: StudioColors.textPrimary,
-            ),
-          ),
-          Text(
-            caption,
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            style:
-                const TextStyle(fontSize: 10, color: StudioColors.textTertiary),
-          ),
-        ],
+        ),
       ),
     );
   }
@@ -1211,7 +1213,13 @@ class _EffectCatalogState extends ConsumerState<EffectCatalog> {
   /// The chips scroll horizontally to keep the grid high on small phones;
   /// the menu next to them lists every collection, so no category depends on
   /// horizontal discovery alone.
-  Widget _categoryChips() => SizedBox(
+  Widget _categoryChips({
+    required List<String> categories,
+    required String selection,
+    required ValueChanged<String> onChanged,
+    required String menuLabel,
+  }) =>
+      SizedBox(
         height: 32,
         child: Row(
           children: [
@@ -1221,15 +1229,14 @@ class _EffectCatalogState extends ConsumerState<EffectCatalog> {
                 // Leave a gap so the last chip is not flush against the
                 // category menu button.
                 padding: const EdgeInsets.only(right: 6),
-                itemCount: _kEffectCategories.length + 1,
+                itemCount: categories.length,
                 separatorBuilder: (_, __) => const SizedBox(width: 6),
                 itemBuilder: (context, index) {
-                  final category =
-                      index == 0 ? 'All' : _kEffectCategories[index - 1];
-                  final selected = _category == category;
+                  final category = categories[index];
+                  final selected = selection == category;
                   return StudioPressable(
                     borderRadius: StudioRadius.capsule,
-                    onTap: () => setState(() => _category = category),
+                    onTap: () => onChanged(category),
                     child: AnimatedContainer(
                       duration: StudioMotion.fast,
                       curve: StudioMotion.snappy,
@@ -1270,11 +1277,11 @@ class _EffectCatalogState extends ConsumerState<EffectCatalog> {
               // A `child` (not `icon`) avoids PopupMenuButton's 48 px IconButton
               // minimum, which used to clip the icon inside this 32 px row.
               child: PopupMenuButton<String>(
-                tooltip: 'All categories',
-                initialValue: _category,
-                onSelected: (value) => setState(() => _category = value),
+                tooltip: menuLabel,
+                initialValue: selection,
+                onSelected: onChanged,
                 itemBuilder: (_) => [
-                  for (final category in ['All', ..._kEffectCategories])
+                  for (final category in categories)
                     PopupMenuItem(value: category, child: Text(category)),
                 ],
                 child: const Icon(Icons.segment, size: 18),

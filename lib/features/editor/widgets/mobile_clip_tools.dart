@@ -9,9 +9,7 @@ import '../providers/editor_provider.dart';
 
 /// The single contextual dock under the timeline (master plan §4.4.E).
 ///
-/// Exactly one dock exists: five high-frequency actions plus an always-visible
-/// All Tools entry. Destructive and occasional clip commands live in the
-/// overflow on the clip info row, so the dock never crowds out discovery.
+/// Frequent clip actions remain visible alongside the editing tools.
 class MobileClipTools extends ConsumerWidget {
   const MobileClipTools({
     required this.onOpenTools,
@@ -129,18 +127,6 @@ class MobileClipTools extends ConsumerWidget {
                             : StudioColors.textSecondary,
                       ),
                     ),
-                  StudioTapTarget(
-                    label: 'Delete clip',
-                    minSize: 40,
-                    onTap: canEdit ? editor.deleteSelected : null,
-                    child: Icon(
-                      Icons.delete_outline_rounded,
-                      size: 18,
-                      color: canEdit
-                          ? StudioColors.textSecondary
-                          : StudioColors.textTertiary,
-                    ),
-                  ),
                   _clipOverflow(
                     context,
                     editor,
@@ -182,6 +168,13 @@ class MobileClipTools extends ConsumerWidget {
                   menu: _trimMenu(context, editor, canEdit, inside, canRoll),
                 ),
                 _dockAction(
+                  icon: Icons.delete_outline_rounded,
+                  label: 'Delete',
+                  tooltip: 'Delete clip',
+                  onTap: canEdit ? editor.deleteSelected : null,
+                  destructive: true,
+                ),
+                _dockAction(
                   icon: Icons.auto_fix_high,
                   label: 'Effects',
                   onTap:
@@ -189,14 +182,8 @@ class MobileClipTools extends ConsumerWidget {
                   tooltip: 'Looks, visual FX and the effect stack',
                 ),
                 _dockAction(
-                  icon: Icons.text_fields,
-                  label: 'Text',
-                  onTap: () => onOpenTools(LeftPanelTab.text),
-                  tooltip: 'Titles and captions',
-                ),
-                _dockAction(
-                  icon: Icons.grid_view_rounded,
-                  label: 'All tools',
+                  icon: Icons.view_agenda_outlined,
+                  label: 'Tools',
                   onTap:
                       onOpenAllTools ?? () => onOpenTools(LeftPanelTab.media),
                   tooltip: 'All editor tools',
@@ -215,8 +202,17 @@ class MobileClipTools extends ConsumerWidget {
     VoidCallback? onTap,
     String? tooltip,
     bool highlighted = false,
+    bool destructive = false,
     PopupMenuButton<String>? menu,
   }) {
+    final isAvailable = onTap != null || menu != null;
+    final color = !isAvailable
+        ? StudioColors.textTertiary
+        : destructive
+            ? StudioColors.error
+            : highlighted
+                ? StudioColors.blue
+                : StudioColors.textPrimary;
     final content = Column(
       mainAxisSize: MainAxisSize.min,
       children: [
@@ -234,9 +230,7 @@ class MobileClipTools extends ConsumerWidget {
           child: Icon(
             icon,
             size: 19,
-            color: onTap != null || menu != null
-                ? (highlighted ? StudioColors.blue : StudioColors.textPrimary)
-                : StudioColors.textTertiary,
+            color: color,
           ),
         ),
         const SizedBox(height: 2),
@@ -248,16 +242,15 @@ class MobileClipTools extends ConsumerWidget {
             fontSize: 10,
             height: 1.1,
             fontWeight: FontWeight.w600,
-            color: onTap != null || menu != null
-                ? StudioColors.textSecondary
-                : StudioColors.textTertiary,
+            color: destructive || !isAvailable
+                ? color
+                : StudioColors.textSecondary,
           ),
         ),
       ],
     );
 
-    // The whole slot is the hit area (Fitts's law): 48 dp tall and a full
-    // fifth of the dock wide, not just the glyph.
+    // Keep the full slot tappable, including the label.
     final face = SizedBox(
       height: 54,
       width: double.infinity,

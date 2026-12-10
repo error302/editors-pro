@@ -1,6 +1,14 @@
+import 'dart:async';
+import 'dart:developer' as developer;
+
 import 'package:flutter/material.dart';
 
+import '../../../core/services/engine_service.dart';
 import '../../../core/theme/app_theme.dart';
+import '../../../src/rust/api/bridge_api.dart' show getCurrentMeters;
+
+/// Source of the engine's current meter snapshot. Overridable in tests.
+typedef GainReductionReader = Future<Map<String, dynamic>?> Function();
 
 /// Phase F.2: Audio EQ panel.
 ///
@@ -18,9 +26,19 @@ class EqPanel extends StatefulWidget {
     required this.onChanged,
     super.key,
     EqSettings? initialSettings,
+    this.trackId,
+    this.gainReductionReader,
   }) : initialSettings = initialSettings ?? EqSettings.flat;
   final void Function(EqSettings settings) onChanged;
   final EqSettings initialSettings;
+
+  /// Track whose measured compressor reduction is shown. When null the
+  /// readout stays at 0 dB and no meter polling happens.
+  final String? trackId;
+
+  /// Optional meter source. Defaults to the native engine bridge; tests
+  /// inject a fake reader.
+  final GainReductionReader? gainReductionReader;
 
   @override
   State<EqPanel> createState() => _EqPanelState();
@@ -29,10 +47,69 @@ class EqPanel extends StatefulWidget {
 class _EqPanelState extends State<EqPanel> {
   late EqSettings _settings;
 
+  /// Polls the engine's meter snapshot for the measured gain reduction.
+  Timer? _gainReductionTimer;
+
+  /// Last meter sequence observed. A repeated sequence means no new audio was
+  /// rendered, so the readout decays instead of freezing.
+  int? _lastMeterSequence;
+
+  /// Latest measured compressor gain reduction in dB (positive).
+  double _gainReductionDb = 0.0;
+
   @override
   void initState() {
     super.initState();
     _settings = widget.initialSettings;
+    if (widget.trackId != null) {
+      _gainReductionTimer = Timer.periodic(
+        const Duration(milliseconds: 150),
+        (_) => _pollGainReduction(),
+      );
+    }
+  }
+
+  @override
+  void dispose() {
+    _gainReductionTimer?.cancel();
+    super.dispose();
+  }
+
+  Future<void> _pollGainReduction() async {
+    final reader = widget.gainReductionReader;
+    if (reader == null && !EngineService.instance.isInitialized) return;
+    try {
+      final result = await (reader ?? getCurrentMeters)();
+      if (!mounted || result == null) return;
+
+      final sequence = result['sequence'];
+      if (sequence is int && sequence == _lastMeterSequence) {
+        _decayGainReduction();
+        return;
+      }
+      if (sequence is int) _lastMeterSequence = sequence;
+
+      var measured = 0.0;
+      final tracks = result['tracks'];
+      if (tracks is List) {
+        for (final raw in tracks) {
+          if (raw is! Map || raw['track_id'] != widget.trackId) continue;
+          final value = raw['gain_reduction_db'];
+          if (value is num) measured = value.toDouble().abs();
+        }
+      }
+      if (!mounted) return;
+      setState(() => _gainReductionDb = measured.clamp(0.0, 30.0).toDouble());
+    } catch (e) {
+      developer.log('Gain reduction poll failed: $e', name: 'EqPanel');
+    }
+  }
+
+  void _decayGainReduction() {
+    if (!mounted || _gainReductionDb <= 0.0) return;
+    setState(() {
+      _gainReductionDb = (_gainReductionDb - 1.5).clamp(0.0, 30.0);
+    });
   }
 
   void _update(EqSettings newSettings) {
@@ -106,6 +183,88 @@ class _EqPanelState extends State<EqPanel> {
           unit: 'Hz',
           onChanged: (v) => _update(_settings.copyWith(lowPassHz: v)),
         ),
+        const Divider(),
+        // Dynamics stage (applied after the EQ in the engine).
+        Row(
+          children: [
+            Text(
+              'Compressor',
+              style: Theme.of(context).textTheme.bodyMedium,
+            ),
+            const Spacer(),
+            Switch(
+              value: _settings.compressorEnabled,
+              onChanged: (v) =>
+                  _update(_settings.copyWith(compressorEnabled: v)),
+            ),
+          ],
+        ),
+        if (_settings.compressorEnabled) ...[
+          const SizedBox(height: AppTheme.spacing4),
+          Row(
+            children: [
+              Text(
+                'Reduction',
+                style: Theme.of(context).textTheme.bodySmall,
+              ),
+              const Spacer(),
+              Text(
+                'measured',
+                style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                      color: AppTheme.textSecondary,
+                    ),
+              ),
+            ],
+          ),
+          const SizedBox(height: AppTheme.spacing4),
+          _GainReductionReadout(reductionDb: _gainReductionDb),
+          const SizedBox(height: AppTheme.spacing12),
+          _CompressorSlider(
+            label: 'Threshold',
+            value: _settings.thresholdDb,
+            min: -60,
+            max: 0,
+            divisions: 60,
+            unit: 'dB',
+            onChanged: (v) => _update(_settings.copyWith(thresholdDb: v)),
+          ),
+          _CompressorSlider(
+            label: 'Ratio',
+            value: _settings.ratio,
+            min: 1,
+            max: 20,
+            divisions: 19,
+            unit: ':1',
+            onChanged: (v) => _update(_settings.copyWith(ratio: v)),
+          ),
+          _CompressorSlider(
+            label: 'Attack',
+            value: _settings.attackMs,
+            min: 0.1,
+            max: 100,
+            divisions: 100,
+            unit: 'ms',
+            onChanged: (v) => _update(_settings.copyWith(attackMs: v)),
+          ),
+          _CompressorSlider(
+            label: 'Release',
+            value: _settings.releaseMs,
+            min: 10,
+            max: 1000,
+            divisions: 99,
+            unit: 'ms',
+            onChanged: (v) => _update(_settings.copyWith(releaseMs: v)),
+          ),
+          _CompressorSlider(
+            label: 'Makeup',
+            value: _settings.makeupGainDb,
+            min: 0,
+            max: 24,
+            divisions: 24,
+            unit: 'dB',
+            onChanged: (v) => _update(_settings.copyWith(makeupGainDb: v)),
+          ),
+        ],
         const SizedBox(height: AppTheme.spacing16),
         // Reset button
         SizedBox(
@@ -269,6 +428,126 @@ class _FilterRow extends StatelessWidget {
               '${frequency.round()} $unit',
               style: Theme.of(context).textTheme.bodySmall,
               textAlign: TextAlign.right,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _CompressorSlider extends StatelessWidget {
+  const _CompressorSlider({
+    required this.label,
+    required this.value,
+    required this.min,
+    required this.max,
+    required this.divisions,
+    required this.unit,
+    required this.onChanged,
+  });
+  final String label;
+  final double value;
+  final double min;
+  final double max;
+  final int divisions;
+  final String unit;
+  final ValueChanged<double> onChanged;
+
+  @override
+  Widget build(BuildContext context) {
+    final decimals = value == value.roundToDouble() ? 0 : 1;
+    return Row(
+      children: [
+        SizedBox(
+          width: 78,
+          child: Text(
+            label,
+            style: Theme.of(context).textTheme.bodySmall,
+          ),
+        ),
+        Expanded(
+          child: Slider(
+            value: value.clamp(min, max),
+            min: min,
+            max: max,
+            divisions: divisions,
+            label: '${value.toStringAsFixed(decimals)} $unit',
+            onChanged: onChanged,
+          ),
+        ),
+        SizedBox(
+          width: 62,
+          child: Text(
+            '${value.toStringAsFixed(decimals)} $unit',
+            style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                  fontFamily: 'monospace',
+                ),
+            textAlign: TextAlign.right,
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+/// Horizontal bar showing the compressor's measured gain reduction.
+class _GainReductionReadout extends StatelessWidget {
+  const _GainReductionReadout({required this.reductionDb});
+  final double reductionDb;
+
+  @override
+  Widget build(BuildContext context) {
+    final normalized = (reductionDb / 30.0).clamp(0.0, 1.0);
+    return Container(
+      height: 24,
+      decoration: BoxDecoration(
+        color: AppTheme.cardColor,
+        borderRadius: BorderRadius.circular(AppTheme.radiusSmall),
+        border: Border.all(color: AppTheme.border, width: 1),
+      ),
+      child: Stack(
+        children: [
+          Row(
+            children: List.generate(30, (i) {
+              return Expanded(
+                child: Container(
+                  decoration: const BoxDecoration(
+                    border: Border(
+                      right: BorderSide(color: AppTheme.border, width: 0.5),
+                    ),
+                  ),
+                ),
+              );
+            }),
+          ),
+          if (normalized > 0)
+            FractionallySizedBox(
+              alignment: Alignment.centerRight,
+              widthFactor: normalized,
+              child: Container(
+                decoration: BoxDecoration(
+                  borderRadius: BorderRadius.horizontal(
+                    left: Radius.circular(
+                      normalized > 0.95 ? 0 : AppTheme.radiusSmall,
+                    ),
+                    right: const Radius.circular(AppTheme.radiusSmall),
+                  ),
+                  gradient: const LinearGradient(
+                    colors: [AppTheme.warning, AppTheme.error],
+                  ),
+                ),
+              ),
+            ),
+          Center(
+            child: Text(
+              '-${reductionDb.toStringAsFixed(1)} dB',
+              style: TextStyle(
+                fontSize: 10,
+                fontWeight: FontWeight.w600,
+                color: normalized > 0.5 ? Colors.white : AppTheme.textPrimary,
+                fontFamily: 'monospace',
+              ),
             ),
           ),
         ],

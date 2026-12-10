@@ -20,6 +20,9 @@ pub struct HardwareDecoder {
     decoder: Option<ffmpeg::decoder::Video>,
     video_info: Option<VideoInfo>,
     is_open: bool,
+    last_frame_request: Option<u64>,
+    selected_frame: Option<(i64, ffmpeg::util::frame::Video)>,
+    next_frame: Option<(i64, ffmpeg::util::frame::Video)>,
     /// Tracks whether a decode operation is in progress to prevent
     /// concurrent access to FFmpeg contexts. This is a runtime check
     /// that complements the compile-time &mut self exclusivity.
@@ -42,6 +45,9 @@ impl HardwareDecoder {
             decoder: None,
             video_info: None,
             is_open: false,
+            last_frame_request: None,
+            selected_frame: None,
+            next_frame: None,
             decoding_in_progress: AtomicBool::new(false),
             scaler: None,
             scaler_src_format: None,
@@ -146,6 +152,9 @@ impl HardwareDecoder {
         self.decoder = Some(decoder);
         self.video_info = Some(video_info);
         self.is_open = true;
+        self.last_frame_request = None;
+        self.selected_frame = None;
+        self.next_frame = None;
         // Phase B: invalidate any cached scaler when opening a new file.
         self.scaler = None;
         self.scaler_src_format = None;
@@ -330,72 +339,43 @@ impl HardwareDecoder {
             .stream(video_idx)
             .ok_or("Video stream not found")?
             .time_base();
-        // ffmpeg-next Input::seek selects stream -1, so timestamps must use
-        // AV_TIME_BASE microseconds. Bound the seek at the requested time to
-        // start at a preceding keyframe, then decode to the actual source frame.
-        let seek_target = time_ms.saturating_mul(1000).min(i64::MAX as u64) as i64;
-        self.format_context
-            .as_mut()
-            .ok_or("No format context")?
-            .seek(seek_target, ..seek_target)
-            .map_err(|e| format!("Seek failed: {}", e))?;
-        self.decoder.as_mut().ok_or("No decoder")?.flush();
-
-        let mut received = ffmpeg::util::frame::Video::empty();
-        let mut selected = ffmpeg::util::frame::Video::empty();
-        let mut selected_time_ms = None;
-        loop {
-            match self
-                .decoder
-                .as_mut()
-                .ok_or("No decoder")?
-                .receive_frame(&mut received)
-            {
-                Ok(()) => {
-                    let pts = received
-                        .timestamp()
-                        .or(received.pts())
-                        .ok_or("Decoded frame has no timestamp")?;
-                    let pts_ms = (pts * time_base.numerator() as i64 * 1000)
-                        / time_base.denominator().max(1) as i64;
-                    if pts_ms > time_ms.min(i64::MAX as u64) as i64 {
-                        if selected_time_ms.is_none() {
-                            std::mem::swap(&mut selected, &mut received);
-                            selected_time_ms = Some(pts_ms);
-                        }
-                        break;
-                    }
-                    std::mem::swap(&mut selected, &mut received);
-                    selected_time_ms = Some(pts_ms);
-                    if pts_ms == time_ms as i64 {
-                        break;
-                    }
-                    continue;
-                }
-                Err(ffmpeg::Error::Eof) => break,
-                Err(ffmpeg::Error::Other {
-                    errno: ffmpeg::sys::EAGAIN,
-                }) => {}
-                Err(error) => return Err(format!("Receive frame failed: {}", error)),
-            }
-            let packet = self
-                .format_context
+        // Keep the decoder cursor for nearby forward requests during playback.
+        // A backward request, large jump or failed request starts a fresh seek.
+        let previous_request = self.last_frame_request.take();
+        let continue_forward = previous_request.is_some_and(|previous| {
+            time_ms >= previous && time_ms - previous <= 1000
+        });
+        if !continue_forward {
+            self.selected_frame = None;
+            self.next_frame = None;
+            // Input::seek uses AV_TIME_BASE units and starts at a keyframe.
+            let target = time_ms.saturating_mul(1000).min(i64::MAX as u64) as i64;
+            self.format_context
                 .as_mut()
                 .ok_or("No format context")?
-                .packets()
-                .find(|(stream, _)| stream.index() == video_idx)
-                .map(|(_, packet)| packet);
-            let decoder = self.decoder.as_mut().ok_or("No decoder")?;
-            match packet {
-                Some(packet) => decoder
-                    .send_packet(&packet)
-                    .map_err(|e| format!("Send packet failed: {}", e))?,
-                None => decoder
-                    .send_eof()
-                    .map_err(|e| format!("Drain decoder failed: {}", e))?,
-            }
+                .seek(target, ..target)
+                .map_err(|e| format!("Seek failed: {}", e))?;
+            self.decoder.as_mut().ok_or("No decoder")?.flush();
         }
-        let pts_ms = selected_time_ms.ok_or("No frame found at the specified timestamp")?;
+
+        let target_ms = time_ms.min(i64::MAX as u64) as i64;
+        let mut selected = self.selected_frame.take();
+        while selected
+            .as_ref()
+            .is_none_or(|(timestamp, _)| *timestamp < target_ms)
+        {
+            let next = match self.next_frame.take() {
+                Some(frame) => Some(frame),
+                None => self.receive_video_frame(video_idx, time_base)?,
+            };
+            let Some((timestamp, frame)) = next else { break };
+            if timestamp > target_ms && selected.is_some() {
+                self.next_frame = Some((timestamp, frame));
+                break;
+            }
+            selected = Some((timestamp, frame));
+        }
+        let (pts_ms, selected) = selected.ok_or("No frame found at the specified timestamp")?;
         let mut frame = ffmpeg::util::frame::Video::empty();
         self.scaler_for_current_decoder()?
             .run(&selected, &mut frame)
@@ -411,7 +391,42 @@ impl HardwareDecoder {
         }
         out_frame.timestamp_ms = pts_ms.max(0) as u64;
         out_frame.is_keyframe = selected.is_key();
+        self.selected_frame = Some((pts_ms, selected));
+        self.last_frame_request = Some(time_ms);
         Ok(out_frame)
+    }
+
+    fn receive_video_frame(
+        &mut self,
+        video_idx: usize,
+        time_base: ffmpeg::Rational,
+    ) -> Result<Option<(i64, ffmpeg::util::frame::Video)>, String> {
+        let mut frame = ffmpeg::util::frame::Video::empty();
+        loop {
+            match self.decoder.as_mut().ok_or("No decoder")?.receive_frame(&mut frame) {
+                Ok(()) => {
+                    let pts = frame.timestamp().or(frame.pts())
+                        .ok_or("Decoded frame has no timestamp")?;
+                    let timestamp = (pts * time_base.numerator() as i64 * 1000)
+                        / time_base.denominator().max(1) as i64;
+                    return Ok(Some((timestamp, frame)));
+                }
+                Err(ffmpeg::Error::Eof) => return Ok(None),
+                Err(ffmpeg::Error::Other { errno: ffmpeg::sys::EAGAIN }) => {}
+                Err(error) => return Err(format!("Receive frame failed: {}", error)),
+            }
+            let packet = self.format_context.as_mut().ok_or("No format context")?
+                .packets()
+                .find(|(stream, _)| stream.index() == video_idx)
+                .map(|(_, packet)| packet);
+            let decoder = self.decoder.as_mut().ok_or("No decoder")?;
+            match packet {
+                Some(packet) => decoder.send_packet(&packet)
+                    .map_err(|e| format!("Send packet failed: {}", e))?,
+                None => decoder.send_eof()
+                    .map_err(|e| format!("Drain decoder failed: {}", e))?,
+            }
+        }
     }
 
     /// Generate thumbnail images at regular intervals
@@ -453,6 +468,9 @@ impl HardwareDecoder {
         self.decoder = None;
         self.video_info = None;
         self.is_open = false;
+        self.last_frame_request = None;
+        self.selected_frame = None;
+        self.next_frame = None;
         // Phase B: drop cached scaler.
         self.scaler = None;
         self.scaler_src_format = None;

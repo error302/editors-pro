@@ -325,6 +325,26 @@ void main() {
     expect(find.textContaining('Select a photo or video clip'), findsOneWidget);
   });
 
+  testWidgets('look collections keep native looks and effects separate',
+      (tester) async {
+    final thumbnails = _FakeThumbnails(null);
+    await pump(tester, thumbnails: thumbnails);
+    await tester.pumpAndSettle();
+    expect(thumbnails.requested, ['look:warm']);
+
+    await tester.tap(find.text('Cinema'));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('look-warm')), findsNothing);
+
+    await tester.tap(find.text('Everyday'));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('look-warm')), findsOneWidget);
+
+    await tester.tap(find.text('Visual FX'));
+    await tester.pumpAndSettle();
+    expect(thumbnails.requested, ['look:warm', 'effect:Hue']);
+  });
+
   testWidgets(
       'neutral adjustment opens real controls in the same dock and commits once',
       (tester) async {

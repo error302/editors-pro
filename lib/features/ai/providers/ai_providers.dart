@@ -1,7 +1,42 @@
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
+import '../../onboarding/providers/onboarding_provider.dart';
 import '../data/ai_credentials_store.dart';
 import '../domain/ai_provider.dart';
+
+enum AiExecutionMode {
+  auto('Auto'),
+  local('Local AI'),
+  connected('Connected AI');
+
+  const AiExecutionMode(this.label);
+
+  final String label;
+  bool get allowsConnected => this != local;
+  bool get offersLocal => this != connected;
+}
+
+final aiExecutionModeProvider =
+    StateNotifierProvider<AiExecutionModeNotifier, AiExecutionMode>((ref) {
+  return AiExecutionModeNotifier(ref.watch(sharedPreferencesProvider));
+});
+
+class AiExecutionModeNotifier extends StateNotifier<AiExecutionMode> {
+  AiExecutionModeNotifier(this._prefs)
+      : super(AiExecutionMode.values
+                .where((mode) => mode.name == _prefs.getString(_key))
+                .firstOrNull ??
+            AiExecutionMode.auto);
+
+  static const _key = 'ai_execution_mode';
+  final SharedPreferences _prefs;
+
+  Future<void> select(AiExecutionMode mode) async {
+    state = mode;
+    await _prefs.setString(_key, mode.name);
+  }
+}
 
 /// Secure storage seam (overridden in tests with an in-memory store).
 final aiSecretStorageProvider = Provider<AiSecretStorage>(

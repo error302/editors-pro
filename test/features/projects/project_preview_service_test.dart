@@ -52,7 +52,7 @@ void main() {
     final preview = await service.ensure(project, playable: true);
     expect(await File(preview.videoPath!).exists(), isTrue);
     expect(preview.durationMs, 23000);
-    expect(preview.previewDurationMs, 10000);
+    expect(preview.previewDurationMs, 5000);
     final restarted = ProjectPreviewService(
       backend: backend,
       documentsDirectory: () async => directory,

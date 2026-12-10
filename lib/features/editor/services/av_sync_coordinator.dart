@@ -142,6 +142,18 @@ class AvSyncCoordinator {
   /// until both audio and video have settled at the new position).
   bool _seekInProgress = false;
 
+  /// Consecutive drift samples beyond the hard limit. One noisy sample must
+  /// not flush and re-prime the audio queue.
+  int _hardDriftStreak = 0;
+
+  /// Last destructive drift correction, used to rate-limit re-priming.
+  DateTime? _lastDriftCorrection;
+
+  /// Serializes start/stop/seek transitions. Without this, an unawaited stop
+  /// from a pause tap could resume after a newer start and cancel its timer or
+  /// stop its AudioTrack, which read as playback jumping back or stopping.
+  Future<void> _transition = Future<void>.value();
+
   /// Timestamp of the last seek, used to suppress drift checks
   /// for a few ticks after seeking.
   DateTime? _lastSeekTime;
@@ -150,8 +162,17 @@ class AvSyncCoordinator {
   // Public API
   // ═══════════════════════════════════════════════════════════════════
 
+  /// Run [operation] after any transition already in flight.
+  Future<void> _serialize(Future<void> Function() operation) {
+    final next = _transition.then((_) => operation());
+    _transition = next.then<void>((_) {}, onError: (_, __) {});
+    return next;
+  }
+
   /// Start synchronized playback from the current playhead position.
-  Future<void> start() async {
+  Future<void> start() => _serialize(_start);
+
+  Future<void> _start() async {
     if (!_engineReady) return;
 
     final epoch = ++_audioEpoch;
@@ -163,40 +184,49 @@ class AvSyncCoordinator {
     final durationMs = editorState.durationMs;
     final masterVolume = editorState.masterVolume;
 
-    // Initialize audio player if needed
+    // Initialize audio player if needed. A failure is not fatal: the sync
+    // timer still drives video-only playback from the same clock.
     if (!_audioInitialized) {
       final success = await AudioPlayerService.instance.initialize(
         sampleRate: 44100,
         channels: 2,
       );
       if (epoch != _audioEpoch) return;
-      if (!success) {
+      if (success) {
+        _audioInitialized = true;
+      } else {
         developer.log(
-          'Audio init failed — playback will be video-only',
+          'Audio init failed — continuing with video-only playback',
           name: 'AvSyncCoordinator',
         );
-        return;
       }
-      _audioInitialized = true;
     }
 
-    await AudioPlayerService.instance.seekTo(currentMs);
-    await AudioPlayerService.instance.setVolume(masterVolume);
-    if (epoch != _audioEpoch) return;
+    if (_audioInitialized) {
+      await AudioPlayerService.instance.seekTo(currentMs);
+      await AudioPlayerService.instance.setVolume(masterVolume);
+      if (epoch != _audioEpoch) return;
+    }
     _audioPositionMs = currentMs;
 
+    // ── Prime the audio buffer ────────────────────────────────────
+    if (_audioInitialized) {
+      await _primeAudioBuffer(currentMs, durationMs);
+      if (epoch != _audioEpoch) return;
+    }
+
+    if (_audioInitialized) {
+      await AudioPlayerService.instance.play();
+      if (epoch != _audioEpoch) return;
+    }
+
     // ── Anchor the PTS origin ─────────────────────────────────────
+    // Anchor only after initialization, seeking and priming have finished:
+    // anchoring earlier made the first sync tick reset the playhead back to
+    // the position captured before that work ran.
     _playbackOrigin = DateTime.now();
     _playbackOriginMs = currentMs;
     _lastPlaybackSpeed = editorState.playbackSpeed;
-
-    // ── Prime the audio buffer ────────────────────────────────────
-    await _primeAudioBuffer(currentMs, durationMs);
-    if (epoch != _audioEpoch) return;
-    // Anchor after decoding/priming so startup work does not advance video.
-    _playbackOrigin = DateTime.now();
-    await AudioPlayerService.instance.play();
-    if (epoch != _audioEpoch) return;
 
     // ── Start the sync timer ──────────────────────────────────────
     _syncTickCount = 0;
@@ -220,7 +250,9 @@ class AvSyncCoordinator {
   }
 
   /// Stop synchronized playback.
-  Future<void> stop() async {
+  Future<void> stop() => _serialize(_stop);
+
+  Future<void> _stop() async {
     _audioEpoch++;
     _audioFetchInFlight = false;
     _syncTimer?.cancel();
@@ -263,7 +295,11 @@ class AvSyncCoordinator {
   ///
   /// Re-prime audio from the same snapped timeline position as video.
   /// This does not guarantee exact presentation alignment on the device.
-  Future<void> seekTo(int positionMs) async {
+  Future<void> seekTo(int positionMs) => _serialize(() => _seekTo(positionMs));
+
+  Future<void> _seekTo(int positionMs) async {
+    // A queued seek must not re-prime audio after playback has stopped.
+    if (_playbackOrigin == null) return;
     if (!_audioInitialized) return;
 
     final epoch = ++_audioEpoch;
@@ -391,7 +427,12 @@ class AvSyncCoordinator {
 
     // ── Snap to frame boundary for the display position ───────────
     final displayMs = _snapToFrameBoundary(preciseTimeMs);
-    _ref.read(editorProvider.notifier).seekTo(displayMs);
+    // The snapped position changes at most once per frame (~33ms at 30fps)
+    // while this loop ticks at 30Hz+; only publish actual changes so the
+    // editor is not rebuilt with the same playhead value.
+    if (editorState.currentTimeMs != displayMs) {
+      _ref.read(editorProvider.notifier).seekTo(displayMs);
+    }
 
     // ── Feed audio samples (rate-aware) ───────────────────────────
     _feedAudioAhead(displayMs, durationMs, speed);
@@ -604,9 +645,30 @@ class AvSyncCoordinator {
           _ewmaAlpha * drift + (1 - _ewmaAlpha) * _smoothedDriftMs;
       if (_smoothedDriftMs.abs() > _driftToleranceMs) _driftExceededCount++;
       if (_smoothedDriftMs.abs() > _driftHardLimitMs) {
-        _totalDriftCorrectionMs += _smoothedDriftMs.abs().round();
-        _smoothedDriftMs = 0;
-        await seekTo(_snapToFrameBoundary(currentVideoMs));
+        _hardDriftStreak++;
+      } else {
+        _hardDriftStreak = 0;
+      }
+      // Hardware output latency makes the played-frame cursor lag by a
+      // roughly constant amount, so a full pause/seek/re-prime every time the
+      // hard limit is crossed caused audible restarts and playhead jumps.
+      // Require a sustained discrepancy, rate-limit, and only nudge the video
+      // clock forward when audio leads it. When audio lags, leave the video
+      // clock alone: jumping it backward is worse than the latency itself.
+      final cooldownElapsed = _lastDriftCorrection == null ||
+          DateTime.now()
+                  .difference(_lastDriftCorrection!)
+                  .inMilliseconds >
+              1000;
+      if (_hardDriftStreak >= 3 && cooldownElapsed) {
+        _hardDriftStreak = 0;
+        _lastDriftCorrection = DateTime.now();
+        if (_smoothedDriftMs > 0) {
+          final correction = _smoothedDriftMs.round();
+          _playbackOriginMs += correction;
+          _totalDriftCorrectionMs += correction;
+          _smoothedDriftMs = 0;
+        }
       }
     } finally {
       _driftCheckInFlight = false;

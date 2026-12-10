@@ -1,6 +1,7 @@
 import 'package:editors_pro/data/models/project_model.dart';
 import 'package:editors_pro/features/editor/providers/editor_provider.dart';
 import 'package:editors_pro/features/editor/widgets/editor_toolbar.dart';
+import 'package:editors_pro/features/editor/widgets/mobile_clip_tools.dart';
 import 'package:editors_pro/features/projects/providers/project_provider.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -16,48 +17,90 @@ void main() {
     bool importing = false,
     bool adjoining = false,
     bool preceding = false,
+    bool mobile = false,
   }) async {
     late _Editor editor;
-    await tester.pumpWidget(ProviderScope(overrides: [
-      currentProjectProvider.overrideWithValue(ProjectModel(
-        id: 'tools',
-        name: 'Clip tools',
-        createdAt: 0,
-        updatedAt: 0,
-        width: 1920,
-        height: 1080,
-        fps: 30,
-        tracks: [
-          TrackModel(
-              id: 'video',
-              name: 'Video',
-              trackType: TrackType.video,
-              locked: trackLocked,
-              clips: [
-                if (preceding)
-                  const ClipModel(id: 'before', assetId: 'asset', startMs: 0, durationMs: 1000),
-                ClipModel(
-                    id: 'clip',
-                    assetId: 'asset',
-                    startMs: 1000,
-                    durationMs: 9000,
-                    locked: locked),
-                if (adjoining)
-                  const ClipModel(
-                      id: 'following', assetId: 'asset', startMs: 10000, durationMs: 3000),
-              ])
+    await tester.pumpWidget(ProviderScope(
+        overrides: [
+          currentProjectProvider.overrideWithValue(ProjectModel(
+            id: 'tools',
+            name: 'Clip tools',
+            createdAt: 0,
+            updatedAt: 0,
+            width: 1920,
+            height: 1080,
+            fps: 30,
+            tracks: [
+              TrackModel(
+                  id: 'video',
+                  name: 'Video',
+                  trackType: TrackType.video,
+                  locked: trackLocked,
+                  clips: [
+                    if (preceding)
+                      const ClipModel(
+                          id: 'before',
+                          assetId: 'asset',
+                          startMs: 0,
+                          durationMs: 1000),
+                    ClipModel(
+                        id: 'clip',
+                        assetId: 'asset',
+                        startMs: 1000,
+                        durationMs: 9000,
+                        locked: locked),
+                    if (adjoining)
+                      const ClipModel(
+                          id: 'following',
+                          assetId: 'asset',
+                          startMs: 10000,
+                          durationMs: 3000),
+                  ])
+            ],
+          )),
+          editorProvider.overrideWith((ref) => editor = _Editor(
+              ref,
+              EditorState(
+                  selectedClipId: selected,
+                  currentTimeMs: time,
+                  durationMs: 10000,
+                  isImporting: importing))),
         ],
-      )),
-      editorProvider.overrideWith((ref) => editor = _Editor(
-          ref,
-          EditorState(
-              selectedClipId: selected,
-              currentTimeMs: time,
-              durationMs: 10000,
-              isImporting: importing))),
-    ], child: const MaterialApp(home: Scaffold(body: EditorToolbar()))));
+        child: MaterialApp(
+            home: Scaffold(
+                body: mobile
+                    ? MobileClipTools(
+                        compact: true,
+                        onOpenTools: (_) {},
+                        onInspector: () {},
+                        onTransition: () {},
+                        onSmartEdit: () {},
+                        onSave: () {},
+                        onAddMedia: () {},
+                      )
+                    : const EditorToolbar()))));
     return editor;
   }
+
+  testWidgets('mobile Delete is always visible for a selected clip',
+      (tester) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(320, 640);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    addTearDown(tester.view.resetPhysicalSize);
+    final editor = await pumpToolbar(tester, mobile: true);
+    expect(find.text('Delete').hitTestable(), findsOneWidget);
+    await tester.tap(find.byTooltip('Delete clip'));
+    await tester.pumpAndSettle();
+    expect(editor.actions, ['delete']);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('mobile Delete leaves locked clips in place', (tester) async {
+    final editor = await pumpToolbar(tester, mobile: true, trackLocked: true);
+    await tester.tap(find.byTooltip('Delete clip'));
+    expect(editor.actions, isEmpty);
+  });
 
   for (final scenario in [
     'none',
@@ -79,7 +122,8 @@ void main() {
           importing: scenario == 'importing');
       expect(
           tester
-              .widget<IconButton>(find.widgetWithIcon(IconButton, Icons.content_cut))
+              .widget<IconButton>(
+                  find.widgetWithIcon(IconButton, Icons.content_cut))
               .onPressed,
           isNull);
       await tester.tap(find.byTooltip('Clip tools'));
@@ -96,7 +140,8 @@ void main() {
       await pumpToolbar(tester, time: time);
       expect(
           tester
-              .widget<IconButton>(find.widgetWithIcon(IconButton, Icons.content_cut))
+              .widget<IconButton>(
+                  find.widgetWithIcon(IconButton, Icons.content_cut))
               .onPressed,
           isNull);
       await tester.tap(find.byTooltip('Clip tools'));
@@ -138,8 +183,10 @@ void main() {
     expect(editor.actions, ['roll']);
   });
 
-  testWidgets('slide tool dispatches when both adjoining clips are present', (tester) async {
-    final editor = await pumpToolbar(tester, adjoining: true, preceding: true, time: 2000);
+  testWidgets('slide tool dispatches when both adjoining clips are present',
+      (tester) async {
+    final editor =
+        await pumpToolbar(tester, adjoining: true, preceding: true, time: 2000);
     await tester.tap(find.byTooltip('Clip tools'));
     await tester.pumpAndSettle();
     await tester.tap(find.text('Slide clip start to playhead').hitTestable());

@@ -11,7 +11,7 @@ use crate::export_engine::ExportSettings;
 use crate::project::Project;
 use crate::timeline::track::TrackType;
 
-const MAX_PREVIEW_MS: u64 = 10_000;
+const MAX_PREVIEW_MS: u64 = 5_000;
 const MAX_JOBS: usize = 32;
 
 #[derive(Debug, Clone, Serialize)]

@@ -67,6 +67,20 @@ class SmartEditPlan {
     r'^keep(?: (?:this |selected )?clip)? (?:from )?(.+?) to (.+?)(?: and split at (.+))?$',
   );
 
+  factory SmartEditPlan.fromAudioAnalysis({
+    required SmartEditTarget target,
+    required int revision,
+    required (int, int)? keep,
+    required List<int> cutsMs,
+  }) {
+    final start = target.startMs;
+    if (keep case (final from, final to)) {
+      return _range(start + from, start + to, const [], target, revision);
+    }
+    return _validated(SmartEditCommand.split,
+        cutsMs.map((time) => start + time).toList(), target, revision);
+  }
+
   factory SmartEditPlan.fromRequest(
     String request, {
     required SmartEditTarget target,

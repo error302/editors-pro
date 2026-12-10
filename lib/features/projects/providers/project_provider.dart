@@ -409,7 +409,7 @@ class ProjectNotifier extends StateNotifier<ProjectState> {
 
   Future<bool> _saveCurrentProject() async {
     try {
-      await _ref.read(editorProvider.notifier).flushPendingTextEdits();
+      await _ref.read(editorProvider.notifier).flushPendingCanvasEdits();
       final project = state.currentProject;
       if (project == null) return false;
       // The durable timeline must succeed before publishing metadata.

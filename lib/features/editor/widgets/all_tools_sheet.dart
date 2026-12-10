@@ -100,6 +100,22 @@ const List<EditorToolEntry> kEditorTools = [
   ),
   // Sound
   EditorToolEntry(
+    id: 'add_audio',
+    label: 'Add audio',
+    icon: Icons.audio_file_outlined,
+    category: 'Sound',
+    description: 'Import an audio file',
+    action: 'addAudio',
+  ),
+  EditorToolEntry(
+    id: 'audio',
+    label: 'Audio',
+    icon: Icons.music_note_outlined,
+    category: 'Sound',
+    description: 'Audio library and editing',
+    tab: LeftPanelTab.audio,
+  ),
+  EditorToolEntry(
     id: 'eq',
     label: 'Audio EQ',
     icon: Icons.equalizer,
@@ -114,6 +130,14 @@ const List<EditorToolEntry> kEditorTools = [
     category: 'Sound',
     description: 'Track faders, pan, mute and solo',
     tab: LeftPanelTab.mixer,
+  ),
+  EditorToolEntry(
+    id: 'audio_meters',
+    label: 'Audio meters',
+    icon: Icons.multitrack_audio,
+    category: 'Sound',
+    description: 'Show or hide the meter bridge',
+    action: 'audioMeters',
   ),
   // Time
   EditorToolEntry(
@@ -156,6 +180,13 @@ const List<EditorToolEntry> kEditorTools = [
     category: 'Text & Smart',
     description: 'Reviewable edit proposals',
     action: 'smartEdit',
+  ),
+  EditorToolEntry(
+    id: 'save_project',
+    label: 'Save project',
+    icon: Icons.save_outlined,
+    category: 'Project',
+    action: 'saveProject',
   ),
 ];
 
@@ -234,7 +265,6 @@ class _AllToolsSheetState extends State<AllToolsSheetView> {
       alignment: Alignment.bottomCenter,
       child: StudioSheetFrame(
         title: 'All tools',
-        subtitle: 'Every editor tool, one search away',
         onClose: () => Navigator.pop(context),
         child: Column(
           children: [
@@ -278,6 +308,7 @@ class _AllToolsSheetState extends State<AllToolsSheetView> {
                           style: TextStyle(color: StudioColors.textSecondary)),
                     )
                   : ListView(
+                      key: const ValueKey('all-tools-list'),
                       padding: const EdgeInsets.fromLTRB(
                           StudioSpace.x3, 0, StudioSpace.x3, StudioSpace.x6),
                       children: [
@@ -309,54 +340,19 @@ class _AllToolsSheetState extends State<AllToolsSheetView> {
                 StudioSpace.x1, StudioSpace.x2),
             child: Text(title.toUpperCase(), style: StudioText.sectionLabel),
           ),
-          LayoutBuilder(
-            builder: (context, constraints) {
-              final columns = constraints.maxWidth >= 520 ? 5 : 4;
-              return GridView.count(
-                crossAxisCount: columns,
-                shrinkWrap: true,
-                physics: const NeverScrollableScrollPhysics(),
-                mainAxisSpacing: StudioSpace.x2,
-                crossAxisSpacing: StudioSpace.x2,
-                childAspectRatio: 0.86,
-                children: [
-                  for (final tool in tools) _toolTile(tool),
-                ],
-              );
-            },
-          ),
+          for (final tool in tools) _toolTile(tool),
         ],
       );
 
-  Widget _toolTile(EditorToolEntry tool) => StudioPressable(
-        semanticLabel: '${tool.label}. ${tool.description}',
-        onTap: () => Navigator.pop(context, tool),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Expanded(
-              child: Container(
-                width: double.infinity,
-                decoration: BoxDecoration(
-                  color: StudioColors.elevated,
-                  borderRadius: BorderRadius.circular(StudioRadius.card),
-                  border: Border.all(color: StudioColors.hairline),
-                ),
-                child: Icon(tool.icon, size: 22, color: StudioColors.blue),
-              ),
-            ),
-            const SizedBox(height: 6),
-            Text(
-              tool.label,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: const TextStyle(
-                fontSize: 11,
-                fontWeight: FontWeight.w600,
-                color: StudioColors.textPrimary,
-              ),
-            ),
-          ],
+  Widget _toolTile(EditorToolEntry tool) => Material(
+        type: MaterialType.transparency,
+        child: ListTile(
+          dense: true,
+          minTileHeight: 48,
+          leading: Icon(tool.icon, size: 21, color: StudioColors.blue),
+          title: Text(tool.label),
+          trailing: const Icon(Icons.chevron_right, size: 18),
+          onTap: () => Navigator.pop(context, tool),
         ),
       );
 }

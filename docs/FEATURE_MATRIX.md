@@ -137,8 +137,10 @@ device was attached during the 6 December 2026 session.
 | OpenAI client and settings | 🟡 | Implemented; live provider not validated this session |
 | Video SmartEdit typed plan/review/apply | 🟢 | Mock/native batch tests; device walkthrough open |
 | One-transaction undo for SmartEdit batch | 🟢 | Native tests |
-| Real speech transcription | 🔴 | Dart and Rust paths simulate segments; not production-capable |
+| Local SmartEdit audio analysis | 🟠 | Rust analyzes real source audio and proposes reversible edge trims and beat cuts |
+| Real speech transcription | 🔴 | All production caption entry points reject requests until a speech model is integrated |
 | Editable captions from real transcription | 🔴 | Depends on real transcription |
+| Optional model packs and Model Centre | ⬜ | Pending pinned model artefacts, licensing records and device tests |
 | Additional providers/models | ⬜ | Not implemented |
 
 ## Platform, release, and operations
@@ -149,6 +151,7 @@ device was attached during the 6 December 2026 session.
 | APK verifier (signature, 16 KB ELF/ZIP alignment) | ✅ | 26 libraries across ARM64/x86-64 |
 | FFmpeg LGPL profile + patch stamps | 🟢 | Both ABI stamps matched patch hash; freshness must be rechecked |
 | Owner release signing / AAB | ⬜ | Owner-controlled; not produced |
+| Google Play Billing, entitlements, ads and Creative Store | ⬜ | Product IDs and release gates in [MONETIZATION.md](MONETIZATION.md) |
 | Play Store listing, Data safety, content rating | ⬜ | Requires owner inputs |
 | CI workflow | 🟠 | Exists; current green status not verified this session |
 | Crash/ANR telemetry with consent | ⬜ | Not implemented |

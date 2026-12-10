@@ -265,9 +265,7 @@ class TranscriptionNotifier extends StateNotifier<TranscriptionState> {
 
     try {
       if (!_engineReady) {
-        // Fallback: simulate transcription progress when engine not available
-        await _simulateTranscription(assetId);
-        return;
+        throw StateError('Offline captions are unavailable in this build.');
       }
 
       // Phase 1: Loading model
@@ -326,67 +324,6 @@ class TranscriptionNotifier extends StateNotifier<TranscriptionState> {
         errorMessage: 'Transcription failed: $e',
       );
     }
-  }
-
-  /// Simulate transcription for development when engine is not available
-  Future<void> _simulateTranscription(String assetId) async {
-    const phases = [
-      (0.05, TranscriptionStatus.loadingModel, 300),
-      (0.15, TranscriptionStatus.extractingAudio, 500),
-      (0.30, TranscriptionStatus.transcribing, 800),
-      (0.50, TranscriptionStatus.transcribing, 600),
-      (0.70, TranscriptionStatus.transcribing, 500),
-      (0.85, TranscriptionStatus.processingSegments, 400),
-      (0.95, TranscriptionStatus.processingSegments, 200),
-    ];
-
-    for (final (progress, status, delayMs) in phases) {
-      await Future.delayed(Duration(milliseconds: delayMs));
-      state = state.copyWith(progress: progress, status: status);
-    }
-
-    // Generate sample segments for simulation
-    const samplePhrases = [
-      'Welcome to this video presentation',
-      'Today we are going to explore an important topic',
-      'Let\'s start by looking at the key concepts',
-      'This is a fundamental principle to understand',
-      'Moving on to the next section',
-      'Here we can see the main idea in action',
-      'Let\'s examine this more closely',
-      'The results speak for themselves',
-      'As you can see from the data',
-      'This brings us to an important conclusion',
-    ];
-
-    final segments = <TranscriptionSegmentData>[];
-    for (var i = 0; i < samplePhrases.length; i++) {
-      final startMs = i * 4500;
-      final endMs = startMs + 4000;
-      // Simulate varying confidence
-      final confidence = 0.75 + (i % 5) * 0.05;
-      segments.add(
-        TranscriptionSegmentData(
-          id: 'sim-$i',
-          text: samplePhrases[i],
-          startMs: startMs,
-          endMs: endMs,
-          confidence: confidence.clamp(0.0, 1.0),
-        ),
-      );
-    }
-
-    state = state.copyWith(
-      isTranscribing: false,
-      progress: 1.0,
-      status: TranscriptionStatus.complete,
-      segments: segments,
-    );
-
-    developer.log(
-      'Simulated transcription complete: ${segments.length} segments',
-      name: 'TranscriptionNotifier',
-    );
   }
 
   /// Add transcribed segments as subtitle clips to the timeline

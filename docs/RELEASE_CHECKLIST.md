@@ -15,6 +15,8 @@ Record each release in a dated copy with artifact hashes and device results.
 - [ ] Name the target version/build number in `pubspec.yaml` and Android
       `versionCode`/`versionName`.
 - [ ] Confirm the app ID is `com.editorspro.editors_pro`.
+- [ ] Before enabling commerce, pass the Play internal-track purchase, restoration, expiry, refund, revocation, and optional test-ad checks in [MONETIZATION.md](MONETIZATION.md).
+- [ ] Before distributing model packs, verify artefact hashes, model and runtime redistribution rights, offline operation, and device cancellation and thermal behavior.
 
 ## 1. Host quality gates
 

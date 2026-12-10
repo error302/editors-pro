@@ -1,6 +1,6 @@
 # Editors Pro — Progress Ledger
 
-**Last updated** 7 December 2026
+**Last updated** 8 December 2026
 **Branch** `codex/android-apk-build-fix`
 **Session baseline commit** `b5f55bbd` (feature work below is uncommitted at
 the time of writing; see the commit that follows this document).
@@ -8,6 +8,16 @@ the time of writing; see the commit that follows this document).
 This ledger records what was actually run. A check is "host-verified" when the
 named command passed on the host; "device-verified" requires a named Android
 device/emulator run. Implementation alone is not completion.
+
+## Local processing and Studio workflow — 8 December 2026
+
+- Studio returns to the top of the dashboard. Templates and AI have their own bottom navigation destinations. New video opens the media picker and opens the editor with the selected media. Blank project is still available for custom project settings.
+- Requested preview playback takes priority over queued cover generation. A saved cover can display while the five-second edited preview renders.
+- SmartEdit can propose edge silence trims and up to eight beat cuts for supported clips at normal speed. Analysis uses source audio on-device, runs one job at a time, and caps decoded PCM to two minutes. Applying changes uses the existing review and undo path.
+- AI Connections offers Auto, Local AI and Connected AI preferences. The connected SmartEdit and PhotoLab operations ask before sending request data. The caption path now reports unavailable instead of generating sample captions.
+- Flutter passed 83 focused tests and Rust passed both silence analysis tests. Both Android native targets compiled and the debug APK built. The Galaxy S22 was locked and the disposable emulator stayed offline, so device analysis, the picker import walkthrough, and preview timing remain open.
+- A packaged speech model, the Model Centre, and thermal protection and cancellation remain future work.
+- Play catalogue and entitlement work is documented in [MONETIZATION.md](MONETIZATION.md). Release signing, backend-verifiable purchases, the Creative Store, rewards and owner administration remain pending.
 
 ## Verified host baseline — 6 December 2026
 

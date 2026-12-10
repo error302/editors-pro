@@ -1,246 +1,160 @@
 import 'dart:math' as math;
+
 import 'package:flutter/material.dart';
+
 import '../../../core/theme/app_theme.dart';
 
-/// Transform handle type
-enum HandleType {
-  move,
-  scaleTopLeft,
-  scaleTopRight,
-  scaleBottomLeft,
-  scaleBottomRight,
-  rotate,
-}
-
-/// Transform handles overlay for the preview viewport
-class TransformHandles extends StatefulWidget {
+/// A canvas-sized interaction layer. The outline follows the same center,
+/// scale and rotation as the rendered clip.
+class TransformHandles extends StatelessWidget {
   const TransformHandles({
     required this.bounds,
+    required this.rotation,
+    required this.onMove,
+    required this.onScale,
+    required this.onRotate,
+    required this.onEnd,
+    required this.onCancel,
     super.key,
-    this.rotation = 0.0,
-    this.onMove,
-    this.onScaleStart,
-    this.onScaleUpdate,
-    this.onRotate,
-    this.isSelected = true,
+    this.enabled = true,
   });
+
   final Rect bounds;
   final double rotation;
-  final ValueChanged<Offset>? onMove;
-  final ValueChanged<HandleType>? onScaleStart;
-  final ValueChanged<Offset>? onScaleUpdate;
-  final ValueChanged<double>? onRotate;
-  final bool isSelected;
+  final ValueChanged<Offset> onMove;
+  final ValueChanged<double> onScale;
+  final ValueChanged<double> onRotate;
+  final VoidCallback onEnd;
+  final VoidCallback onCancel;
+  final bool enabled;
 
-  @override
-  State<TransformHandles> createState() => _TransformHandlesState();
-}
-
-class _TransformHandlesState extends State<TransformHandles> {
-  HandleType? _activeHandle;
-  Offset? _lastPosition;
+  Offset _rotated(Offset point) {
+    final vector = point - bounds.center;
+    return bounds.center +
+        Offset(
+          vector.dx * math.cos(rotation) - vector.dy * math.sin(rotation),
+          vector.dx * math.sin(rotation) + vector.dy * math.cos(rotation),
+        );
+  }
 
   @override
   Widget build(BuildContext context) {
-    if (!widget.isSelected) return const SizedBox.shrink();
-
-    final bounds = widget.bounds;
-
-    return Stack(
-      clipBehavior: Clip.none,
-      children: [
-        // Bounding box outline
-        Positioned.fromRect(
-          rect: bounds,
-          child: CustomPaint(
-            painter: _TransformHandlesPainter(
-              rotation: widget.rotation,
+    return LayoutBuilder(builder: (context, constraints) {
+      final canvas = Offset.zero & constraints.biggest;
+      final corners = [
+        _rotated(bounds.topLeft),
+        _rotated(bounds.topRight),
+        _rotated(bounds.bottomRight),
+        _rotated(bounds.bottomLeft),
+      ];
+      final top = _rotated(bounds.topCenter);
+      final rotationHandle = _rotated(bounds.topCenter.translate(0, -30));
+      return IgnorePointer(
+        ignoring: !enabled,
+        child: Stack(
+          fit: StackFit.expand,
+          children: [
+            IgnorePointer(
+              child:
+                  CustomPaint(painter: _Outline(corners, top, rotationHandle)),
             ),
-            size: bounds.size,
-          ),
-        ),
-
-        // Rotation line from top center
-        Positioned(
-          left: bounds.topCenter.dx - 0.5,
-          top: bounds.topCenter.dy - 30,
-          child: Container(
-            width: 1,
-            height: 30,
-            color: Colors.purple.withValues(alpha: 0.6),
-          ),
-        ),
-
-        // Rotation handle (above top center)
-        _buildRotationHandle(
-          Offset(bounds.topCenter.dx, bounds.topCenter.dy - 30),
-        ),
-
-        // Corner handles
-        _buildHandle(bounds.topLeft, HandleType.scaleTopLeft),
-        _buildHandle(bounds.topRight, HandleType.scaleTopRight),
-        _buildHandle(bounds.bottomLeft, HandleType.scaleBottomLeft),
-        _buildHandle(bounds.bottomRight, HandleType.scaleBottomRight),
-
-        // Edge midpoint handles
-        _buildEdgeHandle(bounds.topCenter, HandleType.scaleTopLeft), // top edge
-        _buildEdgeHandle(
-          bounds.bottomCenter,
-          HandleType.scaleBottomLeft,
-        ), // bottom edge
-        _buildEdgeHandle(
-          bounds.centerLeft,
-          HandleType.scaleTopLeft,
-        ), // left edge
-        _buildEdgeHandle(
-          bounds.centerRight,
-          HandleType.scaleTopRight,
-        ), // right edge
-
-        // Move handle (entire area)
-        Positioned.fromRect(
-          rect: bounds.inflate(-8),
-          child: GestureDetector(
-            onPanStart: (details) {
-              _activeHandle = HandleType.move;
-              _lastPosition = details.globalPosition;
-            },
-            onPanUpdate: (details) {
-              if (_activeHandle == HandleType.move && _lastPosition != null) {
-                final delta = details.globalPosition - _lastPosition!;
-                _lastPosition = details.globalPosition;
-                widget.onMove?.call(delta);
-              }
-            },
-            onPanEnd: (_) {
-              _activeHandle = null;
-              _lastPosition = null;
-            },
-            child: MouseRegion(
-              cursor: SystemMouseCursors.move,
-              child: Container(color: Colors.transparent),
+            Positioned.fromRect(
+              rect: bounds,
+              child: Transform.rotate(
+                angle: rotation,
+                child: MouseRegion(
+                  cursor: SystemMouseCursors.move,
+                  child: GestureDetector(
+                    key: const ValueKey('move-clip-on-canvas'),
+                    behavior: HitTestBehavior.opaque,
+                    onPanUpdate: (details) => onMove(details.delta),
+                    onPanEnd: (_) => onEnd(),
+                    onPanCancel: onCancel,
+                  ),
+                ),
+              ),
             ),
-          ),
+            for (var index = 0; index < corners.length; index++)
+              _handle(
+                context,
+                canvas,
+                corners[index],
+                ValueKey('clip-corner-$index'),
+                SystemMouseCursors.resizeUpLeftDownRight,
+                const ColoredBox(color: AppTheme.primary),
+                (previous, current) {
+                  final distance = (previous - bounds.center).distance;
+                  if (distance > 1) {
+                    onScale((current - bounds.center).distance / distance);
+                  }
+                },
+                index: index,
+              ),
+            _handle(
+              context,
+              canvas,
+              rotationHandle,
+              const ValueKey('rotate-clip-on-canvas'),
+              SystemMouseCursors.grab,
+              const Icon(Icons.rotate_right, color: Colors.white, size: 16),
+              (previous, current) {
+                final before = previous - bounds.center;
+                final after = current - bounds.center;
+                onRotate(after.direction - before.direction);
+              },
+            ),
+          ],
         ),
-      ],
-    );
+      );
+    });
   }
 
-  Widget _buildHandle(Offset position, HandleType type) {
-    final isActive = _activeHandle == type;
-    final size = isActive ? 14.0 : 12.0;
-
-    return Positioned(
-      left: position.dx - size / 2,
-      top: position.dy - size / 2,
-      child: GestureDetector(
-        onPanStart: (details) {
-          _activeHandle = type;
-          _lastPosition = details.globalPosition;
-          widget.onScaleStart?.call(type);
-        },
-        onPanUpdate: (details) {
-          if (_activeHandle == type && _lastPosition != null) {
-            final delta = details.globalPosition - _lastPosition!;
-            _lastPosition = details.globalPosition;
-            widget.onScaleUpdate?.call(delta);
-          }
-        },
-        onPanEnd: (_) {
-          _activeHandle = null;
-          _lastPosition = null;
-        },
-        child: Container(
-          width: size,
-          height: size,
-          decoration: BoxDecoration(
-            color: isActive ? Colors.white : AppTheme.primary,
-            border: Border.all(color: Colors.white, width: 1.5),
-            shape: BoxShape.rectangle,
-          ),
-        ),
-      ),
+  Widget _handle(
+    BuildContext context,
+    Rect canvas,
+    Offset anchor,
+    Key key,
+    MouseCursor cursor,
+    Widget mark,
+    void Function(Offset previous, Offset current) drag, {
+    int? index,
+  }) {
+    const target = 32.0;
+    final center = Offset(
+      anchor.dx.clamp(0, canvas.width),
+      anchor.dy.clamp(0, canvas.height),
     );
-  }
-
-  Widget _buildEdgeHandle(Offset position, HandleType type) {
     return Positioned(
-      left: position.dx - 5,
-      top: position.dy - 5,
-      child: GestureDetector(
-        onPanStart: (details) {
-          _activeHandle = type;
-          _lastPosition = details.globalPosition;
-          widget.onScaleStart?.call(type);
-        },
-        onPanUpdate: (details) {
-          if (_activeHandle == type && _lastPosition != null) {
-            final delta = details.globalPosition - _lastPosition!;
-            _lastPosition = details.globalPosition;
-            widget.onScaleUpdate?.call(delta);
-          }
-        },
-        onPanEnd: (_) {
-          _activeHandle = null;
-          _lastPosition = null;
-        },
-        child: Container(
-          width: 10,
-          height: 10,
-          decoration: BoxDecoration(
-            color: AppTheme.primary.withValues(alpha: 0.8),
-            border: Border.all(color: Colors.white, width: 1),
-            shape: BoxShape.circle,
-          ),
-        ),
-      ),
-    );
-  }
-
-  Widget _buildRotationHandle(Offset position) {
-    return Positioned(
-      left: position.dx - 10,
-      top: position.dy - 10,
-      child: GestureDetector(
-        onPanStart: (details) {
-          _activeHandle = HandleType.rotate;
-          _lastPosition = details.globalPosition;
-        },
-        onPanUpdate: (details) {
-          if (_activeHandle == HandleType.rotate && _lastPosition != null) {
-            final center = Offset(
-              widget.bounds.left + widget.bounds.width / 2,
-              widget.bounds.top + widget.bounds.height / 2,
+      key: key,
+      left: center.dx - target / 2,
+      top: center.dy - target / 2,
+      width: target,
+      height: target,
+      child: MouseRegion(
+        cursor: cursor,
+        child: GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          onPanUpdate: (details) {
+            final box = context.findRenderObject()! as RenderBox;
+            drag(
+              box.globalToLocal(details.globalPosition - details.delta),
+              box.globalToLocal(details.globalPosition),
             );
-            final prevAngle = math.atan2(
-              _lastPosition!.dy - center.dy,
-              _lastPosition!.dx - center.dx,
-            );
-            final currAngle = math.atan2(
-              details.globalPosition.dy - center.dy,
-              details.globalPosition.dx - center.dx,
-            );
-            final deltaAngle = currAngle - prevAngle;
-            _lastPosition = details.globalPosition;
-            widget.onRotate?.call(deltaAngle);
-          }
-        },
-        onPanEnd: (_) {
-          _activeHandle = null;
-          _lastPosition = null;
-        },
-        child: Container(
-          width: 20,
-          height: 20,
-          decoration: BoxDecoration(
-            color: Colors.purple.withValues(alpha: 0.8),
-            border: Border.all(color: Colors.white, width: 1.5),
-            shape: BoxShape.circle,
-          ),
-          child: const Icon(
-            Icons.refresh,
-            color: Colors.white,
-            size: 12,
+          },
+          onPanEnd: (_) => onEnd(),
+          onPanCancel: onCancel,
+          child: Center(
+            child: Container(
+              width: index == null ? 22 : 12,
+              height: index == null ? 22 : 12,
+              clipBehavior: Clip.antiAlias,
+              decoration: BoxDecoration(
+                color: index == null ? Colors.purple : AppTheme.primary,
+                border: Border.all(color: Colors.white, width: 1.5),
+                borderRadius: BorderRadius.circular(index == null ? 11 : 2),
+              ),
+              child: mark,
+            ),
           ),
         ),
       ),
@@ -248,120 +162,26 @@ class _TransformHandlesState extends State<TransformHandles> {
   }
 }
 
-class _TransformHandlesPainter extends CustomPainter {
-  _TransformHandlesPainter({required this.rotation});
-  final double rotation;
+class _Outline extends CustomPainter {
+  const _Outline(this.corners, this.top, this.rotationHandle);
+
+  final List<Offset> corners;
+  final Offset top;
+  final Offset rotationHandle;
 
   @override
   void paint(Canvas canvas, Size size) {
-    // Draw dashed bounding box
     final paint = Paint()
       ..color = AppTheme.primary
-      ..style = PaintingStyle.stroke
-      ..strokeWidth = 1.5;
-
-    // Draw dashed line
-    const dashWidth = 5.0;
-    const dashSpace = 3.0;
-    double startX = 0;
-
-    // Top line
-    while (startX < size.width) {
-      final end = startX + dashWidth;
-      canvas.drawLine(
-        Offset(startX, 0),
-        Offset(end.clamp(0, size.width), 0),
-        paint,
-      );
-      startX = end + dashSpace;
-    }
-
-    // Bottom line
-    startX = 0;
-    while (startX < size.width) {
-      final end = startX + dashWidth;
-      canvas.drawLine(
-        Offset(startX, size.height),
-        Offset(end.clamp(0, size.width), size.height),
-        paint,
-      );
-      startX = end + dashSpace;
-    }
-
-    // Left line
-    double startY = 0;
-    while (startY < size.height) {
-      final end = startY + dashWidth;
-      canvas.drawLine(
-        Offset(0, startY),
-        Offset(0, end.clamp(0, size.height)),
-        paint,
-      );
-      startY = end + dashSpace;
-    }
-
-    // Right line
-    startY = 0;
-    while (startY < size.height) {
-      final end = startY + dashWidth;
-      canvas.drawLine(
-        Offset(size.width, startY),
-        Offset(size.width, end.clamp(0, size.height)),
-        paint,
-      );
-      startY = end + dashSpace;
-    }
-
-    // Draw size indicator text
-    if (size.width > 80 && size.height > 40) {
-      final widthText = size.width.round().toString();
-      final heightText = size.height.round().toString();
-      final sizeText = '$widthText×$heightText';
-
-      final textSpan = TextSpan(
-        text: sizeText,
-        style: const TextStyle(
-          color: AppTheme.textSecondary,
-          fontSize: 9,
-        ),
-      );
-      final tp = TextPainter(
-        text: textSpan,
-        textDirection: TextDirection.ltr,
-      )..layout();
-
-      final textX = (size.width - tp.width) / 2;
-      final textY = (size.height - tp.height) / 2;
-
-      // Background
-      canvas.drawRect(
-        Rect.fromLTWH(textX - 2, textY - 1, tp.width + 4, tp.height + 2),
-        Paint()..color = AppTheme.background.withValues(alpha: 0.7),
-      );
-      tp.paint(canvas, Offset(textX, textY));
-    }
-
-    // Draw rotation angle indicator
-    if (rotation != 0.0) {
-      final degrees = (rotation * 180 / math.pi).round();
-      final rotText = '$degrees°';
-      final rotSpan = TextSpan(
-        text: rotText,
-        style: const TextStyle(
-          color: Colors.purple,
-          fontSize: 10,
-          fontWeight: FontWeight.w600,
-        ),
-      );
-      final rotTp = TextPainter(
-        text: rotSpan,
-        textDirection: TextDirection.ltr,
-      )..layout();
-      rotTp.paint(canvas, Offset(size.width / 2 - rotTp.width / 2, -20));
-    }
+      ..strokeWidth = 1.5
+      ..style = PaintingStyle.stroke;
+    canvas.drawPath(Path()..addPolygon(corners, true), paint);
+    canvas.drawLine(top, rotationHandle, paint..color = Colors.purple);
   }
 
   @override
-  bool shouldRepaint(covariant _TransformHandlesPainter oldDelegate) =>
-      rotation != oldDelegate.rotation;
+  bool shouldRepaint(_Outline oldDelegate) =>
+      oldDelegate.rotationHandle != rotationHandle ||
+      oldDelegate.top != top ||
+      oldDelegate.corners != corners;
 }

@@ -4,7 +4,9 @@ import 'package:editors_pro/app.dart';
 import 'package:editors_pro/core/services/engine_service.dart';
 import 'package:editors_pro/core/services/project_repository.dart';
 import 'package:editors_pro/data/models/project_model.dart';
+import 'package:editors_pro/features/editor/presentation/editor_screen.dart';
 import 'package:editors_pro/features/editor/providers/editor_provider.dart';
+import 'package:editors_pro/features/editor/widgets/preview_viewport.dart';
 import 'package:editors_pro/features/onboarding/providers/onboarding_provider.dart';
 import 'package:editors_pro/features/projects/providers/project_provider.dart';
 import 'package:editors_pro/features/settings/providers/settings_provider.dart';
@@ -160,7 +162,9 @@ void main() {
     testWidgets('settings button navigates to settings route', (tester) async {
       await pumpApp(tester);
 
-      final settingsButton = find.byTooltip('Settings');
+      // Settings lives in the bottom capsule navigation; the header no longer
+      // duplicates it.
+      final settingsButton = find.text('Settings');
       expect(settingsButton, findsOneWidget);
 
       await tester.tap(settingsButton);
@@ -247,11 +251,64 @@ void main() {
 
     testWidgets('Android Back returns from Settings to projects', (tester) async {
       await pumpApp(tester);
-      await tester.tap(find.byTooltip('Settings'));
+      await tester.tap(find.text('Settings'));
       await tester.pumpAndSettle();
       await tester.binding.handlePopRoute();
       await tester.pumpAndSettle();
       expect(find.text('New video'), findsOneWidget);
+    });
+
+    testWidgets('bottom nav switches between Studio and Projects',
+        (tester) async {
+      await pumpApp(tester);
+
+      // Studio shows the creation surface.
+      expect(find.text('New video'), findsOneWidget);
+
+      await tester.tap(find.text('Projects'));
+      await tester.pumpAndSettle();
+
+      // Projects is the library: no creation tiles, search always available.
+      expect(find.text('New video'), findsNothing);
+      expect(find.text('Search projects'), findsOneWidget);
+      expect(find.text('Your Projects'), findsOneWidget);
+
+      await tester.tap(find.text('Studio'));
+      await tester.pumpAndSettle();
+      expect(find.text('New video'), findsOneWidget);
+    });
+
+    testWidgets('Studio and editor remain reachable at three screen sizes',
+        (tester) async {
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(740, 360);
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      await pumpApp(tester);
+
+      await tester.scrollUntilVisible(
+        find.text('New Project'),
+        160,
+        scrollable: find.byType(Scrollable).first,
+      );
+      await tester.ensureVisible(find.text('New Project'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('New Project'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Create'));
+      await tester.pumpAndSettle();
+      expect(find.byType(EditorScreen), findsOneWidget);
+      expect(tester.takeException(), isNull);
+
+      final preview = tester.state(find.byType(PreviewViewport));
+      for (final size in [const Size(800, 1024), const Size(1440, 900)]) {
+        tester.view.physicalSize = size;
+        await tester.pumpAndSettle();
+        expect(find.byType(EditorScreen), findsOneWidget);
+        expect(tester.state(find.byType(PreviewViewport)), same(preview));
+        expect(find.text('Export'), findsOneWidget);
+        expect(tester.takeException(), isNull);
+      }
     });
 
     testWidgets('new project uses saved resolution and 120 fps defaults',
@@ -333,6 +390,12 @@ void main() {
         ],
       );
 
+      expect(find.text('Mobile edit'), findsOneWidget);
+      expect(find.text('Edit photo'), findsOneWidget);
+      expect(find.byTooltip('Show as grid'), findsOneWidget);
+      await tester.tap(find.byTooltip('Show as grid'));
+      await tester.pumpAndSettle();
+      expect(find.byTooltip('Show as list'), findsOneWidget);
       expect(find.text('Mobile edit'), findsOneWidget);
       expect(tester.takeException(), isNull);
     });

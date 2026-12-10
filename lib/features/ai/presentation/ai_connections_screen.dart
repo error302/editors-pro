@@ -16,12 +16,36 @@ class AiConnectionsScreen extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final state = ref.watch(aiConnectionsProvider);
+    final mode = ref.watch(aiExecutionModeProvider);
     final connected = state.connections.keys.toSet();
     return Scaffold(
       appBar: AppBar(title: const Text('AI Connections')),
       body: ListView(
         padding: const EdgeInsets.fromLTRB(16, 8, 16, 32),
         children: [
+          const _SectionLabel('Processing preference'),
+          DropdownButton<AiExecutionMode>(
+            value: mode,
+            isExpanded: true,
+            items: [
+              for (final option in AiExecutionMode.values)
+                DropdownMenuItem(value: option, child: Text(option.label)),
+            ],
+            onChanged: (option) {
+              if (option != null) {
+                ref.read(aiExecutionModeProvider.notifier).select(option);
+              }
+            },
+          ),
+          Text(
+            switch (mode) {
+              AiExecutionMode.auto => 'Local tools are offered first. Connected requests ask before sending.',
+              AiExecutionMode.local => 'Local processing for editor suggestions.',
+              AiExecutionMode.connected => 'Connected suggestions use your configured provider after you approve.',
+            },
+            style: const TextStyle(fontSize: 12.5, color: StudioColors.textSecondary),
+          ),
+          const SizedBox(height: 16),
           const Text(
             'Bring your own key. Keys stay in this device\'s secure storage '
             'and are never included in project exports.',
@@ -70,8 +94,8 @@ class AiConnectionsScreen extends ConsumerWidget {
           borderRadius: BorderRadius.circular(StudioRadius.card),
         ),
         child: const Text(
-          'No AI provider is connected yet. Add one below to use SmartEdit, '
-          'photo suggestions or captions.',
+          'Connect a provider to browse compatible models. '
+          'Local tools are available in the editor.',
           style: TextStyle(fontSize: 12.5),
         ),
       );

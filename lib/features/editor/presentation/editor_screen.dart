@@ -72,8 +72,13 @@ enum _MobileEditorDock {
 
 /// Main editor screen - the core editing experience
 class EditorScreen extends ConsumerStatefulWidget {
-  const EditorScreen({required this.projectId, super.key});
+  const EditorScreen({
+    required this.projectId,
+    this.initialMedia = const [],
+    super.key,
+  });
   final String projectId;
+  final List<XFile> initialMedia;
 
   @override
   ConsumerState<EditorScreen> createState() => _EditorScreenState();
@@ -87,6 +92,7 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
   bool _autoSaveChecking = false;
   Completer<void>? _importCompletion;
   final MediaLibraryService _mediaLibrary = MediaLibraryService();
+  final _previewKey = GlobalKey();
   _MobileEditorDock? _mobileDock;
 
   /// Phase F.2: in-memory timeline markers. In a full integration these
@@ -118,8 +124,12 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
       unawaited(_autoSaveIfDue());
     });
     // Initialize the editor state
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      ref.read(editorProvider.notifier).initialize();
+    WidgetsBinding.instance.addPostFrameCallback((_) async {
+      if (!mounted) return;
+      await ref.read(editorProvider.notifier).initialize();
+      if (!mounted || widget.initialMedia.isEmpty ||
+          ref.read(currentProjectProvider)?.id != widget.projectId) return;
+      await _runMediaImport(() async => _fromImagePicker(widget.initialMedia));
     });
   }
 
@@ -170,12 +180,21 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
+    // Save on every loss of foreground, including transient `inactive`
+    // (notification shade, permission dialog).
     if (state == AppLifecycleState.inactive ||
-        state == AppLifecycleState.paused) {
+        state == AppLifecycleState.paused ||
+        state == AppLifecycleState.hidden) {
+      unawaited(ref.read(projectProvider.notifier).saveCurrentProject());
+    }
+    // Pause only when the app is actually leaving the foreground. Pausing on
+    // `inactive` stopped playback for transient system dialogs, which read as
+    // playback "stopping by itself".
+    if (state == AppLifecycleState.paused ||
+        state == AppLifecycleState.hidden) {
       if (ref.read(editorProvider).isPlaying) {
         ref.read(editorProvider.notifier).togglePlayback();
       }
-      unawaited(ref.read(projectProvider.notifier).saveCurrentProject());
     }
   }
 
@@ -195,6 +214,7 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
     final shortScreen = screenSize.height < 500;
     final mobile = screenWidth < 1200 || screenSize.height < 600;
     final sideBySide = shortScreen && screenWidth >= 600;
+    final tabletToolRail = mobile && !sideBySide && screenWidth >= 760;
     final dock = mobile || _mobileDock == _MobileEditorDock.smartEdit
         ? _mobileDock
         : null;
@@ -207,13 +227,21 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
     final keyboard = MediaQuery.viewInsetsOf(context).bottom;
     final effectsSearchFocus = effectsOpen &&
         !sideBySide &&
+        !tabletToolRail &&
         keyboard > 0 &&
         screenSize.height - keyboard < 500;
+
+    final (selectedTrack, selectedClip) =
+        selectedTimelineClip(project, editorState.selectedClipId);
+    final focusedEffects = effectsOpen &&
+        !shortScreen &&
+        !tabletToolRail &&
+        selectedTrack?.trackType == TrackType.video;
 
     final preview = Stack(
       fit: StackFit.expand,
       children: [
-        PreviewViewport(compact: mobile),
+        PreviewViewport(key: _previewKey, compact: mobile),
         if (editorState.showSafeZones &&
             editorState.safeZoneMode != SafeZoneMode.off)
           IgnorePointer(
@@ -249,8 +277,6 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
       ],
     );
 
-    final (selectedTrack, selectedClip) =
-        selectedTimelineClip(project, editorState.selectedClipId);
     final isOverlay = selectedTrack?.isOverlay ?? false;
     final source = project?.mediaAssets
         .where((asset) => asset.id == selectedClip?.assetId)
@@ -388,7 +414,8 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
                             Expanded(
                               child: Row(
                                 children: [
-                                  Expanded(child: timeline),
+                                  if (mobileTools == null)
+                                    Expanded(child: timeline),
                                   if (mobileTools != null) ...[
                                     const VerticalDivider(width: 1),
                                     Expanded(child: mobileTools),
@@ -396,7 +423,7 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
                                 ],
                               ),
                             ),
-                            mobileActions,
+                            if (mobileTools == null) mobileActions,
                           ],
                         ),
                       ),
@@ -408,7 +435,18 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
                   Expanded(
                     flex: effectsOpen ? 2 : 1,
                     child: mobile
-                        ? preview
+                        ? tabletToolRail && mobileTools != null
+                            ? Row(
+                                children: [
+                                  Expanded(child: preview),
+                                  const VerticalDivider(width: 1),
+                                  SizedBox(
+                                    width: (screenWidth * 0.42).clamp(320, 440),
+                                    child: mobileTools,
+                                  ),
+                                ],
+                              )
+                            : preview
                         : Row(
                             children: [
                               _buildLeftPanel(context, editorState,
@@ -427,8 +465,8 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
                 if (editorState.showAudioMeterBridge &&
                     (!mobile || dock == null))
                   _buildAudioMeterBridge(context, editorState),
-                if (!effectsSearchFocus) timeline,
-                if (mobile && mobileTools != null)
+                if (!effectsSearchFocus && !focusedEffects) timeline,
+                if (mobile && !tabletToolRail && mobileTools != null)
                   Expanded(
                     key: const ValueKey('mobile-editor-tool-panel'),
                     flex: effectsOpen ? 3 : 1,
@@ -437,7 +475,7 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
                 // On portrait phones the open tool panel replaces the dock so
                 // only one navigation layer is on screen. Short landscape
                 // keeps the dock beside the side-by-side panel.
-                if (mobile && (mobileTools == null || shortScreen))
+                if (mobile && mobileTools == null)
                   mobileActions,
               ],
             ],
@@ -505,6 +543,7 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
   Future<void> _openAllTools() async {
     final choice = await showAllToolsSheet(context);
     if (!mounted || choice == null) return;
+    final state = ref.read(editorProvider);
     switch (choice.action) {
       case 'inspector':
         _openDock(_MobileEditorDock.inspector);
@@ -516,6 +555,12 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
         _openDock(_MobileEditorDock.slip);
       case 'overlay':
         _openDock(_MobileEditorDock.overlayLayout);
+      case 'addAudio':
+        if (!state.isImporting && !state.isExporting) await _importAudio();
+      case 'audioMeters':
+        ref.read(editorProvider.notifier).toggleAudioMeterBridge();
+      case 'saveProject':
+        if (!state.isImporting && !state.isExporting) await _saveFromTools();
       default:
         if (choice.tab != null) _openTools(choice.tab!);
     }
@@ -528,8 +573,6 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
       _openDock(_MobileEditorDock.tools);
     }
   }
-
-  void _showEditingTools() => _openTools(ref.read(editorProvider).leftPanelTab);
 
   Future<void> _saveFromTools() async {
     final saved = await ref.read(projectProvider.notifier).saveCurrentProject();
@@ -572,7 +615,6 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
   }
 
   Widget _buildMobileImportBar() {
-    final mediaCount = ref.watch(mediaAssetsProvider).length;
     final hasVideo = ref.watch(currentProjectProvider)?.tracks.any(
               (track) =>
                   track.trackType == TrackType.video && track.clips.isNotEmpty,
@@ -633,58 +675,17 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
           ),
           Expanded(
             child: MobileEditAction(
-              icon: Icons.text_fields,
-              label: 'Text',
-              tooltip: 'Add text',
-              onPressed: () => _openTools(LeftPanelTab.text),
-            ),
-          ),
-          Expanded(
-            child: MobileEditAction(
               icon: Icons.auto_fix_high_outlined,
               label: 'Effects',
               onPressed: () => _openTools(LeftPanelTab.effects),
             ),
           ),
           Expanded(
-            child: PopupMenuButton<VoidCallback>(
-              tooltip: 'Editing tools',
-              onSelected: (action) => action(),
-              itemBuilder: (_) => [
-                PopupMenuItem(
-                  value: () => _openTools(LeftPanelTab.media),
-                  child: Text('Media bin ($mediaCount)'),
-                ),
-                if (hasVideo)
-                  PopupMenuItem(
-                    value: _importAudio,
-                    enabled: !importing && !exporting,
-                    child: const Text('Add audio'),
-                  ),
-                PopupMenuItem(
-                  value: _showEditingTools,
-                  child: const Text('Browse editing tools'),
-                ),
-                PopupMenuItem(
-                  value: () => _openDock(_MobileEditorDock.inspector),
-                  child: const Text('Inspector'),
-                ),
-                PopupMenuItem(
-                  value: _saveFromTools,
-                  enabled: !importing,
-                  child: const Text('Save project'),
-                ),
-                PopupMenuItem(
-                  value: () => ref
-                      .read(editorProvider.notifier)
-                      .toggleAudioMeterBridge(),
-                  child: const Text('Audio meters'),
-                ),
-              ],
-              child: const MobileEditActionLabel(
-                icon: Icons.more_horiz,
-                label: 'Tools',
-              ),
+            child: MobileEditAction(
+              icon: Icons.view_agenda_outlined,
+              label: 'Tools',
+              tooltip: 'All editor tools',
+              onPressed: _openAllTools,
             ),
           ),
         ],
@@ -1384,6 +1385,7 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
   /// audio clip's samples (or the master mix if no clip is selected).
   Widget _buildEqPanel(BuildContext context, EditorState state) {
     return EqPanel(
+      trackId: state.selectedTrackId,
       onChanged: (settings) {
         _applyEqSettings(settings, state);
       },
@@ -2083,11 +2085,12 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
   Future<void> _pickVisualMedia({bool asOverlay = false}) async {
     await _runMediaImport(() async {
       final files = await ImagePicker().pickMultipleMedia(limit: 20);
-      return files
-          .map((file) => _PickedMedia(path: file.path, name: file.name))
-          .toList();
+      return _fromImagePicker(files);
     }, asOverlay: asOverlay);
   }
+
+  List<_PickedMedia> _fromImagePicker(List<XFile> files) =>
+      files.map((file) => _PickedMedia(path: file.path, name: file.name)).toList();
 
   Future<void> _importAudio() async {
     await _runMediaImport(() async {

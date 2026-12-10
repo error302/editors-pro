@@ -82,6 +82,27 @@ void main() {
       expect(find.byType(PreviewViewport), findsOneWidget);
     });
 
+    testWidgets('a viewport mounted during playback starts decoding',
+        (tester) async {
+      final requested = <int>[];
+      await pumpViewport(
+        tester,
+        project: const ProjectModel(
+          id: 'resize', name: 'Resize', createdAt: 0, updatedAt: 0,
+          width: 1280, height: 720, fps: 30,
+        ),
+        editorState: const EditorState(isPlaying: true, durationMs: 6000),
+        frameLoader: (timeMs) async {
+          requested.add(timeMs);
+          return Uint8List(0);
+        },
+      );
+      final view = tester.element(find.byType(PreviewViewport));
+      ProviderScope.containerOf(view).read(editorProvider.notifier).seekTo(500);
+      await tester.pump(const Duration(milliseconds: 32));
+      expect(requested, contains(500));
+    });
+
     testWidgets('shows placeholder when no frame data', (tester) async {
       await pumpViewport(tester);
 
