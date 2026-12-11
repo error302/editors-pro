@@ -1002,6 +1002,10 @@ impl EditorsProEngine {
 
         let start_time = std::time::Instant::now();
         let mut audio_time_ms = 0;
+        // Stage timing for export profiling (logged at finalize).
+        let mut compose_time = std::time::Duration::ZERO;
+        let mut video_encode_time = std::time::Duration::ZERO;
+        let mut audio_time = std::time::Duration::ZERO;
 
         for frame_num in 0..total_frames {
             // Check for cancellation
@@ -1020,6 +1024,7 @@ impl EditorsProEngine {
             // Render the frame using the engine's get_frame logic
             // (We need to do this without calling self.get_frame() because
             //  the encoder already borrows self mutably through the settings.)
+            let compose_start = std::time::Instant::now();
             let rgba_frame = self.render_export_frame(time_ms)?;
 
             // Resize to output dimensions if needed. The common case (canvas
@@ -1035,15 +1040,19 @@ impl EditorsProEngine {
                         .resize_frame(&rgba_frame, settings.width, settings.height);
                     &resized.data
                 };
+            compose_time += compose_start.elapsed();
 
             // Encode the frame
+            let encode_start = std::time::Instant::now();
             if let Err(e) = encoder.encode_video_frame(frame_data, frame_num as i64) {
                 return Err(format!("Encoding error at frame {}: {}", frame_num, e));
             }
+            video_encode_time += encode_start.elapsed();
 
             // Mix and mux bounded audio chunks alongside video. The previous
             // video-only encoder silently discarded every audio track.
             let video_end_ms = pipeline.time_at_frame(frame_num + 1).min(duration_ms);
+            let audio_start = std::time::Instant::now();
             while settings.include_audio && audio_time_ms < video_end_ms {
                 let chunk_ms = (duration_ms - audio_time_ms).min(100);
                 let audio_result = self
@@ -1062,6 +1071,7 @@ impl EditorsProEngine {
                 }
                 audio_time_ms += chunk_ms;
             }
+            audio_time += audio_start.elapsed();
 
             // Report progress (throttled to every 10 frames to avoid overhead)
             if frame_num % 10 == 0 || frame_num == total_frames - 1 {
@@ -1090,10 +1100,15 @@ impl EditorsProEngine {
         progress_callback(ExportProgress::complete());
 
         log::info!(
-            "Export complete: {} → {} ({} bytes)",
+            "Export complete: {} → {} ({} bytes) in {:.1}s \
+             [compose {:.2}s, video-encode {:.2}s, audio {:.2}s]",
             output_path,
             result.file_size_human(),
-            result.file_size_bytes
+            result.file_size_bytes,
+            start_time.elapsed().as_secs_f64(),
+            compose_time.as_secs_f64(),
+            video_encode_time.as_secs_f64(),
+            audio_time.as_secs_f64()
         );
 
         Ok(result)
@@ -2049,13 +2064,21 @@ impl EditorsProEngine {
         let overlap_end = end_ms.min(clip.end_ms());
         let volume = volume * clip.volume;
         let muted = !visible || clip.muted;
-        let buffer = if muted || volume <= 0.0 {
+        let mut buffer = if muted || volume <= 0.0 {
             AudioBuffer::new(44_100, 2, 0)
         } else {
             let source_start = clip.trim_start_ms + (overlap_start - clip.start_ms);
             let audio = self.cached_audio_samples(&clip.asset_id)?;
             audio.segment(source_start, source_start + (overlap_end - overlap_start))
         };
+        if !muted && volume > 0.0 {
+            // 30ms fades only where this segment truly starts/ends the
+            // clip — window edges from chunked mixing stay untouched.
+            buffer.apply_cut_edge_fades(
+                overlap_start == clip.start_ms,
+                overlap_end == clip.end_ms(),
+            );
+        }
         let track_state = self.track_mixer_state.get(track_id);
         Ok(TrackAudioSource {
             buffer,

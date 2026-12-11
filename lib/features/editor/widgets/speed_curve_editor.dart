@@ -1,7 +1,11 @@
+import 'dart:async';
 import 'dart:math' as math;
+import 'package:flutter/gestures.dart'
+    show GestureDisposition, PanGestureRecognizer;
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../../core/theme/app_theme.dart';
+import '../../../src/rust/api/bridge_api.dart' show BridgeSpeedSegment;
 import '../providers/editor_provider.dart';
 
 /// Speed segment data
@@ -54,6 +58,13 @@ class _SpeedCurveEditorState extends ConsumerState<SpeedCurveEditor> {
   double _currentSpeed = 1.0;
   String _selectedEasing = 'linear';
   final List<SpeedSegmentData> _segments = [];
+
+  /// Last state the engine accepted, so a rejected apply can revert the
+  /// local UI instead of pretending the change happened.
+  double _appliedSpeed = 1.0;
+  List<SpeedSegmentData> _appliedSegments = [];
+
+  final GlobalKey _canvasKey = GlobalKey();
   int? _draggingSegmentIndex;
   bool _draggingStart = false; // true = start point, false = end point
 
@@ -122,6 +133,32 @@ class _SpeedCurveEditorState extends ConsumerState<SpeedCurveEditor> {
   ];
 
   @override
+  void didUpdateWidget(SpeedCurveEditor oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    // A retime (own apply, or undo) changes the clip's timeline
+    // duration; scale segment times to match so the graph stays
+    // proportional instead of compressing into the first few percent.
+    if (oldWidget.clipDurationMs != widget.clipDurationMs &&
+        oldWidget.clipDurationMs > 0 &&
+        widget.clipDurationMs > 0 &&
+        _segments.isNotEmpty) {
+      final factor = widget.clipDurationMs / oldWidget.clipDurationMs;
+      setState(() {
+        for (var i = 0; i < _segments.length; i++) {
+          final s = _segments[i];
+          final start =
+              (s.startMs * factor).round().clamp(0, widget.clipDurationMs);
+          final end = (s.endMs * factor)
+              .round()
+              .clamp(start + 1, widget.clipDurationMs);
+          _segments[i] = s.copyWith(startMs: start, endMs: end);
+        }
+        _appliedSegments = List.of(_segments);
+      });
+    }
+  }
+
+  @override
   void initState() {
     super.initState();
     _segments.add(
@@ -133,6 +170,59 @@ class _SpeedCurveEditorState extends ConsumerState<SpeedCurveEditor> {
         easingName: 'linear',
       ),
     );
+    _appliedSegments = List.of(_segments);
+    unawaited(_loadExistingCurve());
+  }
+
+  /// Load the curve already stored on the clip so reopening Speed shows
+  /// the applied state (e.g. 0.5×) instead of always resetting to 1×.
+  Future<void> _loadExistingCurve() async {
+    final curve = await ref
+        .read(editorProvider.notifier)
+        .getClipSpeedCurve(widget.clipId);
+    if (!mounted || curve == null || curve.segments.isEmpty) return;
+    final duration = widget.clipDurationMs;
+    if (duration <= 0) return;
+
+    String normalizeEasing(String raw) {
+      final snake = raw.toLowerCase().replaceAll(' ', '_').replaceAll('-', '_');
+      return _easingTypes.contains(snake) ? snake : 'linear';
+    }
+
+    final loaded = <SpeedSegmentData>[];
+    for (final s in curve.segments) {
+      final start = s.startMs.clamp(0, duration);
+      final end = s.endMs.clamp(start + 1, duration);
+      if (end <= start) continue;
+      loaded.add(SpeedSegmentData(
+        startMs: start,
+        endMs: end,
+        startSpeed: s.startSpeed,
+        endSpeed: s.endSpeed,
+        easingName: normalizeEasing(s.easingName),
+      ));
+    }
+    if (loaded.isEmpty) return;
+    // A constant curve stored before a retime may end at the pre-retime
+    // duration; its tail speed is the same constant, so extend it to
+    // the full current duration for an honest graph.
+    if (loaded.length == 1 && loaded.first.endMs < duration) {
+      loaded[0] = loaded.first.copyWith(endMs: duration);
+    }
+
+    setState(() {
+      _segments
+        ..clear()
+        ..addAll(loaded);
+      _currentSpeed = loaded.length == 1
+          ? loaded.first.startSpeed
+          : loaded.fold<double>(
+                  0, (sum, s) => sum + (s.startSpeed + s.endSpeed) / 2) /
+              loaded.length;
+      _selectedEasing = loaded.first.easingName;
+      _appliedSpeed = _currentSpeed;
+      _appliedSegments = List.of(loaded);
+    });
   }
 
   @override
@@ -176,13 +266,25 @@ class _SpeedCurveEditorState extends ConsumerState<SpeedCurveEditor> {
           ),
           const SizedBox(height: 12),
 
-          // Speed curve canvas
+          // Speed curve canvas. Drags only start near a curve endpoint;
+          // starting anywhere else falls through so the panel scrolls
+          // normally (previously the canvas swallowed most scrolls).
           SizedBox(
+            key: _canvasKey,
             height: 120,
-            child: GestureDetector(
-              onPanStart: _onCanvasPanStart,
-              onPanUpdate: _onCanvasPanUpdate,
-              onPanEnd: _onCanvasPanEnd,
+            child: RawGestureDetector(
+              behavior: HitTestBehavior.opaque,
+              gestures: {
+                PanGestureRecognizer: GestureRecognizerFactoryWithHandlers<
+                    _EndpointPanRecognizer>(
+                  () => _EndpointPanRecognizer(_hitEndpointForRecognizer),
+                  (instance) {
+                    instance.onStart = _onCanvasDragStart;
+                    instance.onUpdate = _onCanvasDragUpdate;
+                    instance.onEnd = _onCanvasDragEnd;
+                  },
+                ),
+              },
               child: CustomPaint(
                 painter: _SpeedCurvePainter(
                   segments: _segments,
@@ -285,7 +387,7 @@ class _SpeedCurveEditorState extends ConsumerState<SpeedCurveEditor> {
                       onChanged: (value) {
                         if (value != null) {
                           setState(() => _selectedEasing = value);
-                          _applyCurve();
+                          unawaited(_applyCurve());
                         }
                       },
                     ),
@@ -311,10 +413,24 @@ class _SpeedCurveEditorState extends ConsumerState<SpeedCurveEditor> {
                   divisions: 79,
                   activeColor: AppTheme.primary,
                   label: '${_currentSpeed.toStringAsFixed(1)}x',
+                  // Drag updates locally only; the retime is applied once
+                  // on release instead of flooding the engine (and undo
+                  // stack) with a command per drag tick.
                   onChanged: (value) {
-                    setState(() => _currentSpeed = value);
-                    _applyCurve();
+                    setState(() {
+                      _currentSpeed = value;
+                      _segments
+                        ..clear()
+                        ..add(SpeedSegmentData(
+                          startMs: 0,
+                          endMs: widget.clipDurationMs,
+                          startSpeed: value,
+                          endSpeed: value,
+                          easingName: _selectedEasing,
+                        ));
+                    });
                   },
+                  onChangeEnd: (_) => unawaited(_applyCurve()),
                 ),
               ),
             ],
@@ -367,7 +483,7 @@ class _SpeedCurveEditorState extends ConsumerState<SpeedCurveEditor> {
         ),
       );
     });
-    _applyCurve();
+    unawaited(_applyCurve());
   }
 
   /// Phase E.17: apply a named velocity ramp preset to the clip.
@@ -403,7 +519,7 @@ class _SpeedCurveEditorState extends ConsumerState<SpeedCurveEditor> {
           segCount;
       _currentSpeed = avgSpeed;
     });
-    _applyCurve();
+    unawaited(_applyCurve());
   }
 
   void _addRampSegment() {
@@ -427,7 +543,7 @@ class _SpeedCurveEditorState extends ConsumerState<SpeedCurveEditor> {
         ),
       ]);
     });
-    _applyCurve();
+    unawaited(_applyCurve());
   }
 
   void _resetToUniform() {
@@ -443,106 +559,149 @@ class _SpeedCurveEditorState extends ConsumerState<SpeedCurveEditor> {
         ),
       );
     });
-    _applyCurve();
+    unawaited(_applyCurve());
   }
 
-  void _onCanvasPanStart(DragStartDetails details) {
-    // Find the closest segment endpoint to the touch position
-    final box = context.findRenderObject() as RenderBox;
-    final localPos = details.localPosition;
-    const canvasTop = 12.0 + 28.0; // padding + header height
+  double _canvasWidth() {
+    final box = _canvasKey.currentContext?.findRenderObject() as RenderBox?;
+    return box?.size.width ?? (MediaQuery.of(context).size.width - 48);
+  }
+
+  /// Nearest segment endpoint within touch reach, if any. Used both to
+  /// claim drags and to let the panel scroll everywhere else.
+  ({int index, bool isStart})? _hitEndpoint(Offset local) {
     const canvasHeight = 120.0;
-    final canvasWidth = box.size.width - 24; // minus horizontal padding
-
-    // Check each segment's endpoints
-    var closestDist = 30.0; // threshold in pixels
-    _draggingSegmentIndex = null;
-
+    final canvasWidth = _canvasWidth();
+    final duration = widget.clipDurationMs > 0 ? widget.clipDurationMs : 1;
+    var closestDist = 36.0;
+    ({int index, bool isStart})? hit;
     for (var i = 0; i < _segments.length; i++) {
       final seg = _segments[i];
-
-      // Start point
-      final startX = (seg.startMs /
-              (widget.clipDurationMs > 0 ? widget.clipDurationMs : 1)) *
-          canvasWidth;
-      final startSpeedY =
-          canvasHeight - (seg.startSpeed / 8.0).clamp(0.0, 1.0) * canvasHeight;
-      final startDist = math.sqrt(
-        math.pow(localPos.dx - startX, 2) +
-            math.pow(localPos.dy - canvasTop - startSpeedY, 2),
+      final start = Offset(
+        seg.startMs / duration * canvasWidth,
+        _speedToY(seg.startSpeed, canvasHeight),
       );
+      final end = Offset(
+        seg.endMs / duration * canvasWidth,
+        _speedToY(seg.endSpeed, canvasHeight),
+      );
+      final startDist = (local - start).distance;
       if (startDist < closestDist) {
         closestDist = startDist;
-        _draggingSegmentIndex = i;
-        _draggingStart = true;
+        hit = (index: i, isStart: true);
       }
-
-      // End point
-      final endX = (seg.endMs /
-              (widget.clipDurationMs > 0 ? widget.clipDurationMs : 1)) *
-          canvasWidth;
-      final endSpeedY =
-          canvasHeight - (seg.endSpeed / 8.0).clamp(0.0, 1.0) * canvasHeight;
-      final endDist = math.sqrt(
-        math.pow(localPos.dx - endX, 2) +
-            math.pow(localPos.dy - canvasTop - endSpeedY, 2),
-      );
+      final endDist = (local - end).distance;
       if (endDist < closestDist) {
         closestDist = endDist;
-        _draggingSegmentIndex = i;
-        _draggingStart = false;
+        hit = (index: i, isStart: false);
       }
     }
+    return hit;
   }
 
-  void _onCanvasPanUpdate(DragUpdateDetails details) {
-    if (_draggingSegmentIndex == null) return;
-    final box = context.findRenderObject() as RenderBox;
-    final canvasWidth = box.size.width - 24;
+  bool _hitEndpointForRecognizer(Offset local) => _hitEndpoint(local) != null;
+
+  void _onCanvasDragStart(DragStartDetails details) {
+    final hit = _hitEndpoint(details.localPosition);
+    _draggingSegmentIndex = hit?.index;
+    _draggingStart = hit?.isStart ?? true;
+  }
+
+  void _onCanvasDragUpdate(DragUpdateDetails details) {
+    final index = _draggingSegmentIndex;
+    if (index == null || index >= _segments.length) return;
     const canvasHeight = 120.0;
+    final canvasWidth = _canvasWidth();
+    final seg = _segments[index];
 
-    final seg = _segments[_draggingSegmentIndex!];
-
-    // Convert delta to speed change
-    final speedDelta = -details.delta.dy / canvasHeight * 8.0;
+    // Vertical drag moves along the log speed axis.
+    final currentSpeed = _draggingStart ? seg.startSpeed : seg.endSpeed;
+    final currentY = _speedToY(currentSpeed, canvasHeight);
+    final newSpeed =
+        _tToSpeed(1.0 - (currentY + details.delta.dy) / canvasHeight)
+            .clamp(0.1, 8.0);
     final timeDelta =
         (details.delta.dx / canvasWidth * widget.clipDurationMs).round();
 
     setState(() {
       if (_draggingStart) {
-        final newSpeed = (seg.startSpeed + speedDelta).clamp(0.1, 8.0);
         final newTime = (seg.startMs + timeDelta).clamp(0, seg.endMs - 100);
-        _segments[_draggingSegmentIndex!] = seg.copyWith(
+        _segments[index] = seg.copyWith(
           startSpeed: newSpeed,
           startMs: newTime,
         );
       } else {
-        final newSpeed = (seg.endSpeed + speedDelta).clamp(0.1, 8.0);
         final newTime = (seg.endMs + timeDelta)
             .clamp(seg.startMs + 100, widget.clipDurationMs);
-        _segments[_draggingSegmentIndex!] = seg.copyWith(
+        _segments[index] = seg.copyWith(
           endSpeed: newSpeed,
           endMs: newTime,
         );
       }
     });
-    _applyCurve();
+    // Local-only during the drag; applied once on release (see drag end).
   }
 
-  void _onCanvasPanEnd(DragEndDetails details) {
+  void _onCanvasDragEnd(DragEndDetails details) {
     _draggingSegmentIndex = null;
+    unawaited(_applyCurve());
   }
 
-  void _applyCurve() {
-    ref
+  /// Applies the local segments as the clip's single speed curve.
+  /// Previously this fired two unawaited calls (constant speed, then a
+  /// curve the provider misread as maps), so preset taps threw inside
+  /// the provider, set `lastError`, and left the timeline unchanged
+  /// while the UI claimed the new speed. Now: one typed call, awaited,
+  /// with revert + visible error on rejection.
+  Future<void> _applyCurve() async {
+    final bridgeSegments = _segments
+        .map(
+          (s) => BridgeSpeedSegment(
+            startMs: s.startMs,
+            endMs: s.endMs,
+            startSpeed: s.startSpeed,
+            endSpeed: s.endSpeed,
+            easingName: s.easingName,
+          ),
+        )
+        .toList();
+    final ok = await ref
         .read(editorProvider.notifier)
-        .setClipSpeed(widget.clipId, _currentSpeed);
-    // Also update speed curve segments
-    ref
-        .read(editorProvider.notifier)
-        .setClipSpeedCurve(widget.clipId, _segments);
+        .setClipSpeedCurve(widget.clipId, bridgeSegments);
+    if (!mounted) return;
+    if (ok) {
+      _appliedSpeed = _currentSpeed;
+      _appliedSegments = List.of(_segments);
+      return;
+    }
+    final error =
+        ref.read(editorProvider).lastError ?? 'Could not apply speed change';
+    setState(() {
+      _currentSpeed = _appliedSpeed;
+      _segments
+        ..clear()
+        ..addAll(_appliedSegments);
+    });
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(error),
+        behavior: SnackBarBehavior.floating,
+        duration: const Duration(seconds: 3),
+      ),
+    );
   }
 }
+
+/// Log-scale mapping for the speed graph: 0.25× at the bottom edge,
+/// 8× at the top, 1× at 40% height. A linear 0–8 scale crushed every
+/// useful speed (0.25–2×) into the bottom eighth, colliding the axis
+/// labels and the old (misplaced) mid-canvas "1x" reference line.
+double _speedToT(double speed) =>
+    (math.log(speed / 0.25) / math.log(32.0)).clamp(0.0, 1.0);
+double _tToSpeed(double t) =>
+    0.25 * math.pow(32.0, t.clamp(0.0, 1.0)).toDouble();
+double _speedToY(double speed, double height) =>
+    height * (1.0 - _speedToT(speed));
 
 /// Custom painter for the speed curve visualization
 class _SpeedCurvePainter extends CustomPainter {
@@ -562,32 +721,43 @@ class _SpeedCurvePainter extends CustomPainter {
       ..style = PaintingStyle.stroke
       ..strokeWidth = 1;
 
-    // Draw grid
-    for (var i = 0; i <= 4; i++) {
-      final y = size.height * i / 4;
-      canvas.drawLine(Offset(0, y), Offset(size.width, y), gridPaint);
+    // Horizontal gridlines sit exactly on the labelled speeds (log
+    // scale, so every label is evenly spaced and readable). The 1×
+    // line is emphasised — it is the only reference that matters.
+    const labelSpeeds = [0.25, 0.5, 1.0, 2.0, 4.0, 8.0];
+    const labelText = ['0.25×', '0.5×', '1×', '2×', '4×', '8×'];
+    final refPaint = Paint()
+      ..color = AppTheme.primary.withValues(alpha: 0.45)
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 1;
+    for (var i = 0; i < labelSpeeds.length; i++) {
+      final y = _speedToY(labelSpeeds[i], size.height);
+      canvas.drawLine(
+        Offset(0, y),
+        Offset(size.width, y),
+        labelSpeeds[i] == 1.0 ? refPaint : gridPaint,
+      );
+      final labelTp = TextPainter(
+        text: TextSpan(
+          text: labelText[i],
+          style: TextStyle(
+            color: labelSpeeds[i] == 1.0
+                ? AppTheme.primary
+                : AppTheme.textSecondary,
+            fontSize: 9,
+            fontFeatures: const [FontFeature.tabularFigures()],
+          ),
+        ),
+        textDirection: TextDirection.ltr,
+      )..layout();
+      final labelY =
+          (y - labelTp.height / 2).clamp(0.0, size.height - labelTp.height);
+      labelTp.paint(canvas, Offset(4, labelY));
     }
     for (var i = 0; i <= 8; i++) {
       final x = size.width * i / 8;
       canvas.drawLine(Offset(x, 0), Offset(x, size.height), gridPaint);
     }
-
-    // Draw 1x reference line
-    final oneXy = size.height * 0.5; // Middle = 1x (assuming max 2x view)
-    final refPaint = Paint()
-      ..color = AppTheme.textDisabled.withValues(alpha: 0.6)
-      ..style = PaintingStyle.stroke
-      ..strokeWidth = 1;
-    canvas.drawLine(Offset(0, oneXy), Offset(size.width, oneXy), refPaint);
-
-    // Draw '1x' label
-    const textSpan = TextSpan(
-      text: '1x',
-      style: TextStyle(color: AppTheme.textDisabled, fontSize: 9),
-    );
-    final tp = TextPainter(text: textSpan, textDirection: TextDirection.ltr);
-    tp.layout();
-    tp.paint(canvas, Offset(2, oneXy - tp.height - 2));
 
     if (segments.isEmpty || durationMs == 0) return;
 
@@ -624,8 +794,7 @@ class _SpeedCurvePainter extends CustomPainter {
       }
 
       final x = t * size.width;
-      // Map speed 0-8x to canvas height (inverted because Y goes down)
-      final y = size.height - (speed / 8.0).clamp(0.0, 1.0) * size.height;
+      final y = _speedToY(speed, size.height);
 
       if (i == 0) {
         path.moveTo(x, y);
@@ -652,8 +821,7 @@ class _SpeedCurvePainter extends CustomPainter {
       ]) {
         final t = entry.timeMs / durationMs;
         final x = t * size.width;
-        final y =
-            size.height - (entry.speed / 8.0).clamp(0.0, 1.0) * size.height;
+        final y = _speedToY(entry.speed, size.height);
 
         // Outer glow
         canvas.drawCircle(
@@ -678,24 +846,6 @@ class _SpeedCurvePainter extends CustomPainter {
         );
       }
     }
-
-    // Draw speed labels on Y axis
-    for (final speed in [0.25, 0.5, 1.0, 2.0, 4.0, 8.0]) {
-      final y = size.height - (speed / 8.0) * size.height;
-      if (y >= 0 && y <= size.height) {
-        final labelTp = TextPainter(
-          text: TextSpan(
-            text: '${speed}x',
-            style: const TextStyle(color: AppTheme.textDisabled, fontSize: 8),
-          ),
-          textDirection: TextDirection.ltr,
-        )..layout();
-        labelTp.paint(
-          canvas,
-          Offset(size.width - labelTp.width - 2, y - labelTp.height / 2),
-        );
-      }
-    }
   }
 
   double _applyEasing(double t, String easingName) {
@@ -717,9 +867,10 @@ class _SpeedCurvePainter extends CustomPainter {
 
   @override
   bool shouldRepaint(covariant _SpeedCurvePainter oldDelegate) =>
-      segments != oldDelegate.segments ||
-      durationMs != oldDelegate.durationMs ||
-      currentSpeed != oldDelegate.currentSpeed;
+      // Segments mutate in place during drags, so identity/length
+      // checks miss live updates — repainting this small canvas on
+      // every build is cheap and always correct.
+      true;
 }
 
 /// Phase E.17: a named velocity ramp preset (CapCut-style).
@@ -737,4 +888,23 @@ class _VelocityPreset {
   final String name;
   final IconData icon;
   final List<(double, double, String)> segments;
+}
+
+/// Pan recognizer that only claims drags starting on a curve endpoint.
+/// Anywhere else it rejects immediately so the surrounding panel
+/// scroll view keeps the gesture — the curve no longer swallows most
+/// attempts to scroll the Speed panel.
+class _EndpointPanRecognizer extends PanGestureRecognizer {
+  _EndpointPanRecognizer(this._hitTest);
+
+  final bool Function(Offset localPosition) _hitTest;
+
+  @override
+  void handleEvent(PointerEvent event) {
+    if (event is PointerDownEvent && !_hitTest(event.localPosition)) {
+      resolvePointer(event.pointer, GestureDisposition.rejected);
+      return;
+    }
+    super.handleEvent(event);
+  }
 }

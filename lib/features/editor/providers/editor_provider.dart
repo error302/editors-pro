@@ -1455,9 +1455,14 @@ class EditorNotifier extends StateNotifier<EditorState> {
 
   // ─── Speed & Keyframe Bridge Operations ───────────────────────────
 
-  /// Set the playback speed for a clip via the engine.
-  Future<void> setClipSpeed(String clipId, double speed) async {
-    if (!_engineReady) return;
+  /// Set the playback speed for a clip via the engine. Returns false
+  /// (and records `lastError`) when the engine rejects the change so
+  /// callers can revert their local UI instead of diverging silently.
+  Future<bool> setClipSpeed(String clipId, double speed) async {
+    if (!_engineReady) {
+      state = state.copyWith(lastError: 'Editing engine is not ready');
+      return false;
+    }
     try {
       final api = _api;
       developer.log(
@@ -1466,37 +1471,67 @@ class EditorNotifier extends StateNotifier<EditorState> {
       );
       final curve = BridgeSpeedCurve.constant(speed);
       await api.setClipSpeedCurve(clipId: clipId, curve: curve);
-      _refreshEngineState();
+      // Full project sync (not just the refresher): retiming changes
+      // clip durations and later clips' starts in the Dart model.
+      await _effectsChanged();
+      return true;
     } catch (e) {
       developer.log('setClipSpeed failed: $e', name: 'EditorNotifier');
       state = state.copyWith(lastError: 'Set clip speed failed: $e');
+      return false;
     }
   }
 
-  /// Set a multi-segment speed curve for a clip.
-  Future<void> setClipSpeedCurve(String clipId, List<dynamic> segments) async {
-    if (!_engineReady) return;
+  /// Set a multi-segment speed curve for a clip. Segments are typed
+  /// bridge DTOs — the previous `List<dynamic>` of maps (or widget
+  /// objects) threw at runtime inside the map indexing. Returns false
+  /// (and records `lastError`) on rejection.
+  Future<bool> setClipSpeedCurve(
+      String clipId, List<BridgeSpeedSegment> segments) async {
+    if (!_engineReady) {
+      state = state.copyWith(lastError: 'Editing engine is not ready');
+      return false;
+    }
     try {
       final api = _api;
       developer.log(
         'setClipSpeedCurve: clipId=$clipId, segments=${segments.length}',
         name: 'EditorNotifier',
       );
-      final bridgeSegments = segments.map((s) {
-        return BridgeSpeedSegment(
-          startMs: s['start_ms'] as int? ?? 0,
-          endMs: s['end_ms'] as int? ?? 0,
-          startSpeed: (s['start_speed'] as num?)?.toDouble() ?? 1.0,
-          endSpeed: (s['end_speed'] as num?)?.toDouble() ?? 1.0,
-          easingName: s['easing_name'] as String? ?? 'linear',
-        );
-      }).toList();
-      final curve = BridgeSpeedCurve(segments: bridgeSegments);
+      final curve = BridgeSpeedCurve(segments: segments);
       await api.setClipSpeedCurve(clipId: clipId, curve: curve);
-      _refreshEngineState();
+      // Full project sync (not just the refresher): retiming changes
+      // clip durations and later clips' starts in the Dart model.
+      await _effectsChanged();
+      return true;
     } catch (e) {
       developer.log('setClipSpeedCurve failed: $e', name: 'EditorNotifier');
       state = state.copyWith(lastError: 'Set speed curve failed: $e');
+      return false;
+    }
+  }
+
+  /// The clip's currently stored speed curve, or null when unavailable.
+  Future<BridgeSpeedCurve?> getClipSpeedCurve(String clipId) async {
+    if (!_engineReady) return null;
+    try {
+      final info = await _api.getClipSpeedCurve(clipId: clipId);
+      return BridgeSpeedCurve(
+        segments: info.segments
+            .map(
+              (s) => BridgeSpeedSegment(
+                startMs: s.startMs,
+                endMs: s.endMs,
+                startSpeed: s.startSpeed,
+                endSpeed: s.endSpeed,
+                easingName: s.easingName,
+              ),
+            )
+            .toList(),
+      );
+    } catch (e) {
+      developer.log('getClipSpeedCurve failed: $e', name: 'EditorNotifier');
+      return null;
     }
   }
 

@@ -169,7 +169,12 @@ class ProjectRepository {
       final savedDuration = await EngineService.instance.api
           .saveProjectAndGetDuration(filePath: eppPath);
 
-      // Publish metadata from the durable timeline snapshot.
+      // Publish metadata from the durable timeline snapshot. Preserve
+      // the persisted cover path (previously wiped to null on every
+      // save, forcing every home-screen cover to re-render through a
+      // spinner on each cold start); freshness is gated by mtime in
+      // ProjectCover, and the preview cache re-validates by hash.
+      final existing = await _db.getProject(project.id);
       await _db.upsertProject(
         ProjectEntriesCompanion(
           id: Value(project.id),
@@ -179,7 +184,8 @@ class ProjectRepository {
           fps: Value(project.fps),
           durationMs: Value(savedDuration ?? project.durationMs),
           createdAt: Value(project.createdAt),
-          thumbnailPath: const Value(null),
+          thumbnailPath:
+              Value(existing?.thumbnailPath ?? project.thumbnailPath),
           eppFilePath: Value(eppPath),
           updatedAt: Value(DateTime.now().millisecondsSinceEpoch),
         ),
@@ -379,36 +385,37 @@ extension ProjectRepositoryEngineActivation on ProjectRepository {
       final settings = (cloned['settings'] as Map).cast<String, dynamic>();
       await _db.transaction(() async {
         await _db.into(_db.projectEntries).insert(
-          ProjectEntriesCompanion(
-            id: Value(id),
-            name: Value('${source.name} (copy)'),
-            width: Value((settings['width'] as num).toInt()),
-            height: Value((settings['height'] as num).toInt()),
-            fps: Value((settings['fps'] as num).toDouble()),
-            durationMs: Value((timeline['duration_ms'] as num).toInt()),
-            createdAt: Value(now),
-            updatedAt: Value(now),
-            eppFilePath: Value(output),
-          ),
-        );
+              ProjectEntriesCompanion(
+                id: Value(id),
+                name: Value('${source.name} (copy)'),
+                width: Value((settings['width'] as num).toInt()),
+                height: Value((settings['height'] as num).toInt()),
+                fps: Value((settings['fps'] as num).toDouble()),
+                durationMs: Value((timeline['duration_ms'] as num).toInt()),
+                createdAt: Value(now),
+                updatedAt: Value(now),
+                eppFilePath: Value(output),
+              ),
+            );
         for (final entry in cloned['media_assets'] as List) {
           final asset = (entry as Map).cast<String, dynamic>();
           await _db.into(_db.mediaAssetEntries).insert(
-            MediaAssetEntriesCompanion(
-              id: Value(asset['id'] as String),
-              projectId: Value(id),
-              filePath: Value(asset['file_path'] as String),
-              fileName: Value(asset['file_name'] as String),
-              mediaType: Value(asset['media_type'] as String),
-              durationMs: Value((asset['duration_ms'] as num?)?.toInt()),
-              width: Value((asset['width'] as num?)?.toInt()),
-              height: Value((asset['height'] as num?)?.toInt()),
-              fileSizeBytes: Value((asset['file_size_bytes'] as num).toInt()),
-              codec: Value(asset['codec'] as String?),
-              bitrate: Value((asset['bitrate'] as num?)?.toInt()),
-              importedAt: Value(now),
-            ),
-          );
+                MediaAssetEntriesCompanion(
+                  id: Value(asset['id'] as String),
+                  projectId: Value(id),
+                  filePath: Value(asset['file_path'] as String),
+                  fileName: Value(asset['file_name'] as String),
+                  mediaType: Value(asset['media_type'] as String),
+                  durationMs: Value((asset['duration_ms'] as num?)?.toInt()),
+                  width: Value((asset['width'] as num?)?.toInt()),
+                  height: Value((asset['height'] as num?)?.toInt()),
+                  fileSizeBytes:
+                      Value((asset['file_size_bytes'] as num).toInt()),
+                  codec: Value(asset['codec'] as String?),
+                  bitrate: Value((asset['bitrate'] as num?)?.toInt()),
+                  importedAt: Value(now),
+                ),
+              );
         }
       });
     } catch (_) {

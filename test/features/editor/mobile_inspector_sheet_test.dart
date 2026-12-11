@@ -171,7 +171,10 @@ void main() {
       if (selection == 'text') {
         await tester.tap(find.bySemanticsLabel('More clip actions'));
       } else {
-        await tester.tap(find.byTooltip('All editor tools'));
+        // Tools sits at the end of the scrollable bottom strip.
+        await tester.drag(find.text('Add media'), const Offset(-160, 0));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byTooltip('All editor tools').hitTestable());
         await tester.pumpAndSettle();
       }
       await tester.pumpAndSettle();

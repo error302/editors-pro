@@ -65,7 +65,6 @@ import '../widgets/smart_edit_panel.dart';
 import '../widgets/speed_curve_editor.dart';
 import '../widgets/text_panel.dart';
 import '../widgets/timeline_panel.dart';
-import '../widgets/transition_picker.dart';
 
 enum _MobileEditorDock {
   tools,
@@ -105,6 +104,10 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
   int _importTotalCount = 0;
   final _previewKey = GlobalKey();
   _MobileEditorDock? _mobileDock;
+
+  /// Tab the Effects panel should open on (3 = Transitions, reached
+  /// from All tools so transitions live inside Effects).
+  int _effectsInitialTab = 0;
 
   /// Phase F.2: in-memory timeline markers. In a full integration these
   /// would be persisted via the engine's `effects/markers.rs` module.
@@ -153,8 +156,14 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
       if (!mounted) return;
       await ref.read(editorProvider.notifier).initialize();
       if (!mounted ||
-          widget.initialMedia.isEmpty ||
-          ref.read(currentProjectProvider)?.id != widget.projectId) return;
+          ref.read(currentProjectProvider)?.id != widget.projectId) {
+        return;
+      }
+      // Backfill missing thumbnails/filmstrip tiles for assets imported
+      // before tiles existed (or whose tile pass was interrupted) —
+      // otherwise their clips stay flat colour blocks forever.
+      _queueThumbnailsForCurrentProject();
+      if (widget.initialMedia.isEmpty) return;
       await _runMediaImport(() async => _fromImagePicker(widget.initialMedia));
     });
   }
@@ -245,6 +254,10 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
     final dock = mobile || _mobileDock == _MobileEditorDock.smartEdit
         ? _mobileDock
         : null;
+    // Portrait phones show the back-icon context strip under an open
+    // panel, so the panel's own close button is redundant there.
+    final portraitPanelStrip =
+        mobile && !sideBySide && !tabletToolRail && dock != null;
 
     final effectsOpen = mobile &&
         dock == _MobileEditorDock.tools &&
@@ -360,21 +373,25 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
           context,
           editorState,
           onClose: _closeDock,
+          hideCloseButton: portraitPanelStrip,
           effectsKeyboardFocus: effectsSearchFocus,
         ),
       _MobileEditorDock.inspector => _buildDockPanel(
           title: 'Inspector',
+          showClose: !portraitPanelStrip,
           child: InspectorPanel(onReplaceSource: _chooseReplacementSource),
         ),
       _MobileEditorDock.transitions => _buildDockPanel(
-          title: 'Transitions',
-          child: TransitionPicker(
-            key: ValueKey(editorState.selectedClipId),
-            closeOnApply: false,
+          title: 'Effects',
+          showClose: !portraitPanelStrip,
+          child: EffectCatalog(
+            key: const ValueKey('effects-transitions'),
+            initialTab: 3,
           ),
         ),
       _MobileEditorDock.slip => _buildDockPanel(
           title: 'Slip source',
+          showClose: !portraitPanelStrip,
           child: selectedClip == null || slipLimit == null
               ? const Center(
                   child: Text(
@@ -397,10 +414,12 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
         ),
       _MobileEditorDock.smartEdit => _buildDockPanel(
           title: 'SmartEdit',
+          showClose: !portraitPanelStrip,
           child: const SmartEditPanel(),
         ),
       _MobileEditorDock.overlayLayout => _buildDockPanel(
           title: 'Overlay layout',
+          showClose: !portraitPanelStrip,
           child: !isOverlay || selectedClip == null
               ? const Center(child: Text('Select an overlay on the timeline.'))
               : OverlayLayoutPanel(
@@ -506,10 +525,15 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
                     flex: effectsOpen ? 3 : 1,
                     child: mobileTools,
                   ),
-                // On portrait phones the open tool panel replaces the dock so
-                // only one navigation layer is on screen. Short landscape
-                // keeps the dock beside the side-by-side panel.
+                // Portrait phones keep a bottom strip under the panel:
+                // the main tool strip when closed, or a back-icon
+                // context strip while a panel is open (the panel's own
+                // close affordance is hidden in that mode to avoid two
+                // competing close buttons). Short landscape keeps the
+                // dock beside the side-by-side panel.
                 if (mobile && mobileTools == null) mobileActions,
+                if (mobile && !tabletToolRail && mobileTools != null)
+                  _buildContextStrip(editorState),
               ],
             ],
           ),
@@ -580,7 +604,8 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
       case 'inspector':
         _openDock(_MobileEditorDock.inspector);
       case 'transitions':
-        _openDock(_MobileEditorDock.transitions);
+        // Transitions live inside Effects (tab 3), not a separate panel.
+        _openTools(LeftPanelTab.effects, effectsTab: 3);
       case 'smartEdit':
         _openDock(_MobileEditorDock.smartEdit);
       case 'slip':
@@ -598,7 +623,8 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
     }
   }
 
-  void _openTools(LeftPanelTab tab) {
+  void _openTools(LeftPanelTab tab, {int effectsTab = 0}) {
+    _effectsInitialTab = effectsTab;
     ref.read(editorProvider.notifier).setLeftPanelTab(tab);
     final size = MediaQuery.sizeOf(context);
     if (size.width < 1200 || size.height < 600) {
@@ -619,7 +645,11 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
 
   void _closeDock() => setState(() => _mobileDock = null);
 
-  Widget _buildDockPanel({required String title, required Widget child}) {
+  Widget _buildDockPanel({
+    required String title,
+    required Widget child,
+    bool showClose = true,
+  }) {
     return Material(
       color: AppTheme.surface,
       child: Column(
@@ -631,11 +661,12 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
                 const SizedBox(width: 12),
                 Expanded(
                     child: Text(title, style: context.textTheme.titleSmall)),
-                IconButton(
-                  tooltip: 'Close ${title.toLowerCase()}',
-                  onPressed: _closeDock,
-                  icon: const Icon(Icons.close, size: 20),
-                ),
+                if (showClose)
+                  IconButton(
+                    tooltip: 'Close ${title.toLowerCase()}',
+                    onPressed: _closeDock,
+                    icon: const Icon(Icons.close, size: 20),
+                  ),
               ],
             ),
           ),
@@ -654,25 +685,28 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
         false;
     final (importing, exporting) = ref.watch(editorProvider
         .select((state) => (state.isImporting, state.isExporting)));
+    // Horizontally scrollable icon strip: every action keeps a
+    // comfortable fixed width and proper label instead of squeezing
+    // five slots into the phone width.
+    Widget action(Widget child) => SizedBox(width: 78, child: child);
     return Container(
       height: 54,
       decoration: const BoxDecoration(
         color: AppTheme.surface,
         border: Border(top: BorderSide(color: AppTheme.borderLight)),
       ),
-      child: Row(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          Expanded(
-            child: MobileEditAction(
+      child: SingleChildScrollView(
+        scrollDirection: Axis.horizontal,
+        child: Row(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            action(MobileEditAction(
               icon: Icons.add_photo_alternate_outlined,
               label: 'Add media',
               onPressed: importing ? null : _importMedia,
               primary: true,
-            ),
-          ),
-          Expanded(
-            child: MobileEditAction(
+            )),
+            action(MobileEditAction(
               icon:
                   hasVideo ? Icons.layers_outlined : Icons.audio_file_outlined,
               label: hasVideo ? 'Overlay' : 'Audio',
@@ -682,10 +716,8 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
                   : hasVideo
                       ? _importOverlay
                       : _importAudio,
-            ),
-          ),
-          Expanded(
-            child: MobileEditAction(
+            )),
+            action(MobileEditAction(
               icon: Icons.content_cut,
               label: 'Split',
               tooltip: 'Split video at playhead',
@@ -703,24 +735,90 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
                         }
                       }
                     },
-            ),
-          ),
-          Expanded(
-            child: MobileEditAction(
+            )),
+            action(MobileEditAction(
               icon: Icons.auto_fix_high_outlined,
               label: 'Effects',
               onPressed: () => _openTools(LeftPanelTab.effects),
-            ),
-          ),
-          Expanded(
-            child: MobileEditAction(
+            )),
+            action(MobileEditAction(
+              icon: Icons.title,
+              label: 'Text',
+              tooltip: 'Add text',
+              onPressed: () => _openTools(LeftPanelTab.text),
+            )),
+            action(MobileEditAction(
               icon: Icons.view_agenda_outlined,
               label: 'Tools',
               tooltip: 'All editor tools',
               onPressed: _openAllTools,
-            ),
+            )),
+            const SizedBox(width: 8),
+          ],
+        ),
+      ),
+    );
+  }
+
+  /// Bottom strip shown while a tool panel is open (portrait phones):
+  /// a back icon returns to the main tool strip, and the remaining
+  /// slots switch directly between the main panels — no hunting
+  /// through the All-tools sheet mid-edit.
+  Widget _buildContextStrip(EditorState state) {
+    Widget item(IconData icon, String label, VoidCallback? onPressed,
+            {bool primary = false, String? tooltip}) =>
+        SizedBox(
+          width: 78,
+          child: MobileEditAction(
+            icon: icon,
+            label: label,
+            tooltip: tooltip,
+            primary: primary,
+            onPressed: onPressed,
           ),
-        ],
+        );
+    final isToolsDock = _mobileDock == _MobileEditorDock.tools;
+    return Container(
+      height: 54,
+      decoration: const BoxDecoration(
+        color: AppTheme.surface,
+        border: Border(top: BorderSide(color: AppTheme.borderLight)),
+      ),
+      // Fresh scroll position per context so Back is always visible
+      // immediately instead of inheriting the main strip's offset.
+      child: SingleChildScrollView(
+        key: ValueKey(
+            'context-strip-${_mobileDock}-${isToolsDock ? state.leftPanelTab : 'dock'}'),
+        scrollDirection: Axis.horizontal,
+        child: Row(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            item(Icons.arrow_back, 'Back', _closeDock,
+                primary: true, tooltip: 'Back to tools'),
+            if (isToolsDock) ...[
+              item(Icons.auto_fix_high_outlined, 'Effects',
+                  () => _openTools(LeftPanelTab.effects),
+                  primary: state.leftPanelTab == LeftPanelTab.effects),
+              item(Icons.speed, 'Speed', () => _openTools(LeftPanelTab.speed),
+                  primary: state.leftPanelTab == LeftPanelTab.speed),
+              item(Icons.analytics_outlined, 'Scopes',
+                  () => _openTools(LeftPanelTab.scopes),
+                  primary: state.leftPanelTab == LeftPanelTab.scopes),
+              item(Icons.palette_outlined, 'LUTs',
+                  () => _openTools(LeftPanelTab.luts),
+                  primary: state.leftPanelTab == LeftPanelTab.luts),
+              item(Icons.graphic_eq, 'Audio EQ',
+                  () => _openTools(LeftPanelTab.eq),
+                  primary: state.leftPanelTab == LeftPanelTab.eq),
+              item(Icons.photo_library_outlined, 'Media',
+                  () => _openTools(LeftPanelTab.media),
+                  primary: state.leftPanelTab == LeftPanelTab.media),
+            ] else
+              item(Icons.save_outlined, 'Save', _saveFromTools,
+                  tooltip: 'Save project'),
+            const SizedBox(width: 8),
+          ],
+        ),
       ),
     );
   }
@@ -807,12 +905,15 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
     EditorState state, {
     bool isTablet = false,
     VoidCallback? onClose,
+    bool hideCloseButton = false,
     bool effectsKeyboardFocus = false,
   }) {
     return Container(
       // Phase E.19: tablets get a wider left panel (320 vs 240) so
       // media thumbnails and effect names don't truncate.
-      width: onClose != null ? double.infinity : (isTablet ? 320 : 240),
+      width: onClose != null || hideCloseButton
+          ? double.infinity
+          : (isTablet ? 320 : 240),
       color: AppTheme.surface,
       child: Column(
         children: [
@@ -843,7 +944,7 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
                     ),
                   ),
                 ),
-                if (onClose != null)
+                if (onClose != null && !hideCloseButton)
                   IconButton(
                     tooltip: 'Close tools',
                     onPressed: onClose,
@@ -1885,7 +1986,11 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
     BuildContext context, {
     bool keyboardFocusedLayout = false,
   }) {
-    return EffectCatalog(keyboardFocusedLayout: keyboardFocusedLayout);
+    return EffectCatalog(
+      key: ValueKey('effects-$_effectsInitialTab'),
+      keyboardFocusedLayout: keyboardFocusedLayout,
+      initialTab: _effectsInitialTab,
+    );
   }
 
   Widget _buildTextPanel(BuildContext context) {
@@ -2104,6 +2209,35 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
     }
   }
 
+  /// Filmstrip density: roughly one recognisable frame per 1.5s of
+  /// source (min 4, max 24) so scrubbing shows actual content across
+  /// the whole clip instead of a few sparse stills.
+  static int _desiredTileCount(int durationMs) {
+    if (durationMs < 2000) return 0;
+    final byCadence = (durationMs / 1500).ceil();
+    return byCadence.clamp(4, 24);
+  }
+
+  /// Queue thumbnail/tile backfill for every asset in the opened
+  /// project at its first clip's timeline position.
+  void _queueThumbnailsForCurrentProject() {
+    final project = ref.read(currentProjectProvider);
+    if (project == null) return;
+    for (final asset in project.mediaAssets) {
+      if (asset.mediaType == MediaType.audio) continue;
+      var startMs = 0;
+      for (final track in project.tracks) {
+        for (final clip in track.clips) {
+          if (clip.assetId == asset.id) {
+            startMs = clip.startMs;
+            break;
+          }
+        }
+      }
+      _queueMediaThumbnail(asset, startMs);
+    }
+  }
+
   /// Queue real thumbnail rendering one asset at a time. A multi-select must
   /// not enqueue twenty concurrent full-resolution decodes on the UI path.
   void _queueMediaThumbnail(MediaAssetModel asset, int timelineStartMs) {
@@ -2116,11 +2250,30 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
           .updateMediaThumbnail(asset.id, asset.filePath));
       return;
     }
-    if (asset.thumbnailPath != null && asset.thumbnailPath!.isNotEmpty) return;
+    if (_thumbnailJobs.any((job) => job.asset.id == asset.id)) return;
+    final existingThumb = asset.thumbnailPath;
+    var tilesOnly = false;
+    if (existingThumb != null && existingThumb.isNotEmpty) {
+      // Thumbnail exists — only queue when its filmstrip tiles are
+      // missing or too sparse (older imports never got tiles, or the
+      // pass was cut short). Previously this returned early forever,
+      // leaving clips as flat colour blocks with no frames to scrub
+      // against.
+      final dir = File(existingThumb).parent.path;
+      final safe = asset.id.replaceAll(RegExp(r'[^A-Za-z0-9_-]'), '_');
+      var existingTiles = 0;
+      while (existingTiles < 32 &&
+          File('$dir/${safe}_tile$existingTiles.jpg').existsSync()) {
+        existingTiles++;
+      }
+      if (existingTiles >= _desiredTileCount(asset.durationMs ?? 0)) return;
+      tilesOnly = true;
+    }
     _thumbnailJobs.add(_ThumbnailJob(
       projectId: projectId,
       asset: asset,
       timelineStartMs: timelineStartMs,
+      tilesOnly: tilesOnly,
     ));
     unawaited(_drainThumbnailJobs());
   }
@@ -2133,33 +2286,29 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
         final job = _thumbnailJobs.removeFirst();
         if (ref.read(currentProjectProvider)?.id != job.projectId) continue;
         try {
-          final bytes = await EngineService.instance.api.getFramePreview(
-            timeMs: BigInt.from(job.timelineStartMs),
-            maxWidth: 480,
-          );
-          if (bytes.isEmpty) continue;
-          final thumbnail = await _mediaLibrary.writeThumbnail(
-            assetId: job.asset.id,
-            jpegBytes: bytes,
-          );
-          if (!mounted ||
-              ref.read(currentProjectProvider)?.id != job.projectId) {
-            continue;
+          if (!job.tilesOnly) {
+            final bytes = await EngineService.instance.api.getFramePreview(
+              timeMs: BigInt.from(job.timelineStartMs),
+              maxWidth: 480,
+            );
+            if (bytes.isEmpty) continue;
+            final thumbnail = await _mediaLibrary.writeThumbnail(
+              assetId: job.asset.id,
+              jpegBytes: bytes,
+            );
+            if (!mounted ||
+                ref.read(currentProjectProvider)?.id != job.projectId) {
+              continue;
+            }
+            await ref
+                .read(projectProvider.notifier)
+                .updateMediaThumbnail(job.asset.id, thumbnail.path);
           }
-          await ref
-              .read(projectProvider.notifier)
-              .updateMediaThumbnail(job.asset.id, thumbnail.path);
 
           // Filmstrip tiles at real timestamps inside the clip, generated by
           // the same single worker so a multi-select stays bounded.
           final durationMs = job.asset.durationMs ?? 0;
-          final tileCount = durationMs >= 60000
-              ? 6
-              : durationMs >= 20000
-                  ? 4
-                  : durationMs >= 5000
-                      ? 2
-                      : 0;
+          final tileCount = _desiredTileCount(durationMs);
           for (var i = 0; i < tileCount; i++) {
             if (!mounted ||
                 ref.read(currentProjectProvider)?.id != job.projectId) {
@@ -2735,11 +2884,15 @@ class _ThumbnailJob {
     required this.projectId,
     required this.asset,
     required this.timelineStartMs,
+    this.tilesOnly = false,
   });
 
   final String projectId;
   final MediaAssetModel asset;
   final int timelineStartMs;
+
+  /// Thumbnail already exists; only (re)generate its filmstrip tiles.
+  final bool tilesOnly;
 }
 
 // Note: _EffectCard replaced by EffectCatalog widget in effect_catalog.dart

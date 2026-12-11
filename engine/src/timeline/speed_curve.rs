@@ -75,15 +75,39 @@ impl EasingType {
         }
     }
 
-    /// Parse an easing type from its display name (case-insensitive)
+    /// Parse an easing type from its display name (case-insensitive).
+    /// Accepts snake_case ("ease_in_out", as sent by the Dart bridge),
+    /// kebab-case and spaced display names alike.
     pub fn from_str_lossy(s: &str) -> Option<Self> {
-        match s.to_lowercase().as_str() {
+        let normalized = s
+            .to_lowercase()
+            .replace('_', " ")
+            .replace('-', " ");
+        let normalized = normalized.split_whitespace().collect::<Vec<_>>().join(" ");
+        match normalized.as_str() {
             "linear" => Some(EasingType::Linear),
             "ease in" | "easein" => Some(EasingType::EaseIn),
             "ease out" | "easeout" => Some(EasingType::EaseOut),
-            "ease in-out" | "easeinout" | "ease in out" => Some(EasingType::EaseInOut),
+            "ease in out" | "ease inout" | "easeinout" => Some(EasingType::EaseInOut),
             "cubic bezier" | "cubicbezier" => Some(EasingType::CubicBezier),
             _ => None,
+        }
+    }
+
+    /// Antiderivative of `apply`: ∫₀ᵘ apply(t) dt, for exact segment
+    /// integrals when a curve is retimed (see `source_consumed_ms`).
+    fn integral(&self, u: f64) -> f64 {
+        match self {
+            EasingType::Linear => u * u / 2.0,
+            EasingType::EaseIn => u.powi(4) / 4.0,
+            EasingType::EaseOut => u + ((1.0 - u).powi(4) - 1.0) / 4.0,
+            EasingType::EaseInOut | EasingType::CubicBezier => {
+                if u < 0.5 {
+                    u.powi(4)
+                } else {
+                    u - 0.5 + (1.0 - u).powi(4)
+                }
+            }
         }
     }
 }
@@ -179,6 +203,118 @@ impl SpeedCurve {
             .last()
             .map(|s| s.end_speed)
             .unwrap_or(1.0)
+    }
+
+    /// Validate the curve for retiming: at least one segment, every
+    /// segment non-empty, every speed finite and positive.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.segments.is_empty() {
+            return Err("Speed curve has no segments".to_string());
+        }
+        for seg in &self.segments {
+            if seg.end_ms <= seg.start_ms {
+                return Err("Speed segment end must be after its start".to_string());
+            }
+            for speed in [seg.start_speed, seg.end_speed] {
+                if !speed.is_finite() || speed <= 0.0 {
+                    return Err("Speed values must be finite and positive".to_string());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Source milliseconds consumed over a timeline window of
+    /// `timeline_ms` — the integral of the piecewise-eased speed curve.
+    /// Gaps before/between/after segments use the nearest segment speed
+    /// (first start speed, previous end speed, last end speed), matching
+    /// how `evaluate_speed_at` falls back outside segment ranges.
+    pub fn source_consumed_ms(&self, timeline_ms: u64) -> f64 {
+        if timeline_ms == 0 || self.segments.is_empty() {
+            return 0.0;
+        }
+        let mut sorted: Vec<&SpeedSegment> = self.segments.iter().collect();
+        sorted.sort_by_key(|s| s.start_ms);
+        let limit = timeline_ms as f64;
+        let mut total = 0.0f64;
+        let mut cursor = 0.0f64;
+        let mut gap_speed = sorted[0].start_speed as f64;
+        for seg in sorted {
+            let seg_start = seg.start_ms as f64;
+            let seg_end = (seg.end_ms as f64).min(limit);
+            if seg_end <= cursor {
+                continue;
+            }
+            if seg_start > cursor {
+                let gap_end = seg_start.min(limit);
+                total += gap_speed * (gap_end - cursor);
+                cursor = gap_end;
+                if cursor >= limit {
+                    break;
+                }
+            }
+            let from = cursor.max(seg_start);
+            if seg_end > from {
+                let dur = (seg.end_ms - seg.start_ms) as f64;
+                let u0 = ((from - seg_start) / dur).clamp(0.0, 1.0);
+                let u1 = ((seg_end - seg_start) / dur).clamp(0.0, 1.0);
+                let a = seg.start_speed as f64;
+                let b = seg.end_speed as f64;
+                total += dur
+                    * (a * (u1 - u0) + (b - a) * (seg.easing.integral(u1) - seg.easing.integral(u0)));
+                cursor = seg_end;
+            }
+            gap_speed = seg.end_speed as f64;
+            if cursor >= limit {
+                break;
+            }
+        }
+        if cursor < limit {
+            total += gap_speed * (limit - cursor);
+        }
+        total
+    }
+
+    /// Inverse of `source_consumed_ms`: the timeline duration over which
+    /// this curve consumes `source_ms` of source media. Used to retime a
+    /// clip when its speed curve changes while preserving exactly which
+    /// source range it plays.
+    pub fn timeline_duration_for_source(&self, source_ms: f64) -> Result<u64, String> {
+        self.validate()?;
+        if !source_ms.is_finite() || source_ms < 0.0 {
+            return Err("Invalid source duration for speed retime".to_string());
+        }
+        if source_ms == 0.0 {
+            return Ok(0);
+        }
+        let min_speed = self
+            .segments
+            .iter()
+            .flat_map(|s| [f64::from(s.start_speed), f64::from(s.end_speed)])
+            .fold(f64::INFINITY, f64::min);
+        let mut lo = 0.0f64;
+        let mut hi = (source_ms / min_speed).ceil().max(1.0);
+        let mut guard = 0;
+        while self.source_consumed_ms(hi as u64) < source_ms {
+            hi *= 2.0;
+            guard += 1;
+            if guard > 64 || !hi.is_finite() || hi >= u64::MAX as f64 {
+                return Err("Speed change would make the clip too long".to_string());
+            }
+        }
+        for _ in 0..64 {
+            let mid = (lo + hi) / 2.0;
+            if self.source_consumed_ms(mid as u64) < source_ms {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        let duration = hi.ceil() as u64;
+        if duration == 0 || duration >= u64::MAX {
+            return Err("Speed change would make the clip too long".to_string());
+        }
+        Ok(duration)
     }
 
     /// Calculate the total duration of the curve, accounting for speed changes.
@@ -300,6 +436,58 @@ mod tests {
         let mut curve = SpeedCurve::constant(1.0);
         curve.add_segment(SpeedSegment::new(1000, 2000, 1.0, 2.0, EasingType::Linear));
         assert_eq!(curve.segment_count(), 2);
+    }
+
+    #[test]
+    fn test_easing_parse_underscore_names() {
+        // The Dart bridge sends snake_case ("ease_in_out"); these must not
+        // silently fall back to Linear.
+        assert_eq!(EasingType::from_str_lossy("ease_in"), Some(EasingType::EaseIn));
+        assert_eq!(EasingType::from_str_lossy("ease_out"), Some(EasingType::EaseOut));
+        assert_eq!(
+            EasingType::from_str_lossy("ease_in_out"),
+            Some(EasingType::EaseInOut)
+        );
+        assert_eq!(
+            EasingType::from_str_lossy("cubic_bezier"),
+            Some(EasingType::CubicBezier)
+        );
+        assert_eq!(EasingType::from_str_lossy("LINEAR"), Some(EasingType::Linear));
+    }
+
+    #[test]
+    fn test_source_consumed_and_inverse_constant() {
+        // 0.5x over 5000ms of timeline consumes 2500ms of source; the
+        // inverse of a 5000ms source range at 0.5x is 10000ms timeline.
+        let half = SpeedCurve::constant(0.5);
+        assert!((half.source_consumed_ms(5000) - 2500.0).abs() < 0.001);
+        assert_eq!(half.timeline_duration_for_source(5000.0).unwrap(), 10000);
+        let normal = SpeedCurve::constant(1.0);
+        assert_eq!(normal.timeline_duration_for_source(5000.0).unwrap(), 5000);
+        let double = SpeedCurve::constant(2.0);
+        assert_eq!(double.timeline_duration_for_source(5000.0).unwrap(), 2500);
+    }
+
+    #[test]
+    fn test_source_consumed_ramp_integral() {
+        // Linear ramp 1x→2x over 1000ms: average speed 1.5x → 1500ms source.
+        let ramp = SpeedCurve::ramp(1.0, 2.0, 1000, EasingType::Linear);
+        assert!((ramp.source_consumed_ms(1000) - 1500.0).abs() < 0.001);
+        // Ease-in ramp 0.5x→1.5x: integral factor 1/4 → avg 0.75x → 750ms.
+        let ease_in = SpeedCurve::ramp(0.5, 1.5, 1000, EasingType::EaseIn);
+        assert!((ease_in.source_consumed_ms(1000) - 750.0).abs() < 0.001);
+        // Round-trip: duration for 1500ms source on the linear ramp is 1000ms.
+        assert_eq!(ramp.timeline_duration_for_source(1500.0).unwrap(), 1000);
+    }
+
+    #[test]
+    fn test_validate_rejects_bad_speeds() {
+        assert!(SpeedCurve::constant(0.5).validate().is_ok());
+        assert!(SpeedCurve::constant(0.0).validate().is_err());
+        assert!(SpeedCurve::constant(-1.0).validate().is_err());
+        assert!(SpeedCurve::constant(f32::NAN).validate().is_err());
+        let empty = SpeedCurve { segments: vec![] };
+        assert!(empty.validate().is_err());
     }
 
     #[test]

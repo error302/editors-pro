@@ -81,23 +81,33 @@ void main() {
       if (size.width < 900) {
         expect(find.byTooltip('Add media').hitTestable(), findsOneWidget);
         expect(find.byTooltip('Add audio').hitTestable(), findsOneWidget);
+        // The bottom strip scrolls horizontally; Tools sits at its end.
+        await tester.drag(find.text('Add media'), const Offset(-220, 0));
+        await tester.pumpAndSettle();
         expect(find.byTooltip('All editor tools').hitTestable(), findsOneWidget);
         expect(find.byTooltip('Previous frame').hitTestable(), findsOneWidget);
         expect(find.byTooltip('Next frame').hitTestable(), findsOneWidget);
+        await tester.drag(find.text('Tools'), const Offset(220, 0));
+        await tester.pumpAndSettle();
         await tester.tap(find.byTooltip('Effects').hitTestable());
         await tester.pumpAndSettle();
-        expect(find.byTooltip('Close tools').hitTestable(), findsOneWidget);
+        // Portrait phones close panels via the strip's Back action.
+        final closeTooltip =
+            size.width >= 760 ? 'Close tools' : 'Back to tools';
+        expect(find.byTooltip(closeTooltip).hitTestable(), findsOneWidget);
         expect(tester.takeException(), isNull);
-        await tester.tap(find.byTooltip('Close tools'));
+        await tester.tap(find.byTooltip(closeTooltip));
         await tester.pumpAndSettle();
         if (size.height >= 500) {
+          await tester.drag(find.text('Add media'), const Offset(-220, 0));
+          await tester.pumpAndSettle();
           await tester.tap(find.byTooltip('All editor tools'));
           await tester.pumpAndSettle();
           expect(find.text('Media').hitTestable(), findsOneWidget);
           await tester.tap(find.text('Media'));
           await tester.pumpAndSettle();
-          expect(find.byTooltip('Close tools').hitTestable(), findsOneWidget);
-          await tester.tap(find.byTooltip('Close tools'));
+          expect(find.byTooltip(closeTooltip).hitTestable(), findsOneWidget);
+          await tester.tap(find.byTooltip(closeTooltip));
           await tester.pumpAndSettle();
         }
       }
@@ -186,14 +196,20 @@ void main() {
     for (final tooltip in [
       'Split at playhead',
       'Trim',
-      'Looks, visual FX and the effect stack',
+      'Looks, transitions, FX and the effect stack',
       'Delete clip',
-      'All editor tools',
     ]) {
       final target = tester.getSize(find.byTooltip(tooltip).hitTestable());
       expect(target.width, greaterThanOrEqualTo(48));
       expect(target.height, greaterThanOrEqualTo(48));
     }
+    // Tools sits at the end of the scrollable strip.
+    await tester.drag(find.text('Split'), const Offset(-160, 0));
+    await tester.pumpAndSettle();
+    final toolsTarget =
+        tester.getSize(find.byTooltip('All editor tools').hitTestable());
+    expect(toolsTarget.width, greaterThanOrEqualTo(48));
+    expect(toolsTarget.height, greaterThanOrEqualTo(48));
     await tester.tap(find.byTooltip('All editor tools').hitTestable());
     await tester.pumpAndSettle();
     final tools = find.byKey(const ValueKey('all-tools-list'));
@@ -206,6 +222,9 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('Save project').hitTestable(), findsOneWidget);
     await tester.tap(find.byTooltip('Done').hitTestable());
+    await tester.pumpAndSettle();
+    // Restore the strip to its start so Split is visible again.
+    await tester.drag(find.text('Tools'), const Offset(160, 0));
     await tester.pumpAndSettle();
     await tester.tap(find.byTooltip('Split at playhead').hitTestable());
     await tester.pump();

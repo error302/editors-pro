@@ -60,6 +60,33 @@ class ProjectNotifier extends StateNotifier<ProjectState> {
     return result;
   }
 
+  /// Persist a generated cover so home-screen tiles render instantly
+  /// on the next launch instead of showing a spinner while the
+  /// preview service re-validates hashes.
+  Future<void> persistProjectCover(String projectId, String coverPath) {
+    return _serialize(() async {
+      ProjectModel? target;
+      for (final p in state.recentProjects) {
+        if (p.id == projectId) target = p;
+      }
+      if (state.currentProject?.id == projectId) {
+        target = state.currentProject;
+      }
+      if (target == null || target.thumbnailPath == coverPath) return;
+      final updated = target.copyWith(thumbnailPath: coverPath);
+      await _repo.updateProject(updated);
+      state = state.copyWith(
+        currentProject: state.currentProject?.id == projectId
+            ? updated
+            : state.currentProject,
+        recentProjects: [
+          for (final p in state.recentProjects)
+            if (p.id == projectId) updated else p,
+        ],
+      );
+    });
+  }
+
   /// Load all projects from the database on app startup.
   Future<void> loadProjects() async {
     state = state.copyWith(isLoading: true, clearError: true);

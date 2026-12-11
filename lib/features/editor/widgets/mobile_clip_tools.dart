@@ -151,44 +151,59 @@ class MobileClipTools extends ConsumerWidget {
             ),
           Padding(
             padding: const EdgeInsets.fromLTRB(6, 4, 6, 6),
-            child: Row(
-              children: [
-                _dockAction(
-                  icon: Icons.content_cut,
-                  label: 'Split',
-                  highlighted: true,
-                  onTap: canEdit && inside ? editor.splitAtPlayhead : null,
-                  tooltip: inside
-                      ? 'Split at playhead'
-                      : 'Move the playhead inside the clip to split',
-                ),
-                _dockAction(
-                  icon: Icons.linear_scale,
-                  label: 'Trim',
-                  menu: _trimMenu(context, editor, canEdit, inside, canRoll),
-                ),
-                _dockAction(
-                  icon: Icons.delete_outline_rounded,
-                  label: 'Delete',
-                  tooltip: 'Delete clip',
-                  onTap: canEdit ? editor.deleteSelected : null,
-                  destructive: true,
-                ),
-                _dockAction(
-                  icon: Icons.auto_fix_high,
-                  label: 'Effects',
-                  onTap:
-                      canEdit ? () => onOpenTools(LeftPanelTab.effects) : null,
-                  tooltip: 'Looks, visual FX and the effect stack',
-                ),
-                _dockAction(
-                  icon: Icons.view_agenda_outlined,
-                  label: 'Tools',
-                  onTap:
-                      onOpenAllTools ?? () => onOpenTools(LeftPanelTab.media),
-                  tooltip: 'All editor tools',
-                ),
-              ],
+            // Scrollable fixed-width items: actions never squeeze below
+            // a comfortable touch target; overflow scrolls sideways.
+            child: SingleChildScrollView(
+              scrollDirection: Axis.horizontal,
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  _dockAction(
+                    icon: Icons.content_cut,
+                    label: 'Split',
+                    highlighted: true,
+                    onTap: canEdit && inside ? editor.splitAtPlayhead : null,
+                    tooltip: inside
+                        ? 'Split at playhead'
+                        : 'Move the playhead inside the clip to split',
+                  ),
+                  _dockAction(
+                    icon: Icons.linear_scale,
+                    label: 'Trim',
+                    menu: _trimMenu(context, editor, canEdit, inside, canRoll),
+                  ),
+                  _dockAction(
+                    icon: Icons.delete_outline_rounded,
+                    label: 'Delete',
+                    tooltip: 'Delete clip',
+                    onTap: canEdit ? editor.deleteSelected : null,
+                    destructive: true,
+                  ),
+                  _dockAction(
+                    icon: Icons.auto_fix_high,
+                    label: 'Effects',
+                    onTap: canEdit
+                        ? () => onOpenTools(LeftPanelTab.effects)
+                        : null,
+                    tooltip: 'Looks, transitions, FX and the effect stack',
+                  ),
+                  _dockAction(
+                    icon: Icons.speed,
+                    label: 'Speed',
+                    onTap:
+                        canEdit ? () => onOpenTools(LeftPanelTab.speed) : null,
+                    tooltip: 'Speed curve for this clip',
+                  ),
+                  _dockAction(
+                    icon: Icons.view_agenda_outlined,
+                    label: 'Tools',
+                    onTap:
+                        onOpenAllTools ?? () => onOpenTools(LeftPanelTab.media),
+                    tooltip: 'All editor tools',
+                  ),
+                  const SizedBox(width: 6),
+                ],
+              ),
             ),
           ),
         ],
@@ -271,7 +286,7 @@ class MobileClipTools extends ConsumerWidget {
             child: Tooltip(message: tooltip ?? label, child: face),
           );
 
-    return Expanded(child: tappable);
+    return SizedBox(width: 76, child: tappable);
   }
 
   PopupMenuButton<String> _trimMenu(BuildContext context, EditorNotifier editor,

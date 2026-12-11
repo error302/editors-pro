@@ -294,7 +294,7 @@ void main() {
           isNull);
       // No intensity controls are offered for an unsupported clip.
       expect(find.text('Intensity'), findsNothing);
-      await tester.tap(find.text('Visual FX'));
+      await tester.tap(find.text('FX'));
       await tester.pumpAndSettle();
       await tester.pumpAndSettle();
       final adjustment =
@@ -309,7 +309,7 @@ void main() {
       'video-track clips support adjustments and unknown selections fail closed',
       (tester) async {
     final notifier = await pump(tester);
-    await tester.tap(find.text('Visual FX'));
+    await tester.tap(find.text('FX'));
     await tester.pumpAndSettle();
     await tester.pumpAndSettle();
     await tester.tap(find.descendant(
@@ -341,7 +341,7 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.byKey(const ValueKey('look-warm')), findsOneWidget);
 
-    await tester.tap(find.text('Visual FX'));
+    await tester.tap(find.text('FX'));
     await tester.pumpAndSettle();
     expect(thumbnails.requested, ['look:warm', 'effect:Hue']);
   });
@@ -350,7 +350,7 @@ void main() {
       'neutral adjustment opens real controls in the same dock and commits once',
       (tester) async {
     final notifier = await pump(tester);
-    await tester.tap(find.text('Visual FX'));
+    await tester.tap(find.text('FX'));
     await tester.pumpAndSettle();
     await tester.pumpAndSettle();
     await tester.ensureVisible(find.byKey(const ValueKey('fx-Hue')));
@@ -379,7 +379,7 @@ void main() {
   testWidgets('an old slider gesture cannot edit a newly selected clip',
       (tester) async {
     final notifier = await pump(tester);
-    await tester.tap(find.text('Visual FX'));
+    await tester.tap(find.text('FX'));
     await tester.pumpAndSettle();
     await tester.pumpAndSettle();
     await tester.ensureVisible(find.byKey(const ValueKey('fx-Hue')));
@@ -399,7 +399,7 @@ void main() {
   testWidgets('a named current stack can be saved, applied and deleted locally',
       (tester) async {
     final notifier = await pump(tester);
-    await tester.tap(find.text('Visual FX'));
+    await tester.tap(find.text('FX'));
     await tester.pumpAndSettle();
     await tester.pumpAndSettle();
     await tester.ensureVisible(find.byKey(const ValueKey('fx-Hue')));
@@ -432,7 +432,7 @@ void main() {
 
   testWidgets('adding an effect records it in recently used', (tester) async {
     await pump(tester);
-    await tester.tap(find.text('Visual FX'));
+    await tester.tap(find.text('FX'));
     await tester.pumpAndSettle();
     await tester.ensureVisible(find.byKey(const ValueKey('fx-Hue')));
     await tester.tap(find.descendant(

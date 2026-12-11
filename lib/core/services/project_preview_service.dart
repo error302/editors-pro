@@ -73,8 +73,7 @@ class ProjectPreviewService {
         _cacheDirectory = cacheDirectory ?? getApplicationCacheDirectory;
 
   // Regenerate cached clips when the preview renderer or duration changes.
-  static const rendererVersion =
-      'saved-timeline-v6-luma-cover-480p-12fps-5sec';
+  static const rendererVersion = 'saved-timeline-v6-luma-cover-480p-12fps-5sec';
   static const _maxPreviewMs = 5000;
   final ProjectPreviewBackend _backend;
   final Future<Directory> Function() _documentsDirectory;
@@ -83,6 +82,11 @@ class ProjectPreviewService {
   final Map<String, Future<ProjectPreview>> _pending = {};
   final Map<String, Future<void>> _inputWrites = {};
   final Map<String, int> _epochs = {};
+  // Session digest cache keyed by (path,size,mtime): preview outputs
+  // are immutable once published, so re-hashing them on every cached
+  // read is wasted work. Source fingerprints are intentionally NOT
+  // cached (see _sourceFingerprint).
+  final Map<String, String> _digestCache = {};
   final Queue<Future<void> Function()> _covers = Queue();
   final Queue<Future<void> Function()> _playbacks = Queue();
   bool _rendering = false;
@@ -386,12 +390,22 @@ class ProjectPreviewService {
     }
   }
 
-  static Future<String> _digest(File file) async {
+  Future<String> _digest(File file) async {
     if (await file.length() == 0) throw StateError('Preview file is empty.');
-    return (await sha256.bind(file.openRead()).first).toString();
+    final stat = await file.stat();
+    final cacheKey =
+        '${file.path}|${stat.size}|${stat.modified.microsecondsSinceEpoch}';
+    final cached = _digestCache[cacheKey];
+    if (cached != null) return cached;
+    final digest = (await sha256.bind(file.openRead()).first).toString();
+    _digestCache[cacheKey] = digest;
+    return digest;
   }
 
-  static Future<Object> _sourceFingerprint(String path) async {
+  // Always sample current content: a stat-keyed cache misses same-tick
+  // replacements (same size+timestamps, different bytes), which the
+  // sampled hash exists to detect. The reads are small (64KiB ends).
+  Future<Object> _sourceFingerprint(String path) async {
     final file = File(path);
     if (!await file.exists()) {
       throw StateError('Source media is missing: ${p.basename(path)}');

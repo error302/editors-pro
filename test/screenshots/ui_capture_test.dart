@@ -242,7 +242,7 @@ void main() {
   testWidgets('effects visual fx screenshot', (tester) async {
     await _pump(tester, const SizedBox.expand(child: EffectCatalog()));
     await tester.pumpAndSettle();
-    await tester.tap(find.text('Visual FX'));
+    await tester.tap(find.text('FX'));
     await tester.pumpAndSettle();
     expect(find.byKey(const ValueKey('fx-Hue')), findsOneWidget);
     await _capture(tester, 'effects-visual-fx-393x852');

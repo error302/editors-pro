@@ -92,6 +92,14 @@ void main() {
     editor.notifyRenderChanged();
     planner.complete();
     await tester.pumpAndSettle();
+    await tester.scrollUntilVisible(
+      find.textContaining('timeline changed while waiting'),
+      40,
+      scrollable: find
+          .descendant(of: panel, matching: find.byType(Scrollable))
+          .first,
+    );
+    await tester.pumpAndSettle();
     expect(
         find.textContaining('timeline changed while waiting'), findsOneWidget);
     expect(find.text('Apply edit'), findsNothing);
@@ -219,10 +227,12 @@ void main() {
       await tester.tap(find.text('Transitions').hitTestable());
       await tester.pumpAndSettle();
 
-      final dockScroll = find.descendant(
-        of: find.byType(TransitionPicker),
-        matching: find.byType(Scrollable),
-      );
+      final dockScroll = find
+          .descendant(
+            of: find.byType(TransitionPicker),
+            matching: find.byType(Scrollable),
+          )
+          .first;
       final motion = find.byType(DropdownButtonFormField<String>);
       await tester.scrollUntilVisible(motion, 40, scrollable: dockScroll);
       await tester.pumpAndSettle();
@@ -250,13 +260,17 @@ void main() {
       // Portrait tool panels replace the single contextual dock.
       expect(find.byTooltip('Split at playhead').hitTestable(),
           size.height < 500 ? findsOneWidget : findsNothing);
-      expect(find.byTooltip('Close transitions').hitTestable(), findsOneWidget);
       if (size.height >= 500) {
-        await tester.tap(find.byTooltip('Close transitions'));
-        await tester.pumpAndSettle();
-        expect(
-            find.byTooltip('Split at playhead').hitTestable(), findsOneWidget);
+        // Portrait: the panel's close lives in the bottom context
+        // strip's Back action (no duplicate X on the panel header).
+        expect(find.byTooltip('Back to tools').hitTestable(), findsOneWidget);
+        await tester.tap(find.byTooltip('Back to tools'));
+      } else {
+        expect(find.byTooltip('Close effects').hitTestable(), findsOneWidget);
+        await tester.tap(find.byTooltip('Close effects'));
       }
+      await tester.pumpAndSettle();
+      expect(find.byTooltip('Split at playhead').hitTestable(), findsOneWidget);
       expect(tester.takeException(), isNull);
       await tester.pumpWidget(const SizedBox.shrink());
     });
@@ -285,7 +299,7 @@ void main() {
                 home: const EditorScreen(projectId: 'adaptive'))));
         await tester.pump();
         await tester.tap(find
-            .byTooltip('Looks, visual FX and the effect stack')
+            .byTooltip('Looks, transitions, FX and the effect stack')
             .hitTestable());
         await tester.pumpAndSettle();
         expect(tester.takeException(), isNull);
@@ -296,8 +310,12 @@ void main() {
         expect(find.byTooltip('Split at playhead').hitTestable(),
             size.height < 500 ? findsOneWidget : findsNothing);
         expect(find.byTooltip('Next frame').hitTestable(), findsOneWidget);
-        expect(find.byTooltip('Close tools').hitTestable(), findsOneWidget);
-        await tester.tap(find.byTooltip('Close tools'));
+        // Portrait panels close via the bottom strip's Back action;
+        // side-by-side keeps the panel-header close button.
+        final closeTooltip =
+            size.height >= 500 ? 'Back to tools' : 'Close tools';
+        expect(find.byTooltip(closeTooltip).hitTestable(), findsOneWidget);
+        await tester.tap(find.byTooltip(closeTooltip));
         await tester.pumpAndSettle();
         expect(tester.takeException(), isNull);
         expect(find.byType(TimelinePanel), findsOneWidget);
@@ -324,7 +342,8 @@ void main() {
       child: const MaterialApp(home: EditorScreen(projectId: 'adaptive')),
     ));
     await tester.pump();
-    await tester.tap(find.byTooltip('Looks, visual FX and the effect stack'));
+    await tester
+        .tap(find.byTooltip('Looks, transitions, FX and the effect stack'));
     await tester.pumpAndSettle();
     await tester.tap(find.byTooltip('Search effects'));
     await tester.pumpAndSettle();

@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../../core/theme/app_theme.dart';
+import '../../../src/rust/api/bridge_api.dart' show BridgeSpeedSegment;
 import '../providers/editor_provider.dart';
 
 /// Speed ramp preset data model.
@@ -406,34 +407,37 @@ class _SpeedRampPresetsState extends ConsumerState<SpeedRampPresets> {
   }
 
   /// Apply a named preset to the clip.
-  void _applyPreset(_RampPreset preset) {
+  Future<void> _applyPreset(_RampPreset preset) async {
     final segCount = preset.segments.length;
     final totalRampMs = (widget.clipDurationMs * _rampPortion).round();
     final rampStartMs = (widget.clipDurationMs - totalRampMs) ~/ 2;
     final segDuration = totalRampMs ~/ segCount;
 
-    final segments = <Map<String, dynamic>>[];
+    final segments = <BridgeSpeedSegment>[];
 
     for (var i = 0; i < segCount; i++) {
       final (startSpeed, endSpeed, easing) = preset.segments[i];
-      segments.add({
-        'start_ms': rampStartMs + i * segDuration,
-        'end_ms': i == segCount - 1
+      segments.add(BridgeSpeedSegment(
+        startMs: rampStartMs + i * segDuration,
+        endMs: i == segCount - 1
             ? rampStartMs + totalRampMs
             : rampStartMs + (i + 1) * segDuration,
-        'start_speed': startSpeed,
-        'end_speed': endSpeed,
-        'easing_name': easing,
-      });
+        startSpeed: startSpeed,
+        endSpeed: endSpeed,
+        easingName: easing,
+      ));
     }
 
-    ref
+    final ok = await ref
         .read(editorProvider.notifier)
         .setClipSpeedCurve(widget.clipId, segments);
-
+    if (!mounted) return;
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
-        content: Text('Applied "${preset.name}" speed ramp'),
+        content: Text(ok
+            ? 'Applied "${preset.name}" speed ramp'
+            : (ref.read(editorProvider).lastError ??
+                'Could not apply speed ramp')),
         duration: const Duration(seconds: 2),
         behavior: SnackBarBehavior.floating,
       ),
@@ -441,28 +445,31 @@ class _SpeedRampPresetsState extends ConsumerState<SpeedRampPresets> {
   }
 
   /// Apply the custom speed curve to the clip.
-  void _applyCustomSpeed() {
+  Future<void> _applyCustomSpeed() async {
     final totalRampMs = (widget.clipDurationMs * _rampPortion).round();
     final rampStartMs = (widget.clipDurationMs - totalRampMs) ~/ 2;
 
-    final segments = <Map<String, dynamic>>[
-      {
-        'start_ms': rampStartMs,
-        'end_ms': rampStartMs + totalRampMs,
-        'start_speed': _customStartSpeed,
-        'end_speed': _customEndSpeed,
-        'easing_name': _customEasing,
-      },
+    final segments = <BridgeSpeedSegment>[
+      BridgeSpeedSegment(
+        startMs: rampStartMs,
+        endMs: rampStartMs + totalRampMs,
+        startSpeed: _customStartSpeed,
+        endSpeed: _customEndSpeed,
+        easingName: _customEasing,
+      ),
     ];
 
-    ref
+    final ok = await ref
         .read(editorProvider.notifier)
         .setClipSpeedCurve(widget.clipId, segments);
-
+    if (!mounted) return;
     ScaffoldMessenger.of(context).showSnackBar(
-      const SnackBar(
-        content: Text('Applied custom speed curve'),
-        duration: Duration(seconds: 2),
+      SnackBar(
+        content: Text(ok
+            ? 'Applied custom speed curve'
+            : (ref.read(editorProvider).lastError ??
+                'Could not apply speed curve')),
+        duration: const Duration(seconds: 2),
         behavior: SnackBarBehavior.floating,
       ),
     );

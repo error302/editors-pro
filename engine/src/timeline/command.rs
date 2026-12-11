@@ -881,12 +881,18 @@ impl Command for SetTransitionBoundary {
     }
 }
 
-/// Command to set a clip's speed curve
+/// Command to set a clip's speed curve, retiming the clip so it keeps
+/// playing the same source range at the new speeds (0.5× doubles the
+/// timeline duration, 2× halves it) and rippling later clips on the
+/// same track by the duration delta.
 #[derive(Debug, Clone)]
 pub struct SetSpeedCurveCommand {
     pub clip_id: String,
     pub new_curve: Option<super::speed_curve::SpeedCurve>,
     pub old_curve: Option<super::speed_curve::SpeedCurve>,
+    old_duration_ms: Option<u64>,
+    /// (clip_id, old start_ms) for every rippled clip, for undo.
+    shifted: Vec<(String, u64)>,
 }
 
 impl SetSpeedCurveCommand {
@@ -895,42 +901,124 @@ impl SetSpeedCurveCommand {
             clip_id,
             new_curve: Some(curve),
             old_curve: None,
+            old_duration_ms: None,
+            shifted: Vec::new(),
         }
     }
 }
 
 impl Command for SetSpeedCurveCommand {
     fn execute(&mut self, timeline: &mut Timeline) -> Result<CommandResult, String> {
-        let clip = timeline
-            .find_clip_mut(&self.clip_id)
-            .ok_or_else(|| format!("Clip {} not found", self.clip_id))?;
+        let mut new_curve = self.new_curve.take().ok_or("No speed curve to set")?;
+        new_curve.segments.sort_by_key(|s| s.start_ms);
+        new_curve.validate()?;
 
-        // Store old curve for undo
-        self.old_curve = Some(clip.speed_curve.clone());
+        // Immutable pass: locate the clip/track and plan the retime
+        // without mutating anything, so a failure leaves no partial edit.
+        let (track_idx, clip_start, old_duration) = {
+            let mut found = None;
+            for (idx, track) in timeline.tracks.iter().enumerate() {
+                if let Some(clip) = track.clips.iter().find(|c| c.id == self.clip_id) {
+                    if track.locked || clip.is_edit_locked() {
+                        return Err("Track or clip is locked".into());
+                    }
+                    found = Some((idx, clip.start_ms, clip.duration_ms, clip.speed_curve.clone()));
+                    break;
+                }
+            }
+            let (idx, start, duration, old_curve) = found
+                .ok_or_else(|| format!("Clip {} not found", self.clip_id))?;
+            self.old_curve = Some(old_curve);
+            (idx, start, duration)
+        };
 
-        // Apply new curve
-        let new_curve = self.new_curve.take().ok_or("No speed curve to set")?;
-        clip.set_speed_curve(new_curve);
+        let old_curve = self
+            .old_curve
+            .as_ref()
+            .expect("old curve stored above")
+            .clone();
+        let source_ms = old_curve.source_consumed_ms(old_duration);
+        let new_duration = new_curve.timeline_duration_for_source(source_ms)?;
+        if new_duration == 0 {
+            return Err("Speed change would make the clip empty".to_string());
+        }
+        let delta = new_duration as i128 - old_duration as i128;
 
-        // Recalculate timeline duration since speed affects clip duration
+        // Plan ripple starts for later clips on the same track.
+        let mut shifted: Vec<(String, u64, u64)> = Vec::new();
+        for clip in &timeline.tracks[track_idx].clips {
+            if clip.start_ms > clip_start {
+                let new_start = clip.start_ms as i128 + delta;
+                if new_start < 0 || new_start >= u64::MAX as i128 {
+                    return Err("Speed change would move a later clip off the timeline".to_string());
+                }
+                shifted.push((clip.id.clone(), clip.start_ms, new_start as u64));
+            }
+        }
+
+        // Apply: curve + retimed duration on the target clip, then ripple.
+        self.old_duration_ms = Some(old_duration);
+        self.shifted = shifted.iter().map(|(id, old, _)| (id.clone(), *old)).collect();
+        {
+            let clip = timeline.tracks[track_idx]
+                .clips
+                .iter_mut()
+                .find(|c| c.id == self.clip_id)
+                .ok_or_else(|| format!("Clip {} not found", self.clip_id))?;
+            clip.set_speed_curve(new_curve);
+            clip.duration_ms = new_duration;
+        }
+        let mut affected = vec![self.clip_id.clone()];
+        for (id, _old_start, new_start) in &shifted {
+            let clip = timeline.tracks[track_idx]
+                .clips
+                .iter_mut()
+                .find(|c| c.id == *id)
+                .ok_or_else(|| format!("Clip {id} not found"))?;
+            clip.shift_to(*new_start)?;
+            affected.push(id.clone());
+        }
         timeline.recalculate_duration();
 
         Ok(CommandResult {
             success: true,
             message: "Speed curve set".to_string(),
-            affected_clip_ids: vec![self.clip_id.clone()],
+            affected_clip_ids: affected,
         })
     }
 
     fn undo(&mut self, timeline: &mut Timeline) -> Result<CommandResult, String> {
         let old_curve = self.old_curve.take().ok_or("No old speed curve stored")?;
-        let clip = timeline
-            .find_clip_mut(&self.clip_id)
+        let old_duration = self
+            .old_duration_ms
+            .ok_or("No old duration stored for speed change")?;
+        let shifted = std::mem::take(&mut self.shifted);
+
+        let track_idx = timeline
+            .tracks
+            .iter()
+            .position(|t| t.clips.iter().any(|c| c.id == self.clip_id))
             .ok_or_else(|| format!("Clip {} not found", self.clip_id))?;
 
-        // Store the current curve for redo
+        // Store the current curve for redo, then restore curve + duration
+        // and every rippled clip's original start.
+        let clip = timeline.tracks[track_idx]
+            .clips
+            .iter_mut()
+            .find(|c| c.id == self.clip_id)
+            .ok_or_else(|| format!("Clip {} not found", self.clip_id))?;
         self.new_curve = Some(clip.speed_curve.clone());
         clip.set_speed_curve(old_curve);
+        clip.duration_ms = old_duration;
+
+        for (id, old_start) in &shifted {
+            let clip = timeline.tracks[track_idx]
+                .clips
+                .iter_mut()
+                .find(|c| c.id == *id)
+                .ok_or_else(|| format!("Clip {id} not found"))?;
+            clip.shift_to(*old_start)?;
+        }
         timeline.recalculate_duration();
 
         Ok(CommandResult {

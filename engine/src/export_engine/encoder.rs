@@ -170,6 +170,79 @@ fn build_yuv420p_frame(
     Ok(frame)
 }
 
+/// Reusable swscale RGBA→YUV420P converter (SIMD inside FFmpeg).
+///
+/// Replaces the scalar two-pass float conversion on the export hot path:
+/// the scalar version re-read every pixel twice and allocated an
+/// intermediate YUV buffer per frame. The swscale context and the input
+/// frame are created once and reused; each call allocates a fresh output
+/// frame because `avcodec_send_frame` keeps a reference to the frame it
+/// was handed, so output buffers must not be recycled while queued.
+///
+/// Falls back to [`convert_rgba_to_yuv420p`] when context creation fails.
+#[cfg(feature = "ffmpeg")]
+struct RgbaYuvScaler {
+    context: ffmpeg::software::scaling::Context,
+    input: ffmpeg::frame::Video,
+    width: u32,
+    height: u32,
+}
+
+#[cfg(feature = "ffmpeg")]
+impl RgbaYuvScaler {
+    fn new(width: u32, height: u32) -> Option<Self> {
+        let context = ffmpeg::software::scaling::Context::get(
+            ffmpeg::format::Pixel::RGBA,
+            width,
+            height,
+            ffmpeg::format::Pixel::YUV420P,
+            width,
+            height,
+            ffmpeg::software::scaling::Flags::BILINEAR,
+        )
+        .ok()?;
+        Some(Self {
+            context,
+            input: ffmpeg::frame::Video::new(ffmpeg::format::Pixel::RGBA, width, height),
+            width,
+            height,
+        })
+    }
+
+    fn convert(
+        &mut self,
+        rgba: &[u8],
+        pts: i64,
+    ) -> Result<ffmpeg::frame::Video, String> {
+        let w = self.width as usize;
+        let h = self.height as usize;
+        let row_bytes = w * 4;
+        if rgba.len() < row_bytes * h {
+            return Err(format!(
+                "RGBA data too short: expected {} bytes, got {}",
+                row_bytes * h,
+                rgba.len()
+            ));
+        }
+        let stride = self.input.stride(0);
+        let dst = self.input.data_mut(0);
+        for row in 0..h {
+            let src = row * row_bytes;
+            let dst_start = row * stride;
+            dst[dst_start..dst_start + row_bytes]
+                .copy_from_slice(&rgba[src..src + row_bytes]);
+        }
+
+        let mut output =
+            ffmpeg::frame::Video::new(ffmpeg::format::Pixel::YUV420P, self.width, self.height);
+        self.context
+            .run(&self.input, &mut output)
+            .map_err(|e| format!("RGBA→YUV420P scale failed: {e}"))?;
+        output.set_pts(Some(pts));
+        Ok(output)
+    }
+}
+
 // ──────────────────────────────────────────────────────────────────
 // Encoder
 // ──────────────────────────────────────────────────────────────────
@@ -196,6 +269,7 @@ pub struct VideoEncoder {
     stream_index: Option<usize>,
     frame_count: u64,
     start_time: std::time::Instant,
+    scaler: Option<RgbaYuvScaler>,
 }
 
 #[cfg(feature = "ffmpeg")]
@@ -227,6 +301,7 @@ impl VideoEncoder {
             stream_index: None,
             frame_count: 0,
             start_time: std::time::Instant::now(),
+            scaler: RgbaYuvScaler::new(settings.width, settings.height),
         })
     }
 
@@ -369,12 +444,18 @@ impl VideoEncoder {
         let octx = self.output_context.as_mut().ok_or("Encoder not opened")?;
         let encoder = self.encoder.as_mut().ok_or("Encoder not configured")?;
 
-        // Convert RGBA → YUV420P
-        let yuv_data =
-            convert_rgba_to_yuv420p(rgba_data, self.settings.width, self.settings.height)?;
-
-        // Build ffmpeg frame
-        let frame = build_yuv420p_frame(&yuv_data, self.settings.width, self.settings.height, pts)?;
+        // Convert RGBA → YUV420P (swscale when available, scalar fallback)
+        let frame = match self.scaler.as_mut() {
+            Some(scaler) => scaler.convert(rgba_data, pts)?,
+            None => {
+                let yuv_data = convert_rgba_to_yuv420p(
+                    rgba_data,
+                    self.settings.width,
+                    self.settings.height,
+                )?;
+                build_yuv420p_frame(&yuv_data, self.settings.width, self.settings.height, pts)?
+            }
+        };
 
         // Send frame to encoder
         encoder
@@ -1188,6 +1269,9 @@ pub struct MuxedEncoder {
     frame_count: u64,
     video_packets_written: u64,
     start_time: std::time::Instant,
+    scaler: Option<RgbaYuvScaler>,
+    convert_time: std::time::Duration,
+    encode_time: std::time::Duration,
 }
 
 #[cfg(feature = "ffmpeg")]
@@ -1236,6 +1320,9 @@ impl MuxedEncoder {
             frame_count: 0,
             video_packets_written: 0,
             start_time: std::time::Instant::now(),
+            scaler: RgbaYuvScaler::new(settings.width, settings.height),
+            convert_time: std::time::Duration::ZERO,
+            encode_time: std::time::Duration::ZERO,
         })
     }
 
@@ -1369,8 +1456,17 @@ impl MuxedEncoder {
 
         let width = self.settings.width;
         let height = self.settings.height;
-        let yuv_data = convert_rgba_to_yuv420p(rgba_data, width, height)?;
-        let frame = build_yuv420p_frame(&yuv_data, width, height, pts)?;
+
+        // Convert RGBA → YUV420P (reused swscale context; scalar fallback)
+        let convert_start = std::time::Instant::now();
+        let frame = match self.scaler.as_mut() {
+            Some(scaler) => scaler.convert(rgba_data, pts)?,
+            None => {
+                let yuv_data = convert_rgba_to_yuv420p(rgba_data, width, height)?;
+                build_yuv420p_frame(&yuv_data, width, height, pts)?
+            }
+        };
+        self.convert_time += convert_start.elapsed();
 
         let octx = self
             .output_context
@@ -1381,13 +1477,15 @@ impl MuxedEncoder {
             .as_mut()
             .ok_or("Video encoder not configured")?;
 
-        // Send frame to encoder
+        // Send frame to encoder and drain available packets
+        let encode_start = std::time::Instant::now();
         video_encoder
             .send_frame(&frame)
             .map_err(|error| Self::video_codec_error("send frame", error))?;
 
         // Receive and write encoded packets (interleaved with audio)
         self.video_packets_written += Self::write_video_packets(stream_index, octx, video_encoder)?;
+        self.encode_time += encode_start.elapsed();
 
         self.frame_count += 1;
         Ok(())
@@ -1525,11 +1623,14 @@ impl MuxedEncoder {
 
         let elapsed = self.start_time.elapsed();
         log::info!(
-            "Muxed export complete: {} frames, {}ms → {}bytes, took {:.1}s",
+            "Muxed export complete: {} frames, {}ms → {}bytes, took {:.1}s \
+             (convert {:.2}s, encode {:.2}s)",
             self.frame_count,
             duration_ms,
             file_size,
-            elapsed.as_secs_f64()
+            elapsed.as_secs_f64(),
+            self.convert_time.as_secs_f64(),
+            self.encode_time.as_secs_f64()
         );
 
         Ok(ExportResult {

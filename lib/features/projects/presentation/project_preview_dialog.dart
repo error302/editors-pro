@@ -8,6 +8,7 @@ import 'package:video_player/video_player.dart';
 import '../../../core/services/project_preview_service.dart';
 import '../../../core/services/storage_service.dart';
 import '../../../data/models/project_model.dart';
+import '../providers/project_provider.dart';
 
 Future<void> showProjectPreview(BuildContext context, ProjectModel project) =>
     showDialog<void>(
@@ -51,7 +52,14 @@ class _ProjectPreviewDialogState extends ConsumerState<ProjectPreviewDialog>
         widget.project,
         playable: true,
         onCover: (cover) {
-          if (mounted && request == _request) setState(() => _preview = cover);
+          if (mounted && request == _request) {
+            setState(() {
+              _preview = cover;
+              // Cover is on screen: drop the "preparing" spinner even
+              // though the playable video is still rendering.
+              _loading = false;
+            });
+          }
         },
       );
       if (!mounted || request != _request) return;
@@ -234,7 +242,8 @@ class _ProjectPreviewDialogState extends ConsumerState<ProjectPreviewDialog>
 }
 
 class ProjectCover extends ConsumerStatefulWidget {
-  const ProjectCover({required this.project, this.fit = BoxFit.contain, super.key});
+  const ProjectCover(
+      {required this.project, this.fit = BoxFit.contain, super.key});
   final ProjectModel project;
 
   /// Gallery tiles crop to fill their slot; the preview dialog letterboxes so
@@ -246,6 +255,8 @@ class ProjectCover extends ConsumerStatefulWidget {
 
 class _ProjectCoverState extends ConsumerState<ProjectCover> {
   late Future<ProjectPreview> _future;
+  String? _instantPath;
+
   @override
   void initState() {
     super.initState();
@@ -258,13 +269,45 @@ class _ProjectCoverState extends ConsumerState<ProjectCover> {
     if (oldWidget.project != widget.project) _load();
   }
 
-  void _load() =>
-      _future = ref.read(projectPreviewServiceProvider).ensure(widget.project);
+  /// Persisted cover from a previous launch, shown instantly while the
+  /// preview service re-validates in the background. Freshness gate:
+  /// the cover must have been generated after the last project save
+  /// (mtime), otherwise it may show a superseded timeline.
+  String? _freshPersistedCover() {
+    final persisted = widget.project.thumbnailPath;
+    if (persisted == null || persisted.isEmpty) return null;
+    final cover = File(persisted);
+    if (!cover.existsSync()) return null;
+    final eppPath = widget.project.eppFilePath;
+    if (eppPath != null) {
+      final epp = File(eppPath);
+      if (epp.existsSync() &&
+          cover.statSync().modified.isBefore(epp.statSync().modified)) {
+        return null;
+      }
+    }
+    return persisted;
+  }
+
+  void _load() {
+    _instantPath = _freshPersistedCover();
+    final service = ref.read(projectPreviewServiceProvider);
+    _future = service.ensure(widget.project).then((preview) {
+      final cover = preview.coverPath;
+      if (cover != null && cover != widget.project.thumbnailPath) {
+        unawaited(ref
+            .read(projectProvider.notifier)
+            .persistProjectCover(widget.project.id, cover));
+      }
+      return preview;
+    });
+  }
+
   @override
   Widget build(BuildContext context) => FutureBuilder<ProjectPreview>(
         future: _future,
         builder: (context, snapshot) {
-          final path = snapshot.data?.coverPath;
+          final path = snapshot.data?.coverPath ?? _instantPath;
           if (path != null) {
             return Image.file(
               File(path),

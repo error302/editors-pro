@@ -17,7 +17,9 @@ import '../../../core/widgets/studio_action_sheet.dart';
 import '../../../core/widgets/app_brand.dart';
 import '../../../core/widgets/app_icon.dart';
 import '../../../data/models/project_model.dart';
+import '../../../core/services/engine_service.dart';
 import '../../../core/services/export_job_journal.dart';
+import '../../../core/services/project_preview_service.dart';
 import '../../ai/presentation/ai_connections_screen.dart';
 import '../../export/providers/export_provider.dart';
 import '../../templates/presentation/template_browser.dart';
@@ -61,7 +63,22 @@ class _ProjectHomeScreenState extends ConsumerState<ProjectHomeScreen> {
     super.initState();
     // Load persisted projects on startup
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      ref.read(projectProvider.notifier).loadProjects();
+      unawaited(ref.read(projectProvider.notifier).loadProjects().then((_) {
+        if (!mounted || !EngineService.instance.isInitialized) return;
+        // Prefetch playable previews for the most recent projects so
+        // tapping one plays instantly instead of rendering on demand.
+        final service = ref.read(projectPreviewServiceProvider);
+        final recents = ref
+            .read(projectProvider)
+            .recentProjects
+            .where((p) => p.durationMs > 0)
+            .take(3);
+        for (final project in recents) {
+          unawaited(service
+              .ensure(project, playable: true)
+              .then((_) {}, onError: (Object _) {}));
+        }
+      }));
     });
   }
 
@@ -81,7 +98,9 @@ class _ProjectHomeScreenState extends ConsumerState<ProjectHomeScreen> {
           if (!didPop) _selectHomeSection(0);
         },
         child: Scaffold(
-          body: _section == 2 ? const TemplateBrowserScreen() : const AiConnectionsScreen(),
+          body: _section == 2
+              ? const TemplateBrowserScreen()
+              : const AiConnectionsScreen(),
           bottomNavigationBar: _buildBottomNav(context),
         ),
       );
@@ -556,10 +575,7 @@ class _ProjectHomeScreenState extends ConsumerState<ProjectHomeScreen> {
                 children: [
                   _navItem(Icons.movie_filter_outlined, 'Studio', _section == 0,
                       () => _selectHomeSection(0)),
-                  _navItem(
-                      Icons.folder_outlined,
-                      'Projects',
-                      _section == 1,
+                  _navItem(Icons.folder_outlined, 'Projects', _section == 1,
                       () => _selectHomeSection(1)),
                   _navItem(Icons.grid_view_rounded, 'Templates', _section == 2,
                       () => _selectHomeSection(2)),
@@ -821,7 +837,8 @@ class _ProjectHomeScreenState extends ConsumerState<ProjectHomeScreen> {
         context.go('/editor/${project.id}', extra: sources);
       } else {
         ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-          content: Text(ref.read(projectProvider).error ?? 'Could not create the project.'),
+          content: Text(ref.read(projectProvider).error ??
+              'Could not create the project.'),
         ));
       }
     } catch (_) {
@@ -1411,7 +1428,6 @@ class _CreateProjectDialogState extends State<_CreateProjectDialog> {
     _selectedFrameRate = widget.initialFrameRate;
   }
 
-
   @override
   void dispose() {
     _nameController.dispose();
@@ -1589,8 +1605,8 @@ class _CreateProjectDialogState extends State<_CreateProjectDialog> {
     );
   }
 
-  _ResolutionOption get _selectedResolutionOption =>
-      _projectResolutions.firstWhere((option) => option.label == _selectedResolution);
+  _ResolutionOption get _selectedResolutionOption => _projectResolutions
+      .firstWhere((option) => option.label == _selectedResolution);
 
   ({int width, int height}) get _dimensions {
     final resolution = _selectedResolutionOption;

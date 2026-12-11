@@ -97,6 +97,44 @@ impl AudioBuffer {
             duration_ms: segment_duration,
         }
     }
+
+    /// 30ms linear fades at true clip boundaries, so abutting segments
+    /// meet at silence instead of clicking. Only the requested edges
+    /// are faded — callers pass `fade_in`/`fade_out` for segment edges
+    /// that coincide with clip start/end (never for mix-window edges,
+    /// which would pulse every chunk).
+    pub fn apply_cut_edge_fades(&mut self, fade_in: bool, fade_out: bool) {
+        if self.channels == 0 || self.samples.is_empty() || self.sample_rate == 0 {
+            return;
+        }
+        let channels = self.channels as usize;
+        let frames = self.samples.len() / channels;
+        if frames == 0 {
+            return;
+        }
+        let fade_frames =
+            ((self.sample_rate as f64 * 0.030).round() as usize).min(frames);
+        if fade_frames == 0 {
+            return;
+        }
+        if fade_in {
+            for i in 0..fade_frames {
+                let gain = i as f32 / fade_frames as f32;
+                for c in 0..channels {
+                    self.samples[i * channels + c] *= gain;
+                }
+            }
+        }
+        if fade_out {
+            for i in 0..fade_frames {
+                let idx = frames - fade_frames + i;
+                let gain = (fade_frames - 1 - i) as f32 / fade_frames as f32;
+                for c in 0..channels {
+                    self.samples[idx * channels + c] *= gain;
+                }
+            }
+        }
+    }
 }
 
 impl From<crate::audio::decoder::DecodedAudio> for AudioBuffer {
@@ -1008,5 +1046,43 @@ mod tests {
         assert_eq!(meters.tracks[0].peak_db, METER_FLOOR_DB);
         assert_eq!(meters.master_peak_l_db, METER_FLOOR_DB);
         assert_eq!(meters.master_rms_l_db, METER_FLOOR_DB);
+    }
+
+    #[test]
+    fn cut_edge_fades_ramp_to_silence_at_both_ends() {
+        // 100ms of constant 1.0 stereo at 44.1kHz; no fade → untouched.
+        let mut buffer = AudioBuffer {
+            samples: vec![1.0; 4410 * 2],
+            sample_rate: 44100,
+            channels: 2,
+            start_ms: 0,
+            duration_ms: 100,
+        };
+        buffer.apply_cut_edge_fades(false, false);
+        assert_eq!(buffer.samples[0], 1.0);
+        assert_eq!(buffer.samples[buffer.samples.len() - 1], 1.0);
+
+        buffer.apply_cut_edge_fades(true, true);
+        // Edges land on exact silence (click-free abutment), middle intact.
+        assert_eq!(buffer.samples[0], 0.0);
+        assert_eq!(buffer.samples[buffer.samples.len() - 1], 0.0);
+        let mid = buffer.samples.len() / 2;
+        assert_eq!(buffer.samples[mid], 1.0);
+        // Monotonic ramp across the 30ms (1323-frame) fade-in.
+        assert!(buffer.samples[100 * 2] < buffer.samples[600 * 2]);
+        assert!(buffer.samples[600 * 2] < 1.0);
+    }
+
+    #[test]
+    fn cut_edge_fades_short_buffers_do_not_panic() {
+        let mut tiny = AudioBuffer {
+            samples: vec![0.5, -0.5],
+            sample_rate: 44100,
+            channels: 2,
+            start_ms: 0,
+            duration_ms: 1,
+        };
+        tiny.apply_cut_edge_fades(true, true);
+        assert_eq!(tiny.samples.len(), 2);
     }
 }

@@ -236,6 +236,15 @@ class _TimelinePanelState extends ConsumerState<TimelinePanel> {
                                             pixelsPerMs,
                                             duration,
                                           ),
+                                          // Single-pointer drags scrub
+                                          // via the scale recognizer's
+                                          // focal point (a plain pan
+                                          // recognizer loses the arena to
+                                          // it on this detector). Two
+                                          // pointers pinch-zoom. Clip
+                                          // body/trim drags are deeper in
+                                          // the tree and still win on
+                                          // their own targets.
                                           onScaleStart: (_) => _gestureZoom =
                                               ref
                                                   .read(editorProvider)
@@ -246,6 +255,12 @@ class _TimelinePanelState extends ConsumerState<TimelinePanel> {
                                                   .read(editorProvider.notifier)
                                                   .setZoom(_gestureZoom *
                                                       details.scale);
+                                            } else {
+                                              _seekAt(
+                                                details.localFocalPoint.dx,
+                                                pixelsPerMs,
+                                                duration,
+                                              );
                                             }
                                           },
                                           child: SizedBox(
@@ -323,12 +338,16 @@ class _TimelinePanelState extends ConsumerState<TimelinePanel> {
                           right: 0,
                           bottom: 0,
                           child: ClipRect(
-                            child: IgnorePointer(
-                              child: _PlayheadIndicator(
-                                compact: widget.compact,
-                                currentTimeMs: editorState.currentTimeMs,
-                                pixelsPerMs: pixelsPerMs,
-                                scrollController: _horizontalScrollController,
+                            child: _PlayheadIndicator(
+                              compact: widget.compact,
+                              currentTimeMs: editorState.currentTimeMs,
+                              pixelsPerMs: pixelsPerMs,
+                              scrollController: _horizontalScrollController,
+                              durationMs: duration,
+                              onSeekToMs: (ms) => _seekAt(
+                                ms * pixelsPerMs,
+                                pixelsPerMs,
+                                duration,
                               ),
                             ),
                           ),
@@ -404,10 +423,11 @@ class _TimelinePanelState extends ConsumerState<TimelinePanel> {
                   return GestureDetector(
                     behavior: HitTestBehavior.opaque,
                     onTapUp: (details) => scrub(details.localPosition.dx),
-                    onHorizontalDragStart: (details) =>
-                        scrub(details.localPosition.dx),
-                    onHorizontalDragUpdate: (details) =>
-                        scrub(details.localPosition.dx),
+                    // Scale focal-point scrub: reliably wins the arena
+                    // during drags (plain pan recognizers on this
+                    // detector were not firing under fast seeks).
+                    onScaleUpdate: (details) =>
+                        scrub(details.localFocalPoint.dx),
                     child: Stack(
                       children: [
                         Positioned(
@@ -828,7 +848,10 @@ class _DraggableClipWidgetState extends State<_DraggableClipWidget> {
     final asset = widget.asset;
     final thumb = asset?.thumbnailPath;
     final key = asset == null || thumb == null ? null : '${asset.id}|$thumb';
-    if (key == _filmstripKey) return;
+    // Re-scan while empty: the thumbnail worker writes tiles after this
+    // widget first builds, and the thumb path (the key) does not change
+    // when only tiles arrive.
+    if (key == _filmstripKey && _filmstripPaths.isNotEmpty) return;
     _filmstripKey = key;
     if (asset == null || thumb == null || thumb.isEmpty) {
       _filmstripPaths = const [];
@@ -837,7 +860,7 @@ class _DraggableClipWidgetState extends State<_DraggableClipWidget> {
     final dir = File(thumb).parent.path;
     final safe = asset.id.replaceAll(RegExp(r'[^A-Za-z0-9_-]'), '_');
     _filmstripPaths = [
-      for (var i = 0; i < 8; i++)
+      for (var i = 0; i < 32; i++)
         if (File(p.join(dir, '${safe}_tile$i.jpg')).existsSync())
           p.join(dir, '${safe}_tile$i.jpg'),
     ];
@@ -921,7 +944,7 @@ class _DraggableClipWidgetState extends State<_DraggableClipWidget> {
               children: [
                 if (widget.trackType == TrackType.video &&
                     _filmstripPaths.isNotEmpty &&
-                    width > 90)
+                    width > 36)
                   Positioned.fill(
                     child: ClipRRect(
                       borderRadius: BorderRadius.circular(5),
@@ -1065,22 +1088,40 @@ class _DraggableClipWidgetState extends State<_DraggableClipWidget> {
 }
 
 /// Playhead indicator — a red 2px vertical line with a triangle handle
-/// at the top and a time badge that scrolls horizontally with the timeline.
-class _PlayheadIndicator extends StatelessWidget {
+/// at the top and a time badge that scrolls horizontally with the
+/// timeline. The line itself is draggable: grabbing it scrubs to an
+/// exact frame/position for splitting and trimming.
+class _PlayheadIndicator extends StatefulWidget {
   const _PlayheadIndicator({
     required this.compact,
     required this.currentTimeMs,
     required this.pixelsPerMs,
     required this.scrollController,
+    required this.durationMs,
+    required this.onSeekToMs,
   });
 
   final bool compact;
   final int currentTimeMs;
   final double pixelsPerMs;
   final ScrollController scrollController;
+  final int durationMs;
+  final ValueChanged<int> onSeekToMs;
+
+  @override
+  State<_PlayheadIndicator> createState() => _PlayheadIndicatorState();
+}
+
+class _PlayheadIndicatorState extends State<_PlayheadIndicator> {
+  double _dragAccumX = 0;
+  int _dragStartMs = 0;
 
   @override
   Widget build(BuildContext context) {
+    final compact = widget.compact;
+    final currentTimeMs = widget.currentTimeMs;
+    final pixelsPerMs = widget.pixelsPerMs;
+    final scrollController = widget.scrollController;
     return AnimatedBuilder(
       animation: scrollController,
       builder: (context, _) {
@@ -1091,6 +1132,29 @@ class _PlayheadIndicator extends StatelessWidget {
         return Stack(
           clipBehavior: Clip.none,
           children: [
+            // Wide invisible grab strip over the playhead line.
+            Positioned(
+              left: x - 16,
+              top: 0,
+              bottom: 0,
+              width: 32,
+              child: GestureDetector(
+                behavior: HitTestBehavior.opaque,
+                onHorizontalDragStart: (_) {
+                  _dragAccumX = 0;
+                  _dragStartMs = widget.currentTimeMs;
+                },
+                onHorizontalDragUpdate: (details) {
+                  _dragAccumX += details.delta.dx;
+                  final target = (_dragStartMs + _dragAccumX / pixelsPerMs)
+                      .round()
+                      .clamp(0, widget.durationMs);
+                  widget.onSeekToMs(target);
+                },
+                onHorizontalDragEnd: (_) => _dragAccumX = 0,
+                onHorizontalDragCancel: () => _dragAccumX = 0,
+              ),
+            ),
             // Vertical 2px line — starts below the badge and handle.
             Positioned(
               left: x - AppTheme.playheadWidth / 2,

@@ -75,7 +75,9 @@ class _SmartEditPanelState extends ConsumerState<SmartEditPanel> {
 
   Future<void> _reviewWithOpenAi(
       SmartEditTarget target, EditorState editor) async {
-    if (_requesting || _applying || !ref.read(aiExecutionModeProvider).allowsConnected) return;
+    if (_requesting ||
+        _applying ||
+        !ref.read(aiExecutionModeProvider).allowsConnected) return;
     FocusScope.of(context).unfocus();
     final prompt = _request.text.trim();
     if (prompt.isEmpty) {
@@ -115,7 +117,9 @@ class _SmartEditPanelState extends ConsumerState<SmartEditPanel> {
           ],
         ),
       );
-      if (!mounted || approved != true || !ref.read(aiExecutionModeProvider).allowsConnected) return;
+      if (!mounted ||
+          approved != true ||
+          !ref.read(aiExecutionModeProvider).allowsConnected) return;
       final revision = editor.renderRevision;
       if (!_sameTimeline(target, revision)) {
         setState(
@@ -180,7 +184,8 @@ class _SmartEditPanelState extends ConsumerState<SmartEditPanel> {
           );
       if (!mounted) return;
       if (!_sameTimeline(target, revision)) {
-        setState(() => _status = 'The clip or timeline changed. Analyze it again.');
+        setState(
+            () => _status = 'The clip or timeline changed. Analyze it again.');
       } else if (plan == null) {
         setState(() => _status = beats
             ? 'No clear beats found in the selected clip.'
@@ -242,32 +247,45 @@ class _SmartEditPanelState extends ConsumerState<SmartEditPanel> {
         Wrap(
           spacing: 8,
           children: [
-            if (mode.offersLocal) OutlinedButton(
-              onPressed: target == null || !ready
-                  ? null
-                  : () => _analyzeAudio(target, editor.renderRevision, beats: false),
-              child: const Text('Trim silent edges'),
-            ),
-            if (mode.offersLocal) OutlinedButton(
-              onPressed: target == null || !ready
-                  ? null
-                  : () => _analyzeAudio(target, editor.renderRevision, beats: true),
-              child: const Text('Find beat cuts'),
-            ),
+            if (mode.offersLocal)
+              OutlinedButton(
+                onPressed: target == null || !ready
+                    ? null
+                    : () => _analyzeAudio(target, editor.renderRevision,
+                        beats: false),
+                child: const Text('Trim silent edges'),
+              ),
+            if (mode.offersLocal)
+              OutlinedButton(
+                onPressed: target == null || !ready
+                    ? null
+                    : () => _analyzeAudio(target, editor.renderRevision,
+                        beats: true),
+                child: const Text('Find beat cuts'),
+              ),
             OutlinedButton(
               onPressed: target == null || !ready
                   ? null
                   : () => _review(target, editor),
               child: const Text('Review edit'),
             ),
-            if (mode.allowsConnected) OutlinedButton(
-              onPressed: target == null || !ready
-                  ? null
-                  : () => _reviewWithOpenAi(target, editor),
-              child: const Text('Review with OpenAI'),
-            ),
+            if (mode.allowsConnected)
+              OutlinedButton(
+                onPressed: target == null || !ready
+                    ? null
+                    : () => _reviewWithOpenAi(target, editor),
+                child: const Text('Review with OpenAI'),
+              ),
           ],
         ),
+        // Status near the top: at the end of the list it fell below
+        // the fold in short panels and errors looked like nothing
+        // happened.
+        if (_status case final message?)
+          Padding(
+            padding: const EdgeInsets.only(top: 8),
+            child: Semantics(liveRegion: true, child: Text(message)),
+          ),
         if (_requesting) const LinearProgressIndicator(),
         if (plan != null) ...[
           const Divider(),
@@ -311,8 +329,6 @@ class _SmartEditPanelState extends ConsumerState<SmartEditPanel> {
               ],
             ),
         ],
-        if (_status case final message?)
-          Semantics(liveRegion: true, child: Text(message)),
       ],
     );
   }

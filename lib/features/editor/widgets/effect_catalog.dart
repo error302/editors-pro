@@ -15,6 +15,7 @@ import '../../../src/rust/api/effect_thumbnails.dart';
 import '../../onboarding/providers/onboarding_provider.dart';
 import '../../projects/providers/project_provider.dart';
 import '../providers/editor_provider.dart';
+import 'transition_picker.dart';
 
 /// Effects Studio — library first, controls second (master plan §4.4.F).
 ///
@@ -46,10 +47,19 @@ const _lookCollections = <String, Set<String>>{
 typedef EffectStudio = EffectCatalog;
 
 class EffectCatalog extends ConsumerStatefulWidget {
-  const EffectCatalog({this.keyboardFocusedLayout = false, super.key});
+  const EffectCatalog({
+    this.keyboardFocusedLayout = false,
+    this.initialTab = 0,
+    super.key,
+  });
 
   /// The editor gives search the workspace above an open soft keyboard.
   final bool keyboardFocusedLayout;
+
+  /// Tab to open on: 0 Looks, 1 Visual FX, 2 Applied, 3 Transitions,
+  /// 4 Saved. All-tools "Transitions" routes here so transitions live
+  /// inside Effects instead of a separate panel.
+  final int initialTab;
   @override
   ConsumerState<EffectCatalog> createState() => _EffectCatalogState();
 }
@@ -95,6 +105,7 @@ class _EffectCatalogState extends ConsumerState<EffectCatalog> {
   @override
   void initState() {
     super.initState();
+    _tab = widget.initialTab.clamp(0, 4);
     _loadPreferences();
     _loadCatalog();
     _loadMyLooks();
@@ -670,7 +681,9 @@ class _EffectCatalogState extends ConsumerState<EffectCatalog> {
         ),
       );
     }
-    if (_error != null) return _buildError();
+    // A library load failure must not block the Transitions tab,
+    // which loads its own catalog independently.
+    if (_error != null && _tab != 3) return _buildError();
 
     return LayoutBuilder(builder: (context, constraints) {
       final inlineControls = constraints.maxHeight < 340;
@@ -692,12 +705,15 @@ class _EffectCatalogState extends ConsumerState<EffectCatalog> {
                     Expanded(
                       child: StudioSegmented(
                         semanticLabel: 'Effect library sections',
-                        items: [
-                          'Looks',
-                          constraints.maxWidth < 350 ? 'FX' : 'Visual FX',
-                          'Applied',
-                          'Saved',
-                        ],
+                        items: constraints.maxWidth < 430
+                            ? const ['Looks', 'FX', 'Applied', 'Cuts', 'Saved']
+                            : const [
+                                'Looks',
+                                'Visual FX',
+                                'Applied',
+                                'Transitions',
+                                'Saved',
+                              ],
                         index: _tab,
                         onChanged: (index) =>
                             _updateBrowser(() => _tab = index),
@@ -771,7 +787,7 @@ class _EffectCatalogState extends ConsumerState<EffectCatalog> {
                 inlineLookControls: inlineControls && showControls,
               ),
             ),
-            if (!inlineControls && showControls)
+            if (!inlineControls && showControls && _tab != 3)
               _buildBottomBar(enabled, supports, clipId),
           ],
         ),
@@ -828,6 +844,10 @@ class _EffectCatalogState extends ConsumerState<EffectCatalog> {
         return _buildVisualFx(enabled, supports, clipId);
       case 2:
         return _buildStack(enabled, supports, clipId);
+      case 3:
+        // Transitions live inside Effects: the picker applies to the
+        // selected (or playhead-auto-selected) clip's cut edges.
+        return const TransitionPicker(closeOnApply: false);
       default:
         return _buildSaved(enabled, supports);
     }
