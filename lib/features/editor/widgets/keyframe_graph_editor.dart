@@ -208,25 +208,6 @@ class _KeyframeGraphEditorState extends ConsumerState<KeyframeGraphEditor> {
                   constraints:
                       const BoxConstraints(minWidth: 32, minHeight: 32),
                 ),
-
-                // Open in graph editor (full screen) button
-                IconButton(
-                  onPressed: () {
-                    // Could expand to fullscreen; for now just shows snackbar
-                    ScaffoldMessenger.of(context).showSnackBar(
-                      const SnackBar(
-                        content: Text('Graph editor expanded mode coming soon'),
-                        duration: Duration(seconds: 1),
-                      ),
-                    );
-                  },
-                  icon: const Icon(Icons.open_in_full, size: 18),
-                  color: AppTheme.textSecondary,
-                  tooltip: 'Expand graph editor',
-                  padding: EdgeInsets.zero,
-                  constraints:
-                      const BoxConstraints(minWidth: 32, minHeight: 32),
-                ),
               ],
             ),
           ),

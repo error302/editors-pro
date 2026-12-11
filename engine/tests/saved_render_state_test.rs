@@ -54,6 +54,7 @@ fn saved_lut_and_track_audio_edits_restore_in_a_private_preview_engine() {
             q: 1.2,
             enabled: true,
         }],
+        compressor: Default::default(),
     };
     editing.set_track_eq_settings(&audio.id, eq.clone());
     editing.set_ducking(audio.id.clone(), true, 0.2).unwrap();

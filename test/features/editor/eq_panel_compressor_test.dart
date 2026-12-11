@@ -99,6 +99,57 @@ void main() {
     expect(find.text('-0.0 dB'), findsOneWidget);
   });
 
+  test('EqSettings.fromJson parses stored native EQ incl. compressor', () {
+    final settings = EqSettings.fromJson({
+      'enabled': false,
+      'high_pass_hz': 120,
+      'low_pass_hz': 18000,
+      'bands': [
+        {'frequency': 250, 'gain_db': 3.5, 'q': 1.4, 'enabled': true},
+        {'frequency': 1000, 'gain_db': -2, 'q': 0.8, 'enabled': false},
+      ],
+      'compressor': {
+        'enabled': true,
+        'threshold_db': -14,
+        'ratio': 3,
+        'attack_ms': 5,
+        'release_ms': 80,
+        'makeup_gain_db': 2.5,
+      },
+    });
+
+    expect(settings.enabled, isFalse);
+    expect(settings.highPassHz, 120);
+    expect(settings.lowPassHz, 18000);
+    // Exactly 8 bands: parsed first, flat defaults pad the rest.
+    expect(settings.bands, hasLength(8));
+    expect(settings.bands[0].gain, 3.5);
+    expect(settings.bands[0].q, 1.4);
+    expect(settings.bands[0].enabled, isTrue);
+    expect(settings.bands[1].gain, -2);
+    expect(settings.bands[2].frequency, EqSettings.flat.bands[2].frequency);
+    expect(settings.compressorEnabled, isTrue);
+    expect(settings.thresholdDb, -14);
+    expect(settings.ratio, 3);
+    expect(settings.attackMs, 5);
+    expect(settings.releaseMs, 80);
+    expect(settings.makeupGainDb, 2.5);
+  });
+
+  test('EqSettings.fromJson defaults compressor when block is missing', () {
+    final settings = EqSettings.fromJson({
+      'enabled': true,
+      'high_pass_hz': 80,
+      'low_pass_hz': 20000,
+      'bands': [],
+    });
+
+    expect(settings.bands, hasLength(8));
+    expect(settings.compressorEnabled, isFalse);
+    expect(settings.thresholdDb, -20);
+    expect(settings.ratio, 4);
+  });
+
   testWidgets('no polling happens without a track id', (tester) async {
     var calls = 0;
     await tester.pumpWidget(

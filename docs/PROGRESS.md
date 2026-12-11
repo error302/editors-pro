@@ -35,9 +35,9 @@ Owner/videographer feedback: adding media did not feel like CapCut's immediate g
 - Rust library tests: **1041 passed, 0 failed**; proxy tests **21 passed** including async adoption/stale-result/reopen tests.
 - Analyzer on changed Dart files: **0 errors, 0 warnings** (older informational lints remain).
 - Android arm64-v8a and x86_64 native release libraries rebuilt; debug APK built at
-  `build/app/outputs/flutter-apk/app-debug.apk` (188,672,334 bytes, SHA-256
-  `D79190D4F31F5508F1E89E720788B9D856AAC776278EE5C424692AA21A43EB98`). Flutter now supplies the application-cache directory to the native proxy engine during initialization.
-- Device: partial evidence on SM-S901U at `192.168.0.137:41865` — one 60s gallery clip imported with a rendered timeline thumbnail; playback measured ~1× (17.03s → 20.26s over ~3.2s) and paused cleanly. The interactive walkthrough stopped when the phone returned to active personal use (WhatsApp); multi-clip/>1080p import, proxy-ready confirmation and export-from-original verification remain pending with the phone idle.
+  `build/app/outputs/flutter-apk/app-debug.apk` (188,673,490 bytes, SHA-256
+  `8CE27F9118D179357A00F5589D13E532A94DC13B403F41C611F5A86901C363AC`). Flutter now supplies the application-cache directory to the native proxy engine during initialization.
+- Device: verified on SM-S901U at `192.168.0.137:41865` — gallery multi-import (576×1024 + 576×614 clips with real thumbnails/duration/resolution) plus three generated 3840×2160 clips; on-device proxies generated after the MediaCodec/`.partial.mp4` staging fixes (`PROXY 480p` badge live, proxy file present in cache); filmstrip tiles rendered; playback ~1× measured twice; the 18s 4K-timeline export probed at 1920×1080 H.264/AAC 18.018s from originals (not the proxy). Export wall-time at 6% battery/power-saving was ~5–6 min — charged retest still pending. Interactive taps stop whenever the phone is in personal use (WhatsApp/Instagram/TikTok foreground).
 
 **Follow-up batch (same session)**
 
@@ -47,8 +47,11 @@ Owner/videographer feedback: adding media did not feel like CapCut's immediate g
 - Phone timeline auto-fits zoom on project load (minimum zoom lowered so long projects fit) and follows the playhead smoothly at a 30% anchor instead of jump-centring — the direct fix for “red marker moves too fast”.
 - Slow-motion perception fix: the playhead clock measured exactly 1.00× on the S22 (13.33s→19.50s over 6.17s; burst frames all changed), so the lag was preview delivery — a 120 fps project requesting 120 decodes/s. Preview cadence is now capped at 60 fps, and sequential playback frames skip the native frame-cache clone/put.
 - Export hot path: no frame-cache clone/store during export, no same-size resize clone, hoisted bilinear column math.
+- Tools-pages audit (owner question: why Effects needs a selected video, what "Stack" is): Effects now auto-targets the clip under the playhead when nothing is selected (an explicitly selected audio/text clip is respected with a hint), and "Stack" is renamed "Applied" with its meaning spelled out ("Applied top to bottom. Reorder with the arrows.") — it is the ordered per-clip effect render list, kept because render order changes the picture. The same auto-target now applies to Speed and Keyframes (previously dead "Select a Clip" pages), and the fake "Graph editor expanded mode coming soon" button was removed.
+- LUTs page: import reads via stream (SAF/content-URI picks with no plain path previously failed silently), intensity is disabled until a LUT loads, Remove clears it, and reopening a project restores the saved LUT state via the new `getActiveLut` read-back (engine-global grade in `get_frame`, not per-clip). Scopes now render inline and auto-refresh on open from real `compute_scopes` data (not live; refresh tap still available).
+- Audio EQ page: fixed a silent no-op — with nothing selected it persisted to a hard-coded `default_audio_track` id the mixer never reads. It now resolves the real track and loads stored EQ (`getTrackEqSettings` + `EqSettings.fromJson`, always 8 bands) instead of opening flat and overwriting on first touch. Also fixed a pre-existing compile break in `engine/tests/saved_render_state_test.rs` (missing `compressor` field); the suite passes 3/3. Known remaining issue: Mixer mute still toggles track visibility (native `Track.muted` is unread by the mix) — its own slice.
 
-**Next exact task:** with the S22 idle, finish the device gate (multi-clip incl. >1080p import → thumbnails/filmstrip → 30s monotonic playback at fit zoom → proxy badge/cache → short export probed against originals), then profile export realtime factor on device.
+**Next exact task:** charged S22 export retest (power-saving off) recording realtime factor; then the PhotoLab curves/HSL vertical slice as its own milestone.
 
 ## Local processing and Studio workflow — 8 December 2026
 

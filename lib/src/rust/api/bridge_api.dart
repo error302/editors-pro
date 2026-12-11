@@ -3257,6 +3257,16 @@ Future<void> clearActiveLut() async {
   await RustLib.instance.api._call<dynamic>('clear_active_lut', {});
 }
 
+/// The engine's active LUT as `{'lut': ..., 'intensity': ...}`, or null
+/// when none is set. Used to restore the LUT panel after reopening a
+/// project whose saved state still applies a LUT to every frame.
+Future<Map<String, dynamic>?> getActiveLut() async {
+  final result =
+      await RustLib.instance.api._call<dynamic>('get_active_lut', {});
+  if (result == null) return null;
+  return (result as Map).cast<String, dynamic>();
+}
+
 // Saved-project preview jobs execute outside the active editing engine.
 Future<Map<String, dynamic>> inspectSavedProject(
     {required String projectPath}) async {

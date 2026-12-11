@@ -1620,6 +1620,11 @@ fn dispatch_method(
         "clear_active_lut" => {
             to_json_string::<()>(api.clear_active_lut())
         }
+        "get_active_lut" => match api.get_active_lut() {
+            Ok(Some(v)) => to_json_ok(&v),
+            Ok(None) => to_json_ok(&serde_json::Value::Null),
+            Err(e) => to_json_err(e),
+        },
 
         // ─── Stream-based methods (Phase C.14) ─────────────────────────────
         // `stream_frames` and `export_video_streaming` are NOT exposed via

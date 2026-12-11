@@ -23,6 +23,7 @@ class LutBrowser extends StatefulWidget {
     required this.onIntensityChanged,
     super.key,
     this.initialIntensity = 1.0,
+    this.initialLutName,
     this.onClear,
   });
 
@@ -38,6 +39,10 @@ class LutBrowser extends StatefulWidget {
   /// Initial intensity. Defaults to 1.0 (full LUT).
   final double initialIntensity;
 
+  /// Name shown as already loaded (restored from saved project state).
+  /// Null means no LUT is loaded and the intensity slider stays disabled.
+  final String? initialLutName;
+
   @override
   State<LutBrowser> createState() => _LutBrowserState();
 }
@@ -46,11 +51,28 @@ class _LutBrowserState extends State<LutBrowser> {
   late double _intensity;
   String? _loadedLutName;
   bool _isLoading = false;
+  bool _intensityTouched = false;
 
   @override
   void initState() {
     super.initState();
     _intensity = widget.initialIntensity;
+    _loadedLutName = widget.initialLutName;
+  }
+
+  @override
+  void didUpdateWidget(LutBrowser oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    // A restored LUT can arrive after initState (async engine read-back):
+    // adopt it only while nothing was imported in this panel instance and
+    // the user has not dragged the slider yet.
+    if (_loadedLutName == null && widget.initialLutName != null) {
+      _loadedLutName = widget.initialLutName;
+    }
+    if (!_intensityTouched &&
+        widget.initialIntensity != oldWidget.initialIntensity) {
+      _intensity = widget.initialIntensity;
+    }
   }
 
   Future<void> _importLut() async {
@@ -160,6 +182,7 @@ class _LutBrowserState extends State<LutBrowser> {
           onChanged: _loadedLutName == null
               ? null
               : (v) {
+                  _intensityTouched = true;
                   setState(() => _intensity = v);
                   widget.onIntensityChanged(v);
                 },

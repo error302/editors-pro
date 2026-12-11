@@ -583,6 +583,47 @@ class EqSettings {
   final double releaseMs;
   final double makeupGainDb;
 
+  /// Parse the native `get_track_eq_settings` JSON shape. Always returns
+  /// exactly 8 bands (the panel UI indexes 0..7): short lists are padded
+  /// with the flat defaults, long lists truncated, and a missing
+  /// compressor block (older projects) means disabled with defaults.
+  factory EqSettings.fromJson(Map<String, dynamic> json) {
+    double numOr(dynamic value, double fallback) =>
+        value is num ? value.toDouble() : fallback;
+
+    final rawBands = json['bands'];
+    final bands = <EqBand>[];
+    if (rawBands is List) {
+      for (final raw in rawBands.take(8)) {
+        if (raw is! Map) continue;
+        bands.add(EqBand(
+          frequency: numOr(raw['frequency'], 1000),
+          gain: numOr(raw['gain_db'] ?? raw['gain'], 0),
+          q: numOr(raw['q'], 1.0),
+          enabled: raw['enabled'] == true,
+        ));
+      }
+    }
+    while (bands.length < 8) {
+      bands.add(EqSettings.flat.bands[bands.length]);
+    }
+
+    final compressor = json['compressor'];
+    final comp = compressor is Map ? compressor : const <String, dynamic>{};
+    return EqSettings(
+      enabled: json['enabled'] != false,
+      highPassHz: numOr(json['high_pass_hz'], 80),
+      lowPassHz: numOr(json['low_pass_hz'], 20000),
+      bands: bands,
+      compressorEnabled: comp['enabled'] == true,
+      thresholdDb: numOr(comp['threshold_db'], -20),
+      ratio: numOr(comp['ratio'], 4),
+      attackMs: numOr(comp['attack_ms'], 10),
+      releaseMs: numOr(comp['release_ms'], 100),
+      makeupGainDb: numOr(comp['makeup_gain_db'], 0),
+    );
+  }
+
   /// Flat EQ — all bands at 0 dB, sensible default frequencies.
   static const flat = EqSettings(
     enabled: true,

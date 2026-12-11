@@ -1855,6 +1855,20 @@ impl EditorsProEngineApi {
             Ok(())
         })
     }
+
+    /// Active LUT as `{"lut": <Lut JSON>, "intensity": f32}`, or None.
+    /// Lets the UI restore its loaded/intensity state after reopening a
+    /// project whose saved render state still carries the LUT.
+    pub fn get_active_lut(&self) -> Result<Option<serde_json::Value>, String> {
+        self.with_engine_recovery(|engine| {
+            Ok(engine.get_active_lut().map(|(lut, intensity)| {
+                serde_json::json!({
+                    "lut": serde_json::to_value(lut).unwrap_or_default(),
+                    "intensity": intensity,
+                })
+            }))
+        })
+    }
 }
 
 impl From<ExportSettings> for BridgeExportSettings {

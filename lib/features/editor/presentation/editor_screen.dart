@@ -19,10 +19,12 @@ import 'package:editors_pro/src/rust/api/bridge_api.dart'
         setTrackSolo,
         getTrackSolo,
         setTrackEqSettings,
+        getTrackEqSettings,
         setAudioSamples,
         getCurrentLoudness,
         setActiveLut,
-        clearActiveLut;
+        clearActiveLut,
+        getActiveLut;
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -118,6 +120,11 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
   /// Phase F.5: LUT application intensity (0.0 = no LUT, 1.0 = full LUT).
   double _lutIntensity = 1.0;
 
+  /// One-shot guard for restoring the engine's saved active LUT into the
+  /// LUT panel when it opens (reopened projects keep the LUT applied in
+  /// the engine even though this screen's fields start empty).
+  bool _lutRestoreAttempted = false;
+
   /// Phase F.3: current EQ settings JSON (stored when the user changes the
   /// EQ panel; applied to audio samples on playback).
 
@@ -127,6 +134,12 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
 
   /// Phase F.6: cached Future for markers. Invalidated on add/delete.
   Future<List<Marker>>? _markersFuture;
+
+  /// Cached stored-EQ load for the EQ panel, keyed by the resolved track so
+  /// reopening the panel shows the settings actually saved in the engine
+  /// instead of a flat default that would overwrite them on first touch.
+  Future<EqSettings>? _eqSettingsFuture;
+  String? _eqSettingsTrackId;
 
   @override
   void initState() {
@@ -1327,8 +1340,33 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
   /// Phase F.5: LUT browser — applies LUT via setActiveLut FFI.
   /// The engine applies the LUT in get_frame itself, so every preview
   /// frame is LUT-processed. This retires the 'LUT applied lazily' debt.
+  Future<void> _restoreActiveLut() async {
+    if (!EngineService.instance.isInitialized) return;
+    try {
+      final active = await getActiveLut();
+      if (!mounted || active == null) return;
+      final lut = active['lut'];
+      if (lut is! Map) return;
+      final intensity = active['intensity'];
+      setState(() {
+        _loadedLutJson = lut.cast<String, dynamic>();
+        if (intensity is num) {
+          _lutIntensity = intensity.toDouble().clamp(0.0, 1.0).toDouble();
+        }
+      });
+    } catch (e) {
+      developer.log('_restoreActiveLut failed: $e', name: 'LutPanel');
+    }
+  }
+
   Widget _buildLutPanel(BuildContext context, EditorState state) {
+    if (_loadedLutJson == null && !_lutRestoreAttempted) {
+      _lutRestoreAttempted = true;
+      unawaited(_restoreActiveLut());
+    }
     return LutBrowser(
+      initialIntensity: _lutIntensity,
+      initialLutName: _loadedLutJson == null ? null : 'Previously loaded LUT',
       onLutSelected: (lutJson) async {
         _loadedLutJson = lutJson;
         final applied = await _applyActiveLut();
@@ -1381,11 +1419,99 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
   /// Phase F.3: applies the EQ chain via `applyEqToSamples` FFI when the
   /// user changes any band. The EQ is applied to the currently-selected
   /// audio clip's samples (or the master mix if no clip is selected).
+  /// Track an EQ/tool edit should land on: the selected track, else the
+  /// selected clip's track, else the first audio track, else the first
+  /// video track (embedded audio). Returns null only with no tracks at
+  /// all — never a made-up id the engine mixer would silently ignore.
+  String? _resolveEqTrackId(EditorState state) {
+    final project = ref.read(currentProjectProvider);
+    if (project == null) return state.selectedTrackId;
+    bool trackExists(String id) =>
+        project.tracks.any((track) => track.id == id);
+    final selected = state.selectedTrackId;
+    if (selected != null && trackExists(selected)) return selected;
+    final clipId = state.selectedClipId;
+    if (clipId != null) {
+      for (final track in project.tracks) {
+        if (track.clips.any((clip) => clip.id == clipId)) return track.id;
+      }
+    }
+    for (final track in project.tracks) {
+      if (track.trackType == TrackType.audio) return track.id;
+    }
+    for (final track in project.tracks) {
+      if (track.trackType == TrackType.video) return track.id;
+    }
+    return selected;
+  }
+
+  /// Clip a per-clip tool (Speed/Keyframes) should edit: the selected
+  /// clip, else the clip under the playhead — opening the tool never
+  /// dead-ends on "select a clip first" when a clip is right there.
+  (String clipId, int durationMs)? _resolveToolClip(EditorState state) {
+    final project = ref.read(currentProjectProvider);
+    if (project == null) return null;
+    final selectedId = state.selectedClipId;
+    if (selectedId != null) {
+      for (final track in project.tracks) {
+        for (final clip in track.clips) {
+          if (clip.id == selectedId) return (clip.id, clip.durationMs);
+        }
+      }
+    }
+    final timeMs = state.currentTimeMs;
+    for (final track in project.tracks) {
+      for (final clip in track.clips) {
+        if (timeMs >= clip.startMs && timeMs < clip.startMs + clip.durationMs) {
+          return (clip.id, clip.durationMs);
+        }
+      }
+    }
+    return null;
+  }
+
+  Future<EqSettings> _loadEqSettings(String trackId) {
+    if (_eqSettingsTrackId == trackId && _eqSettingsFuture != null) {
+      return _eqSettingsFuture!;
+    }
+    _eqSettingsTrackId = trackId;
+    final future = () async {
+      if (!EngineService.instance.isInitialized) return EqSettings.flat;
+      try {
+        final stored = await getTrackEqSettings(trackId: trackId);
+        return stored == null ? EqSettings.flat : EqSettings.fromJson(stored);
+      } catch (e) {
+        developer.log('Stored EQ load failed: $e', name: 'EqPanel');
+        return EqSettings.flat;
+      }
+    }();
+    _eqSettingsFuture = future;
+    return future;
+  }
+
   Widget _buildEqPanel(BuildContext context, EditorState state) {
-    return EqPanel(
-      trackId: state.selectedTrackId,
-      onChanged: (settings) {
-        _applyEqSettings(settings, state);
+    final trackId = _resolveEqTrackId(state);
+    if (trackId == null) {
+      return const Padding(
+        padding: EdgeInsets.all(24),
+        child: Text(
+          'Import a video or audio clip first — EQ applies to its track '
+          'automatically.',
+          textAlign: TextAlign.center,
+        ),
+      );
+    }
+    return FutureBuilder<EqSettings>(
+      future: _loadEqSettings(trackId),
+      builder: (context, snapshot) {
+        return EqPanel(
+          key: ValueKey('eq-$trackId'),
+          trackId: trackId,
+          initialSettings: snapshot.data ?? EqSettings.flat,
+          onChanged: (settings) {
+            _applyEqSettings(settings, ref.read(editorProvider));
+          },
+        );
       },
     );
   }
@@ -1440,10 +1566,19 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
       final settingsJson = _eqSettingsToJson(settings);
 
       // Phase F.4: persist the EQ settings per-track so the mixer can
-      // apply them during playback. Use the selected track (or fall back
-      // to the first audio track if no clip is selected).
-      final trackId = state.selectedTrackId ?? 'default_audio_track';
+      // apply them during playback. Resolve the real track (selected
+      // track/clip, else first audio/video track) — a made-up id would
+      // be stored where the mixer never looks and EQ would do nothing.
+      final trackId = _resolveEqTrackId(state);
+      if (trackId == null) {
+        developer.log('EQ apply skipped: project has no tracks',
+            name: 'EqPanel');
+        return;
+      }
       await setTrackEqSettings(trackId: trackId, settings: settingsJson);
+      // Keep the reopen cache in sync with what was just saved.
+      _eqSettingsTrackId = trackId;
+      _eqSettingsFuture = Future.value(settings);
       developer.log(
         'EQ settings persisted for track $trackId: '
         '${settings.bands.where((b) => b.enabled).length} bands active',
@@ -1758,23 +1893,11 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
   }
 
   Widget _buildSpeedPanel(BuildContext context, EditorState state) {
-    // Find the selected clip to get clipId and duration
-    final project = ref.read(currentProjectProvider);
-    String? clipId;
-    var clipDurationMs = 5000; // default
-
-    if (state.selectedClipId != null && project != null) {
-      for (final track in project.tracks) {
-        for (final clip in track.clips) {
-          if (clip.id == state.selectedClipId) {
-            clipId = clip.id;
-            clipDurationMs = clip.durationMs;
-            break;
-          }
-        }
-        if (clipId != null) break;
-      }
-    }
+    // Selected clip, else the clip under the playhead (same auto-target
+    // rule as Effects) so the tool opens working instead of dead-ending.
+    final resolved = _resolveToolClip(state);
+    final clipId = resolved?.$1;
+    final clipDurationMs = resolved?.$2 ?? 5000;
 
     if (clipId == null) {
       return SingleChildScrollView(
@@ -1786,14 +1909,15 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
               const Icon(Icons.speed, size: 48, color: AppTheme.textDisabled),
               const SizedBox(height: 16),
               Text(
-                'Select a Clip',
+                'No Clip Under the Playhead',
                 style: context.textTheme.titleSmall?.copyWith(
                   color: AppTheme.textSecondary,
                 ),
               ),
               const SizedBox(height: 8),
               Text(
-                'Select a clip on the timeline\nto edit its speed curve',
+                'Move the playhead over a clip — its speed curve opens '
+                'here automatically.\nYou can also tap a clip on the timeline.',
                 style: context.textTheme.bodySmall,
                 textAlign: TextAlign.center,
               ),
@@ -1813,23 +1937,11 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
   }
 
   Widget _buildKeyframesPanel(BuildContext context, EditorState state) {
-    // Find the selected clip to get clipId and duration
-    final project = ref.read(currentProjectProvider);
-    String? clipId;
-    var clipDurationMs = 5000; // default
-
-    if (state.selectedClipId != null && project != null) {
-      for (final track in project.tracks) {
-        for (final clip in track.clips) {
-          if (clip.id == state.selectedClipId) {
-            clipId = clip.id;
-            clipDurationMs = clip.durationMs;
-            break;
-          }
-        }
-        if (clipId != null) break;
-      }
-    }
+    // Selected clip, else the clip under the playhead (same auto-target
+    // rule as Effects) so the tool opens working instead of dead-ending.
+    final resolved = _resolveToolClip(state);
+    final clipId = resolved?.$1;
+    final clipDurationMs = resolved?.$2 ?? 5000;
 
     if (clipId == null) {
       return SingleChildScrollView(
@@ -1845,14 +1957,15 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
               ),
               const SizedBox(height: 16),
               Text(
-                'Select a Clip',
+                'No Clip Under the Playhead',
                 style: context.textTheme.titleSmall?.copyWith(
                   color: AppTheme.textSecondary,
                 ),
               ),
               const SizedBox(height: 8),
               Text(
-                'Select a clip on the timeline\nto edit its keyframes',
+                'Move the playhead over a clip — its keyframes open here '
+                'automatically.\nYou can also tap a clip on the timeline.',
                 style: context.textTheme.bodySmall,
                 textAlign: TextAlign.center,
               ),
