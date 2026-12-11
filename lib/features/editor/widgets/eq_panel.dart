@@ -119,167 +119,171 @@ class _EqPanelState extends State<EqPanel> {
 
   @override
   Widget build(BuildContext context) {
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Row(
-          children: [
-            Text(
-              'Equalizer',
-              style: Theme.of(context).textTheme.titleMedium,
-            ),
-            const Spacer(),
-            // Bypass switch
-            Switch(
-              value: _settings.enabled,
-              onChanged: (v) => _update(_settings.copyWith(enabled: v)),
-            ),
-          ],
-        ),
-        const SizedBox(height: AppTheme.spacing4),
-        Text(
-          'Cut before boosting. Sweep the frequency to find the problem. '
-          'Narrow Q for surgical fixes.',
-          style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                color: AppTheme.textSecondary,
-              ),
-        ),
-        const SizedBox(height: AppTheme.spacing16),
-        // High-pass filter
-        _FilterRow(
-          label: 'High-pass',
-          frequency: _settings.highPassHz,
-          minHz: 20,
-          maxHz: 500,
-          unit: 'Hz',
-          onChanged: (v) => _update(_settings.copyWith(highPassHz: v)),
-        ),
-        const Divider(),
-        // 8 parametric bands
-        Text(
-          'Parametric Bands',
-          style: Theme.of(context).textTheme.bodyMedium,
-        ),
-        const SizedBox(height: AppTheme.spacing8),
-        ...List.generate(8, (i) {
-          final band = _settings.bands[i];
-          return _BandEditor(
-            bandIndex: i + 1,
-            band: band,
-            onChanged: (newBand) {
-              final newBands = List<EqBand>.from(_settings.bands);
-              newBands[i] = newBand;
-              _update(_settings.copyWith(bands: newBands));
-            },
-          );
-        }),
-        const Divider(),
-        // Low-pass filter
-        _FilterRow(
-          label: 'Low-pass',
-          frequency: _settings.lowPassHz,
-          minHz: 2000,
-          maxHz: 20000,
-          unit: 'Hz',
-          onChanged: (v) => _update(_settings.copyWith(lowPassHz: v)),
-        ),
-        const Divider(),
-        // Dynamics stage (applied after the EQ in the engine).
-        Row(
-          children: [
-            Text(
-              'Compressor',
-              style: Theme.of(context).textTheme.bodyMedium,
-            ),
-            const Spacer(),
-            Switch(
-              value: _settings.compressorEnabled,
-              onChanged: (v) =>
-                  _update(_settings.copyWith(compressorEnabled: v)),
-            ),
-          ],
-        ),
-        if (_settings.compressorEnabled) ...[
-          const SizedBox(height: AppTheme.spacing4),
+    // Scrollable: 8 bands + compressor exceed the phone dock height
+    // (device-verified 547px debug overflow; lower controls were clipped).
+    return SingleChildScrollView(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
           Row(
             children: [
               Text(
-                'Reduction',
-                style: Theme.of(context).textTheme.bodySmall,
+                'Equalizer',
+                style: Theme.of(context).textTheme.titleMedium,
               ),
               const Spacer(),
-              Text(
-                'measured',
-                style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                      color: AppTheme.textSecondary,
-                    ),
+              // Bypass switch
+              Switch(
+                value: _settings.enabled,
+                onChanged: (v) => _update(_settings.copyWith(enabled: v)),
               ),
             ],
           ),
           const SizedBox(height: AppTheme.spacing4),
-          _GainReductionReadout(reductionDb: _gainReductionDb),
-          const SizedBox(height: AppTheme.spacing12),
-          _CompressorSlider(
-            label: 'Threshold',
-            value: _settings.thresholdDb,
-            min: -60,
-            max: 0,
-            divisions: 60,
-            unit: 'dB',
-            onChanged: (v) => _update(_settings.copyWith(thresholdDb: v)),
+          Text(
+            'Cut before boosting. Sweep the frequency to find the problem. '
+            'Narrow Q for surgical fixes.',
+            style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                  color: AppTheme.textSecondary,
+                ),
           ),
-          _CompressorSlider(
-            label: 'Ratio',
-            value: _settings.ratio,
-            min: 1,
-            max: 20,
-            divisions: 19,
-            unit: ':1',
-            onChanged: (v) => _update(_settings.copyWith(ratio: v)),
+          const SizedBox(height: AppTheme.spacing16),
+          // High-pass filter
+          _FilterRow(
+            label: 'High-pass',
+            frequency: _settings.highPassHz,
+            minHz: 20,
+            maxHz: 500,
+            unit: 'Hz',
+            onChanged: (v) => _update(_settings.copyWith(highPassHz: v)),
           ),
-          _CompressorSlider(
-            label: 'Attack',
-            value: _settings.attackMs,
-            min: 0.1,
-            max: 100,
-            divisions: 100,
-            unit: 'ms',
-            onChanged: (v) => _update(_settings.copyWith(attackMs: v)),
+          const Divider(),
+          // 8 parametric bands
+          Text(
+            'Parametric Bands',
+            style: Theme.of(context).textTheme.bodyMedium,
           ),
-          _CompressorSlider(
-            label: 'Release',
-            value: _settings.releaseMs,
-            min: 10,
-            max: 1000,
-            divisions: 99,
-            unit: 'ms',
-            onChanged: (v) => _update(_settings.copyWith(releaseMs: v)),
+          const SizedBox(height: AppTheme.spacing8),
+          ...List.generate(8, (i) {
+            final band = _settings.bands[i];
+            return _BandEditor(
+              bandIndex: i + 1,
+              band: band,
+              onChanged: (newBand) {
+                final newBands = List<EqBand>.from(_settings.bands);
+                newBands[i] = newBand;
+                _update(_settings.copyWith(bands: newBands));
+              },
+            );
+          }),
+          const Divider(),
+          // Low-pass filter
+          _FilterRow(
+            label: 'Low-pass',
+            frequency: _settings.lowPassHz,
+            minHz: 2000,
+            maxHz: 20000,
+            unit: 'Hz',
+            onChanged: (v) => _update(_settings.copyWith(lowPassHz: v)),
           ),
-          _CompressorSlider(
-            label: 'Makeup',
-            value: _settings.makeupGainDb,
-            min: 0,
-            max: 24,
-            divisions: 24,
-            unit: 'dB',
-            onChanged: (v) => _update(_settings.copyWith(makeupGainDb: v)),
+          const Divider(),
+          // Dynamics stage (applied after the EQ in the engine).
+          Row(
+            children: [
+              Text(
+                'Compressor',
+                style: Theme.of(context).textTheme.bodyMedium,
+              ),
+              const Spacer(),
+              Switch(
+                value: _settings.compressorEnabled,
+                onChanged: (v) =>
+                    _update(_settings.copyWith(compressorEnabled: v)),
+              ),
+            ],
+          ),
+          if (_settings.compressorEnabled) ...[
+            const SizedBox(height: AppTheme.spacing4),
+            Row(
+              children: [
+                Text(
+                  'Reduction',
+                  style: Theme.of(context).textTheme.bodySmall,
+                ),
+                const Spacer(),
+                Text(
+                  'measured',
+                  style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                        color: AppTheme.textSecondary,
+                      ),
+                ),
+              ],
+            ),
+            const SizedBox(height: AppTheme.spacing4),
+            _GainReductionReadout(reductionDb: _gainReductionDb),
+            const SizedBox(height: AppTheme.spacing12),
+            _CompressorSlider(
+              label: 'Threshold',
+              value: _settings.thresholdDb,
+              min: -60,
+              max: 0,
+              divisions: 60,
+              unit: 'dB',
+              onChanged: (v) => _update(_settings.copyWith(thresholdDb: v)),
+            ),
+            _CompressorSlider(
+              label: 'Ratio',
+              value: _settings.ratio,
+              min: 1,
+              max: 20,
+              divisions: 19,
+              unit: ':1',
+              onChanged: (v) => _update(_settings.copyWith(ratio: v)),
+            ),
+            _CompressorSlider(
+              label: 'Attack',
+              value: _settings.attackMs,
+              min: 0.1,
+              max: 100,
+              divisions: 100,
+              unit: 'ms',
+              onChanged: (v) => _update(_settings.copyWith(attackMs: v)),
+            ),
+            _CompressorSlider(
+              label: 'Release',
+              value: _settings.releaseMs,
+              min: 10,
+              max: 1000,
+              divisions: 99,
+              unit: 'ms',
+              onChanged: (v) => _update(_settings.copyWith(releaseMs: v)),
+            ),
+            _CompressorSlider(
+              label: 'Makeup',
+              value: _settings.makeupGainDb,
+              min: 0,
+              max: 24,
+              divisions: 24,
+              unit: 'dB',
+              onChanged: (v) => _update(_settings.copyWith(makeupGainDb: v)),
+            ),
+          ],
+          const SizedBox(height: AppTheme.spacing16),
+          // Reset button
+          SizedBox(
+            width: double.infinity,
+            child: OutlinedButton.icon(
+              onPressed: () => _update(
+                EqSettings.flat.copyWith(
+                  enabled: _settings.enabled,
+                ),
+              ),
+              icon: const Icon(Icons.refresh),
+              label: const Text('Reset to flat'),
+            ),
           ),
         ],
-        const SizedBox(height: AppTheme.spacing16),
-        // Reset button
-        SizedBox(
-          width: double.infinity,
-          child: OutlinedButton.icon(
-            onPressed: () => _update(
-              EqSettings.flat.copyWith(
-                enabled: _settings.enabled,
-              ),
-            ),
-            icon: const Icon(Icons.refresh),
-            label: const Text('Reset to flat'),
-          ),
-        ),
-      ],
+      ),
     );
   }
 }

@@ -80,14 +80,20 @@ class _LutBrowserState extends State<LutBrowser> {
     try {
       // Stream-based pick: SAF/content-URI selections often have no plain
       // path, and the previous path-only read silently did nothing for them.
+      // FileType.any (not custom ['cube']): file_picker's Android side has
+      // no MIME mapping for 'cube' and throws "Unsupported filter" before
+      // the picker even opens (device-verified on S22). The .cube check
+      // below enforces the format instead.
       final result = await FilePicker.platform.pickFiles(
-        type: FileType.custom,
-        allowedExtensions: ['cube'],
+        type: FileType.any,
         withReadStream: true,
       );
       if (result == null || result.files.isEmpty) return;
 
       final file = result.files.single;
+      if (!file.name.toLowerCase().endsWith('.cube')) {
+        throw const FormatException('Please choose an Adobe .cube LUT file.');
+      }
       final String content;
       if (file.readStream != null) {
         final bytes = await file.readStream!
@@ -119,105 +125,109 @@ class _LutBrowserState extends State<LutBrowser> {
 
   @override
   Widget build(BuildContext context) {
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Text('LUT Browser', style: Theme.of(context).textTheme.titleMedium),
-        const SizedBox(height: AppTheme.spacing4),
-        Text(
-          'Technical LUT first (Log→Rec.709), then grade, then creative LUT last.',
-          style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                color: AppTheme.textSecondary,
-              ),
-        ),
-        const SizedBox(height: AppTheme.spacing16),
-        Row(
-          children: [
-            ElevatedButton.icon(
-              onPressed: _isLoading ? null : _importLut,
-              icon: _isLoading
-                  ? const SizedBox(
-                      width: 16,
-                      height: 16,
-                      child: CircularProgressIndicator(strokeWidth: 2),
-                    )
-                  : const Icon(Icons.file_upload_outlined),
-              label: const Text('Import .cube file'),
-            ),
-            const SizedBox(width: AppTheme.spacing8),
-            if (_loadedLutName != null)
-              Expanded(
-                child: Row(
-                  children: [
-                    Expanded(
-                      child: Text(
-                        'Loaded: $_loadedLutName',
-                        style: Theme.of(context).textTheme.bodySmall,
-                        overflow: TextOverflow.ellipsis,
-                      ),
-                    ),
-                    TextButton(
-                      onPressed: () {
-                        setState(() => _loadedLutName = null);
-                        widget.onClear?.call();
-                      },
-                      child: const Text('Remove'),
-                    ),
-                  ],
+    // Scrollable: content exceeds the phone dock height (device-verified
+    // 58px debug overflow; legal-range hint was clipped).
+    return SingleChildScrollView(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text('LUT Browser', style: Theme.of(context).textTheme.titleMedium),
+          const SizedBox(height: AppTheme.spacing4),
+          Text(
+            'Technical LUT first (Log→Rec.709), then grade, then creative LUT last.',
+            style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                  color: AppTheme.textSecondary,
                 ),
-              ),
-          ],
-        ),
-        const SizedBox(height: AppTheme.spacing16),
-        Text(
-          'Intensity',
-          style: Theme.of(context).textTheme.bodyMedium,
-        ),
-        Slider(
-          value: _intensity,
-          min: 0.0,
-          max: 1.0,
-          divisions: 100,
-          label: '${(_intensity * 100).round()}%',
-          onChanged: _loadedLutName == null
-              ? null
-              : (v) {
-                  _intensityTouched = true;
-                  setState(() => _intensity = v);
-                  widget.onIntensityChanged(v);
-                },
-        ),
-        const SizedBox(height: AppTheme.spacing8),
-        Text(
-          'Lower intensity = blend with original. 100% = full LUT.',
-          style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                color: AppTheme.textSecondary,
-              ),
-        ),
-        const SizedBox(height: AppTheme.spacing16),
-        // Safety reminder — the persona pins "legal range" verification after LUT
-        Container(
-          padding: const EdgeInsets.all(AppTheme.spacing8),
-          decoration: BoxDecoration(
-            color: Colors.amber.withValues(alpha: 0.1),
-            border: Border.all(color: Colors.amber.withValues(alpha: 0.5)),
-            borderRadius: BorderRadius.circular(8),
           ),
-          child: Row(
+          const SizedBox(height: AppTheme.spacing16),
+          Row(
             children: [
-              const Icon(Icons.warning_amber, color: Colors.amber, size: 20),
-              const SizedBox(width: AppTheme.spacing8),
-              Expanded(
-                child: Text(
-                  'Verify legal range after LUT in full/ultra mode. '
-                  'Open color scopes to check.',
-                  style: Theme.of(context).textTheme.bodySmall,
-                ),
+              ElevatedButton.icon(
+                onPressed: _isLoading ? null : _importLut,
+                icon: _isLoading
+                    ? const SizedBox(
+                        width: 16,
+                        height: 16,
+                        child: CircularProgressIndicator(strokeWidth: 2),
+                      )
+                    : const Icon(Icons.file_upload_outlined),
+                label: const Text('Import .cube file'),
               ),
+              const SizedBox(width: AppTheme.spacing8),
+              if (_loadedLutName != null)
+                Expanded(
+                  child: Row(
+                    children: [
+                      Expanded(
+                        child: Text(
+                          'Loaded: $_loadedLutName',
+                          style: Theme.of(context).textTheme.bodySmall,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                      ),
+                      TextButton(
+                        onPressed: () {
+                          setState(() => _loadedLutName = null);
+                          widget.onClear?.call();
+                        },
+                        child: const Text('Remove'),
+                      ),
+                    ],
+                  ),
+                ),
             ],
           ),
-        ),
-      ],
+          const SizedBox(height: AppTheme.spacing16),
+          Text(
+            'Intensity',
+            style: Theme.of(context).textTheme.bodyMedium,
+          ),
+          Slider(
+            value: _intensity,
+            min: 0.0,
+            max: 1.0,
+            divisions: 100,
+            label: '${(_intensity * 100).round()}%',
+            onChanged: _loadedLutName == null
+                ? null
+                : (v) {
+                    _intensityTouched = true;
+                    setState(() => _intensity = v);
+                    widget.onIntensityChanged(v);
+                  },
+          ),
+          const SizedBox(height: AppTheme.spacing8),
+          Text(
+            'Lower intensity = blend with original. 100% = full LUT.',
+            style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                  color: AppTheme.textSecondary,
+                ),
+          ),
+          const SizedBox(height: AppTheme.spacing16),
+          // Safety reminder — the persona pins "legal range" verification after LUT
+          Container(
+            padding: const EdgeInsets.all(AppTheme.spacing8),
+            decoration: BoxDecoration(
+              color: Colors.amber.withValues(alpha: 0.1),
+              border: Border.all(color: Colors.amber.withValues(alpha: 0.5)),
+              borderRadius: BorderRadius.circular(8),
+            ),
+            child: Row(
+              children: [
+                const Icon(Icons.warning_amber, color: Colors.amber, size: 20),
+                const SizedBox(width: AppTheme.spacing8),
+                Expanded(
+                  child: Text(
+                    'Verify legal range after LUT in full/ultra mode. '
+                    'Open color scopes to check.',
+                    style: Theme.of(context).textTheme.bodySmall,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
     );
   }
 }
