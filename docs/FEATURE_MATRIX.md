@@ -26,7 +26,8 @@ device was attached during the 6 December 2026 session.
 | --- | --- | --- |
 | Android content-URI import (video/audio/image) | ✅ | S22 walkthrough; `StorageIntegration.kt` |
 | Direct Android gallery multi-select + real media cards/thumbnails | 🟢 | Photo Picker remains the immediate gallery; `MediaAssetGrid` renders real decoded thumbnails/duration/resolution with bounded background generation. Current-build device walkthrough pending |
-| Background high-resolution preview proxies | 🟢 | Single native worker, stale-result rejection, preview-only adoption and reopen reuse; export forces originals. Rust proxy tests pass; device timing pending |
+| Background high-resolution preview proxies | 🟢 | Single native worker, stale-result rejection, preview-only adoption and reopen reuse; export forces originals. Pending-count badge over preview + Settings cache controls. Rust proxy tests pass; device timing pending |
+| Filmstrip thumbnails / duplicate reuse / missing-media relink / import progress | 🟢 | Tiles at real timestamps; sampled-hash duplicate reuse; relink by stable ID; per-file progress overlay. Host tests pass; device walkthrough pending |
 | Composed preview from Rust renderer | ✅ | S22 decoded preview/export parity on fixtures |
 | Split at playhead | ✅ | Native + S22 |
 | Trim start/end, ripple delete | ✅ | Mobile toolbar; native workflow tests |
@@ -84,7 +85,7 @@ device was attached during the 6 December 2026 session.
 | --- | --- | --- |
 | Brightness/looks/manual grading | ✅ | S22 graded fixture |
 | Distinctive effects (grain, halation, chromatic aberration, VHS, light leak, duotone, bleach bypass, tilt-shift, glitch, posterize) | 🟢 | 21 native filters + 8 new looks; deterministic pixel-change tests; device preview check pending |
-| Preview playback rate | 🟡 | 66 ms cap removed (16 ms tick + in-flight suppression); single AV clock and serialized transitions in source; ready proxies now feed preview while export uses originals. Repeat monotonic device measurement pending |
+| Preview playback rate | 🟡 | 66 ms cap removed (16 ms tick + in-flight suppression); single AV clock, serialized transitions, ready proxies feed preview while export uses originals; phone timeline auto-fits zoom with smooth 30%-anchor follow. ~1× measured on S22; repeat monotonic check with new APK pending |
 | Real scopes (waveform/vectorscope) | 🟢 | `engine/src/analysis/scopes.rs`, bridge `computeScopes`, wired in editor |
 | LUT import/apply | 🟡 | Native LUT path; device preview/export parity unqualified |
 | Per-clip color controls and recipes | 🟢 | Native effect recipe + tests |

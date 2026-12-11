@@ -5,6 +5,7 @@ import 'dart:math' as math;
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_svg/flutter_svg.dart';
+import 'package:path/path.dart' as p;
 
 import '../../../core/constants/app_constants.dart';
 import '../../../core/constants/app_icons.dart';
@@ -54,6 +55,12 @@ class _TimelinePanelState extends ConsumerState<TimelinePanel> {
   final Set<String> _soloedTrackIds = <String>{};
   final Set<String> _pendingSoloTrackIds = <String>{};
   double _gestureZoom = 1;
+
+  /// Phone timelines auto-fit once per mount/project. At the old default
+  /// zoom the viewport showed only ~3 seconds, so the playhead/timeline
+  /// raced past during playback and made precise editing difficult.
+  bool _didAutoFitZoom = false;
+  String? _autoFitProjectId;
   double get _headerWidth => widget.compact ? 64 : _kTrackHeaderWidth;
 
   void _seekAt(double dx, double pixelsPerMs, int duration) {
@@ -131,7 +138,13 @@ class _TimelinePanelState extends ConsumerState<TimelinePanel> {
       if (!widget.compact || !_horizontalScrollController.hasClients) return;
       final position = _horizontalScrollController.position;
       final x = time * pixelsPerMs;
-      if (x < position.pixels ||
+      if (ref.read(editorProvider).isPlaying) {
+        // Keep the playhead at a stable anchor and scroll continuously
+        // instead of repeatedly jump-centring it as it exits the viewport.
+        final target = (x - position.viewportDimension * 0.3)
+            .clamp(position.minScrollExtent, position.maxScrollExtent);
+        if ((target - position.pixels).abs() > 1) position.jumpTo(target);
+      } else if (x < position.pixels ||
           x > position.pixels + position.viewportDimension) {
         position.jumpTo(
           (x - position.viewportDimension / 2)
@@ -141,6 +154,28 @@ class _TimelinePanelState extends ConsumerState<TimelinePanel> {
     });
     final duration =
         editorState.durationMs > 0 ? editorState.durationMs : 30000;
+    if (widget.compact &&
+        !_didAutoFitZoom &&
+        duration > 0 &&
+        editorState.zoomLevel == AppConstants.defaultTimelineZoom) {
+      final projectId = project?.id;
+      if (_autoFitProjectId != projectId) {
+        _autoFitProjectId = projectId;
+        _didAutoFitZoom = true;
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (!mounted) return;
+          final usable = math.max(
+            1.0,
+            MediaQuery.sizeOf(context).width - _headerWidth,
+          );
+          final fitZoom =
+              usable / (duration * AppConstants.timelinePixelsPerMs);
+          if (fitZoom < AppConstants.defaultTimelineZoom) {
+            ref.read(editorProvider.notifier).setZoom(fitZoom);
+          }
+        });
+      }
+    }
     final totalWidth = duration * pixelsPerMs + (widget.compact ? 48 : 0);
     final tracksHeight = tracks.length * AppTheme.trackHeight;
 
@@ -771,6 +806,43 @@ class _DraggableClipWidgetState extends State<_DraggableClipWidget> {
   bool? _trimmingStart;
   bool _moving = false;
 
+  /// Real per-timestamp filmstrip tiles discovered next to the main
+  /// thumbnail (`<asset>_tile<i>.jpg`). Refreshed only when the asset or
+  /// thumbnail changes, never on playhead ticks.
+  List<String> _filmstripPaths = const [];
+  String? _filmstripKey;
+
+  @override
+  void initState() {
+    super.initState();
+    _refreshFilmstrip();
+  }
+
+  @override
+  void didUpdateWidget(covariant _DraggableClipWidget oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    _refreshFilmstrip();
+  }
+
+  void _refreshFilmstrip() {
+    final asset = widget.asset;
+    final thumb = asset?.thumbnailPath;
+    final key = asset == null || thumb == null ? null : '${asset.id}|$thumb';
+    if (key == _filmstripKey) return;
+    _filmstripKey = key;
+    if (asset == null || thumb == null || thumb.isEmpty) {
+      _filmstripPaths = const [];
+      return;
+    }
+    final dir = File(thumb).parent.path;
+    final safe = asset.id.replaceAll(RegExp(r'[^A-Za-z0-9_-]'), '_');
+    _filmstripPaths = [
+      for (var i = 0; i < 8; i++)
+        if (File(p.join(dir, '${safe}_tile$i.jpg')).existsSync())
+          p.join(dir, '${safe}_tile$i.jpg'),
+    ];
+  }
+
   void _reset() => setState(() {
         _offset = 0;
         _moving = false;
@@ -848,6 +920,30 @@ class _DraggableClipWidgetState extends State<_DraggableClipWidget> {
             child: Stack(
               children: [
                 if (widget.trackType == TrackType.video &&
+                    _filmstripPaths.isNotEmpty &&
+                    width > 90)
+                  Positioned.fill(
+                    child: ClipRRect(
+                      borderRadius: BorderRadius.circular(5),
+                      child: Row(
+                        children: [
+                          for (final tile in _filmstripPaths)
+                            Expanded(
+                              child: Image.file(
+                                File(tile),
+                                fit: BoxFit.cover,
+                                cacheHeight: 120,
+                                cacheWidth: 240,
+                                errorBuilder: (_, __, ___) =>
+                                    const SizedBox.shrink(),
+                              ),
+                            ),
+                        ],
+                      ),
+                    ),
+                  ),
+                if (widget.trackType == TrackType.video &&
+                    _filmstripPaths.isEmpty &&
                     thumbnail != null &&
                     thumbnail.isNotEmpty &&
                     width > 36)

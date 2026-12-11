@@ -146,6 +146,35 @@ void main() {
     expect(await media.exists() ? await media.list().length : 0, 0);
   });
 
+  test('publishes filmstrip tiles beside the main thumbnail', () async {
+    final tile = await service.writeFilmstripTile(
+      assetId: 'clip-1',
+      index: 2,
+      jpegBytes: const [255, 216, 255, 217],
+    );
+
+    expect(tile.path, endsWith('clip-1_tile2.jpg'));
+    expect(await tile.readAsBytes(), [255, 216, 255, 217]);
+  });
+
+  test('sampled fingerprint matches identical content only', () async {
+    final a = File('${sourceDirectory.path}/a.mp4');
+    final b = File('${sourceDirectory.path}/b.mp4');
+    final c = File('${sourceDirectory.path}/c.mp4');
+    await a.writeAsBytes(List<int>.generate(4096, (i) => i % 251));
+    await b.writeAsBytes(List<int>.generate(4096, (i) => i % 251));
+    await c.writeAsBytes(List<int>.generate(4096, (i) => (i + 1) % 251));
+
+    expect(
+      await MediaLibraryService.sampledFingerprint(a.path),
+      await MediaLibraryService.sampledFingerprint(b.path),
+    );
+    expect(
+      await MediaLibraryService.sampledFingerprint(a.path),
+      isNot(await MediaLibraryService.sampledFingerprint(c.path)),
+    );
+  });
+
   test('a provider stream failure leaves no partial or published asset',
       () async {
     Stream<List<int>> failingStream() async* {

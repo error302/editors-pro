@@ -9,14 +9,14 @@
 | Check | Result |
 | --- | --- |
 | Focused Flutter import/timeline/provider/avatar-sync/preview tests | 71 passed after this slice |
-| Full Flutter suite | 508 passed, 17 failed |
-| Full Flutter baseline comparison | The same 17 tests fail on a clean detached worktree at `0683246d` (adaptive workspace, mobile inspector, text overlay, PhotoLab layout, contextual dock screenshot); these are pre-existing, not introduced by this slice |
+| Full Flutter suite | 528 passed, 0 failed |
+| Full Flutter baseline comparison | The 17 failures present at `0683246d` were fixed in this session (SharedPreferences overrides, timeline retention in side-by-side/portrait layouts, stuck preview spinner, dock label/finder updates) |
 | Rust library tests | 1041 passed, 0 failed (`cargo test --lib --no-default-features -- --test-threads=1`) |
 | Rust proxy tests | 21 passed, including 4 new async proxy tests |
 | Flutter analyzer (changed files) | 0 errors, 0 warnings; informational lints remain in older files |
 | Android native builds | arm64-v8a and x86_64 release libraries rebuilt with the LGPL FFmpeg profile |
-| Debug APK | `build/app/outputs/flutter-apk/app-debug.apk`, 171,128,863 bytes, SHA-256 `AF61ECC0FB128BDD6838D687E775C483A95AE08C6916FC92FC84778171E719C7` |
-| Device | No Android device/emulator was reachable (`adb devices` empty; previous wireless endpoint refused connection), so picker/import/playback device evidence remains pending |
+| Debug APK | `build/app/outputs/flutter-apk/app-debug.apk`, 188,678,455 bytes, SHA-256 `192A31104C2B37B6167C570709E7BA2BE3611165AA55919298FDC68699AC3A29` |
+| Device | Partial evidence on SM-S901U (Android 15) at `192.168.0.137:41865`: one gallery clip imported (`VID_20261210_062653_695.mp4`, 60s), timeline thumbnail rendered, playback measured ~1× (17.03s → 20.26s over ~3.2s), paused cleanly. Multi-clip/>1080p import, proxy-ready confirmation and export-from-original remain pending because the phone returned to active personal use (WhatsApp) mid-walkthrough and interactive taps stopped |
 
 ## Confirmed root causes addressed
 
@@ -49,16 +49,20 @@
 | Direct Android gallery for New video/Add media | `ImagePicker.pickMultipleMedia` | Native picker returns app-accessible copies for durable import | Selected files are copied into app storage | Existing import workflow tests | Pending on current build | Host-verified |
 | Post-import media cards | Editor Media tab → `MediaAssetGrid` | Real image files or decoded video JPEG thumbnails | Thumbnail path persisted in Drift/app model | New grid and thumbnail-service widget/unit tests | Pending | Host-verified |
 | Background high-res proxy | Native import queue → single worker → `ProxyManager` | Preview uses proxy when ready; export always uses original | Completed proxy files reused after reopen | 4 new Rust async proxy tests | Pending | Host-verified |
-| Playback clock | Editor provider + AV sync coordinator | One wall-clock origin when engine is ready; serialized start/stop/seek; rate-limited drift correction | N/A | Existing provider/AV-sync/preview tests | Pending repeat measurement | Host-verified |
+| Playback clock | Editor provider + AV sync coordinator | One wall-clock origin when engine is ready; serialized start/stop/seek; rate-limited drift correction | N/A | Existing provider/AV-sync/preview tests | ~1× measured on S22 (see above) | Host-verified |
+| Proxy status + cache controls | Preview overlay badge + Settings → Proxies & Cache | Native pending count polled only while >0; export unaffected | Cache size/count from engine | Proxy/provider/settings tests | Pending | Host-verified |
+| Timeline filmstrip | Thumbnail worker tiles at real clip timestamps | Tiles decoded via native preview path, shown across clip width | `<asset>_tile<i>.jpg` beside thumbnail | Service + timeline tests | Pending | Host-verified |
+| Duplicate reuse / relink / import progress | Import loop + Media tab | Sampled SHA-256 duplicate check before engine import; missing files relink by stable asset ID; per-file progress overlay | DB upsert + engine restore by ID | Import workflow duplicate test | Pending | Host-verified |
+| Export hot path | `export_video_internal` | No frame-cache clone/store during export; no same-size resize clone; hoisted resize column math | N/A | Full Rust suite | Pending (needs export run) | Host-verified |
+| Phone timeline zoom | Compact timeline auto-fit + smooth follow | Fit-to-width on project load; playhead anchored at 30% while playing | Zoom state only | Timeline/provider tests | Pending re-check with new APK | Host-verified |
 
 ## Remaining blockers and next exact task
 
-1. Connect the S22 or another Android device and walk through: New video → Android gallery → multi-select → Media tab thumbnails → Add media → playback for at least 30 seconds. Record monotonic playhead samples and confirm no self-stop/backward jump.
-2. Import a >1080p clip and record import return time, proxy-ready time, preview frame behaviour before/after proxy adoption, then export and verify the output was decoded from the original (not the proxy) by resolution/quality evidence.
-3. Address the 17 pre-existing Flutter failures separately; do not hide them behind this ingest milestone.
-4. Continue the directive's E1/E2 work only after the device ingest/playback gate above is recorded.
+1. With the S22 idle (not in personal use), finish the walkthrough: multi-select gallery import including a >1080p clip → Media tab thumbnails → 30s monotonic playback with the new fit zoom → proxy-ready badge/cache → short export verified against originals (resolution/codec probe).
+2. Profile a real export on the S22 (realtime factor, thermal) before/after the hot-path changes; the structural wins above are host-verified only.
+3. Continue the directive's E1/E2 work (PhotoLab curves/HSL vertical slice with native parity tests) as its own milestone.
 
 ## Notes on scope
 
-- The exact root-level `EDITORS_PRO_MASTER_PLAN.md` named by the owner was not present; the repository's `docs/MASTER_PLAN.md` was read and used. The supplied engineering directive was untracked at baseline and is left untouched unless the owner asks to commit it.
-- No custom replacement gallery was built. Android's Photo Picker already provides the immediate modern gallery shown in the videographer's reference; duplicating it would add permission and maintenance risk without improving ingest.
+- The exact root-level `EDITORS_PRO_MASTER_PLAN.md` named by the owner was not present; the repository's `docs/MASTER_PLAN.md` was read and used. The supplied engineering directive was committed with the ingest slice (`bd4de888`).
+- No custom replacement gallery was built. On the S22 the system picker surfaces as DocumentsUI/Downloads with Videos/Images/Audio tabs; the post-import Media tab is now the modern card grid. A future milestone may explicitly request the Android Photo Picker intent if the owner still sees DocumentsUI on their device.

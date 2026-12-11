@@ -180,10 +180,12 @@ void main() {
     await tester.pumpAndSettle();
     editor.seekTo(0);
     await tester.pumpAndSettle();
-    expect(requests, [0, 0, 500]);
+    // Empty frames are placeholders and are intentionally not cached, so
+    // returning to 0s re-requests it; a render-revision change must too.
+    expect(requests, [0, 0, 500, 0]);
     editor.notifyRenderChanged();
     await tester.pumpAndSettle();
-    expect(requests, [0, 0, 500, 0]);
+    expect(requests, [0, 0, 500, 0, 0]);
   });
 
   testWidgets(

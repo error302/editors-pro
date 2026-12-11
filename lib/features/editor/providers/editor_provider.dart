@@ -227,7 +227,8 @@ class EditorNotifier extends StateNotifier<EditorState> {
   }
 
   /// Whether the engine is available for use.
-  bool get _engineReady => _injectedApi != null || EngineService.instance.isInitialized;
+  bool get _engineReady =>
+      _injectedApi != null || EngineService.instance.isInitialized;
 
   /// Initialize the editor state from the engine.
   Future<void> initialize() async {
@@ -329,9 +330,10 @@ class EditorNotifier extends StateNotifier<EditorState> {
 
   // ─── Zoom ────────────────────────────────────────────────────────
 
-  /// Set zoom level
+  /// Set zoom level. The minimum is low enough for a whole 10-minute project
+  /// to fit a phone viewport; the old 0.1 floor forced ~100px/s at zoom 1.0.
   void setZoom(double zoom) {
-    state = state.copyWith(zoomLevel: zoom.clamp(0.1, 10.0));
+    state = state.copyWith(zoomLevel: zoom.clamp(0.005, 10.0));
   }
 
   /// Zoom in
@@ -463,7 +465,8 @@ class EditorNotifier extends StateNotifier<EditorState> {
 
   ({TrackModel track, ClipModel clip})? _editableClip(String? clipId) {
     if (!_engineReady) {
-      state = state.copyWith(lastError: 'The editing engine is not ready. Reopen the project.');
+      state = state.copyWith(
+          lastError: 'The editing engine is not ready. Reopen the project.');
       return null;
     }
     // Every caller of this helper is a timeline mutation. Stop playback first
@@ -476,7 +479,8 @@ class EditorNotifier extends StateNotifier<EditorState> {
       for (final clip in track.clips) {
         if (clip.id != clipId) continue;
         if (track.locked || clip.locked) {
-          state = state.copyWith(lastError: 'Clip or track is locked. Unlock it before editing.');
+          state = state.copyWith(
+              lastError: 'Clip or track is locked. Unlock it before editing.');
           return null;
         }
         return (track: track, clip: clip);
@@ -486,10 +490,14 @@ class EditorNotifier extends StateNotifier<EditorState> {
     return null;
   }
 
-  Future<void> _finishClipEdit({String? selectedClipId, bool clearSelection = false}) async {
-    state = state.copyWith(clearError: true,
-      selectedClipId: clearSelection ? null : selectedClipId ?? state.selectedClipId,
-      selectedTrackId: null, showInspector: !clearSelection);
+  Future<void> _finishClipEdit(
+      {String? selectedClipId, bool clearSelection = false}) async {
+    state = state.copyWith(
+        clearError: true,
+        selectedClipId:
+            clearSelection ? null : selectedClipId ?? state.selectedClipId,
+        selectedTrackId: null,
+        showInspector: !clearSelection);
     await _syncDurationFromEngine();
     _refreshEngineState();
     await _ref.read(projectProvider.notifier).syncFromEngine();
@@ -515,9 +523,10 @@ class EditorNotifier extends StateNotifier<EditorState> {
               clip.id,
     ];
     if (candidates.length != 1) {
-      state = state.copyWith(lastError: candidates.isEmpty
-          ? 'Move the playhead inside a video clip to split.'
-          : 'Select the video layer you want to split.');
+      state = state.copyWith(
+          lastError: candidates.isEmpty
+              ? 'Move the playhead inside a video clip to split.'
+              : 'Select the video layer you want to split.');
       return false;
     }
     return _splitClipAt(candidates.single, time);
@@ -528,11 +537,13 @@ class EditorNotifier extends StateNotifier<EditorState> {
     if (selected == null) return false;
     final clip = selected.clip;
     if (timeMs <= clip.startMs || timeMs >= clip.startMs + clip.durationMs) {
-      state = state.copyWith(lastError: 'Move the playhead inside the selected clip to split.');
+      state = state.copyWith(
+          lastError: 'Move the playhead inside the selected clip to split.');
       return false;
     }
     try {
-      final (_, right) = await _api.splitClip(clipId: clip.id, timeMs: BigInt.from(timeMs));
+      final (_, right) =
+          await _api.splitClip(clipId: clip.id, timeMs: BigInt.from(timeMs));
       await _finishClipEdit(selectedClipId: right.id);
       return true;
     } catch (e) {
@@ -541,20 +552,28 @@ class EditorNotifier extends StateNotifier<EditorState> {
     }
   }
 
-  Future<bool> _editClip(String operation, {String? clipId, int? timeMs}) async {
+  Future<bool> _editClip(String operation,
+      {String? clipId, int? timeMs}) async {
     final selected = _editableClip(clipId ?? state.selectedClipId);
     if (selected == null) return false;
     final clip = selected.clip;
-    final isTrim = const {'trim_in', 'trim_out', 'ripple_trim_out'}.contains(operation);
+    final isTrim =
+        const {'trim_in', 'trim_out', 'ripple_trim_out'}.contains(operation);
     final at = timeMs ?? state.currentTimeMs;
-    if (isTrim && (at <= clip.startMs || at >= clip.startMs + clip.durationMs)) {
-      state = state.copyWith(lastError: 'Move the playhead inside the selected clip to trim.');
+    if (isTrim &&
+        (at <= clip.startMs || at >= clip.startMs + clip.durationMs)) {
+      state = state.copyWith(
+          lastError: 'Move the playhead inside the selected clip to trim.');
       return false;
     }
     try {
-      final result = await _api.editClip(clipId: clip.id, operation: operation,
+      final result = await _api.editClip(
+          clipId: clip.id,
+          operation: operation,
           timeMs: isTrim ? BigInt.from(at) : null);
-      await _finishClipEdit(selectedClipId: result?.id, clearSelection: operation == 'ripple_delete');
+      await _finishClipEdit(
+          selectedClipId: result?.id,
+          clearSelection: operation == 'ripple_delete');
       if (result != null && operation == 'duplicate') seekTo(result.startMs);
       if (isTrim && timeMs != null) seekTo(at);
       return true;
@@ -572,7 +591,8 @@ class EditorNotifier extends StateNotifier<EditorState> {
     required bool beats,
   }) async {
     if (!_engineReady) throw StateError('Editing engine is not ready');
-    final result = await _api.analyzeClipAudio(clipId: target.clipId, beats: beats);
+    final result =
+        await _api.analyzeClipAudio(clipId: target.clipId, beats: beats);
     if (result.keep == null && result.cutsMs.isEmpty) return null;
     return SmartEditPlan.fromAudioAnalysis(
       target: target,
@@ -583,10 +603,13 @@ class EditorNotifier extends StateNotifier<EditorState> {
   }
 
   Future<bool> applySmartEdit(SmartEditPlan plan) async {
-    if (_smartEditApplying || state.isImporting || state.isExporting) return false;
-    final current = smartEditTarget(_ref.read(currentProjectProvider), state.selectedClipId);
+    if (_smartEditApplying || state.isImporting || state.isExporting)
+      return false;
+    final current = smartEditTarget(
+        _ref.read(currentProjectProvider), state.selectedClipId);
     if (!plan.matches(current, state.renderRevision)) {
-      state = state.copyWith(lastError: 'The clip or timeline changed. Review a new plan.');
+      state = state.copyWith(
+          lastError: 'The clip or timeline changed. Review a new plan.');
       return false;
     }
     _smartEditApplying = true;
@@ -617,23 +640,35 @@ class EditorNotifier extends StateNotifier<EditorState> {
       final api = _api;
       final nativeProject = await api.getProjectInfo();
       final project = _ref.read(projectProvider);
-      final current = smartEditTarget(project.currentProject, state.selectedClipId);
-      if (nativeProject == null || project.isLoading || state.isImporting || state.isExporting
-          || !plan.matches(current, state.renderRevision)) {
-        state = state.copyWith(lastError: 'The clip or timeline changed. Review a new plan.');
+      final current =
+          smartEditTarget(project.currentProject, state.selectedClipId);
+      if (nativeProject == null ||
+          project.isLoading ||
+          state.isImporting ||
+          state.isExporting ||
+          !plan.matches(current, state.renderRevision)) {
+        state = state.copyWith(
+            lastError: 'The clip or timeline changed. Review a new plan.');
         return false;
       }
       final clips = await api.splitClipBatch(
-        projectId: nativeProject.id, trackId: target.trackId,
-        clipId: target.clipId, assetId: target.assetId,
-        startMs: target.startMs, durationMs: target.durationMs,
-        trimStartMs: target.sourceInMs, trimEndMs: target.sourceOutMs,
-        speed: target.speed, timesMs: plan.timesMs, keep: plan.keep,
+        projectId: nativeProject.id,
+        trackId: target.trackId,
+        clipId: target.clipId,
+        assetId: target.assetId,
+        startMs: target.startMs,
+        durationMs: target.durationMs,
+        trimStartMs: target.sourceInMs,
+        trimEndMs: target.sourceOutMs,
+        speed: target.speed,
+        timesMs: plan.timesMs,
+        keep: plan.keep,
       );
       if (clips.length != plan.timesMs.length + 1) {
         throw StateError('Unexpected number of resulting clips');
       }
-      await _finishClipEdit(selectedClipId: clips[plan.keep == null ? 1 : 0].id);
+      await _finishClipEdit(
+          selectedClipId: clips[plan.keep == null ? 1 : 0].id);
       seekTo(plan.timeMs);
       return true;
     } catch (error) {
@@ -646,18 +681,25 @@ class EditorNotifier extends StateNotifier<EditorState> {
   Future<void> rippleDeleteSelected() => _editClip('ripple_delete');
   Future<void> trimSelectedInAtPlayhead() => _editClip('trim_in');
   Future<void> trimSelectedOutAtPlayhead() => _editClip('trim_out');
-  Future<void> rippleTrimSelectedOutAtPlayhead() => _editClip('ripple_trim_out');
+  Future<void> rippleTrimSelectedOutAtPlayhead() =>
+      _editClip('ripple_trim_out');
 
   Future<bool> rollSelectedCutAtPlayhead() async {
     if (!_engineReady || state.isImporting || state.isExporting) return false;
-    final target = rollCutTarget(_ref.read(currentProjectProvider), state.selectedClipId, state.currentTimeMs);
+    final target = rollCutTarget(_ref.read(currentProjectProvider),
+        state.selectedClipId, state.currentTimeMs);
     if (target == null) {
-      state = state.copyWith(lastError: 'Select the left clip and move the playhead inside the adjoining pair.');
+      state = state.copyWith(
+          lastError:
+              'Select the left clip and move the playhead inside the adjoining pair.');
       return false;
     }
     try {
-      await _api.rollCut(leftId: target.leftId, rightId: target.rightId,
-          expectedCutMs: target.cutMs, newCutMs: state.currentTimeMs);
+      await _api.rollCut(
+          leftId: target.leftId,
+          rightId: target.rightId,
+          expectedCutMs: target.cutMs,
+          newCutMs: state.currentTimeMs);
       await _finishClipEdit(selectedClipId: target.leftId);
       return true;
     } catch (error) {
@@ -669,15 +711,21 @@ class EditorNotifier extends StateNotifier<EditorState> {
   Future<bool> slideSelectedClipToPlayhead() async {
     if (!_engineReady || state.isImporting || state.isExporting) return false;
     final at = state.currentTimeMs;
-    final target = slideClipTarget(_ref.read(currentProjectProvider), state.selectedClipId, at);
+    final target = slideClipTarget(
+        _ref.read(currentProjectProvider), state.selectedClipId, at);
     if (target == null) {
-      state = state.copyWith(lastError: 'Choose a clip between two adjoining clips and move its start to the playhead.');
+      state = state.copyWith(
+          lastError:
+              'Choose a clip between two adjoining clips and move its start to the playhead.');
       return false;
     }
     try {
       await _api.slideClip(
-        leftId: target.leftId, clipId: target.clip.id, rightId: target.rightId,
-        expectedStartMs: target.clip.startMs, expectedDurationMs: target.clip.durationMs,
+        leftId: target.leftId,
+        clipId: target.clip.id,
+        rightId: target.rightId,
+        expectedStartMs: target.clip.startMs,
+        expectedDurationMs: target.clip.durationMs,
         newStartMs: at,
       );
       await _finishClipEdit(selectedClipId: target.clip.id);
@@ -693,7 +741,9 @@ class EditorNotifier extends StateNotifier<EditorState> {
     double? volume,
     bool? muted,
   }) async {
-    if (state.isExporting || state.isImporting || _editableClip(clipId) == null) {
+    if (state.isExporting ||
+        state.isImporting ||
+        _editableClip(clipId) == null) {
       return;
     }
     try {
@@ -712,7 +762,8 @@ class EditorNotifier extends StateNotifier<EditorState> {
       _focusSelectedVisualClip();
       return true;
     } catch (error) {
-      state = state.copyWith(lastError: 'Could not replace clip source: $error');
+      state =
+          state.copyWith(lastError: 'Could not replace clip source: $error');
       return false;
     }
   }
@@ -735,11 +786,15 @@ class EditorNotifier extends StateNotifier<EditorState> {
     required int timeMs,
     required bool trimStart,
   }) =>
-      _editClip(trimStart ? 'trim_in' : 'trim_out', clipId: clipId, timeMs: timeMs);
+      _editClip(trimStart ? 'trim_in' : 'trim_out',
+          clipId: clipId, timeMs: timeMs);
 
   /// Delete the currently selected clip via the Rust engine.
   Future<void> deleteSelected() async {
-    if (!_engineReady || _deletingClip || state.isImporting || state.isExporting) {
+    if (!_engineReady ||
+        _deletingClip ||
+        state.isImporting ||
+        state.isExporting) {
       return;
     }
     final clipId = state.selectedClipId;
@@ -1069,8 +1124,8 @@ class EditorNotifier extends StateNotifier<EditorState> {
   Future<bool> removeEffect(String effectId) async {
     if (!_engineReady || state.selectedClipId == null) return false;
     try {
-      await _api
-          .removeEffect(clipId: state.selectedClipId!, effectId: effectId);
+      await _api.removeEffect(
+          clipId: state.selectedClipId!, effectId: effectId);
       await _effectsChanged();
       return true;
     } catch (e) {
@@ -1099,8 +1154,8 @@ class EditorNotifier extends StateNotifier<EditorState> {
   Future<bool> toggleEffect(String effectId) async {
     if (!_engineReady || state.selectedClipId == null) return false;
     try {
-      await _api
-          .toggleEffect(clipId: state.selectedClipId!, effectId: effectId);
+      await _api.toggleEffect(
+          clipId: state.selectedClipId!, effectId: effectId);
       await _effectsChanged();
       return true;
     } catch (e) {
@@ -1154,7 +1209,8 @@ class EditorNotifier extends StateNotifier<EditorState> {
     for (final track in project?.tracks ?? <TrackModel>[]) {
       for (final clip in track.clips) {
         if (clip.id != state.selectedClipId) continue;
-        if (state.currentTimeMs < clip.startMs || state.currentTimeMs >= clip.startMs + clip.durationMs) {
+        if (state.currentTimeMs < clip.startMs ||
+            state.currentTimeMs >= clip.startMs + clip.durationMs) {
           if (state.isPlaying) _stopPlayback();
           seekTo(clip.startMs);
         }
@@ -1165,9 +1221,11 @@ class EditorNotifier extends StateNotifier<EditorState> {
 
   Future<bool> applyUserLook(String recipeJson) async {
     final selected = _editableClip(state.selectedClipId);
-    if (selected == null || selected.track.trackType != TrackType.video) return false;
+    if (selected == null || selected.track.trackType != TrackType.video)
+      return false;
     try {
-      await _api.applyEffectRecipe(clipId: selected.clip.id, recipeJson: recipeJson);
+      await _api.applyEffectRecipe(
+          clipId: selected.clip.id, recipeJson: recipeJson);
       _focusSelectedVisualClip();
       await _effectsChanged();
       return true;
@@ -1549,8 +1607,8 @@ class EditorNotifier extends StateNotifier<EditorState> {
         final points =
             await _api.getKeyframes(clipId: clipId, property: entry.key);
         final sampleTime = points.length == 1 ? points.single.timeMs : timeMs;
-        final existing = points.where((point) => point.timeMs == sampleTime)
-            .firstOrNull;
+        final existing =
+            points.where((point) => point.timeMs == sampleTime).firstOrNull;
         if (existing != null) {
           await _api.updateKeyframe(
             clipId: clipId,
@@ -1779,7 +1837,8 @@ final editorProvider =
     ProjectModel? project, String? selected, int playheadMs) {
   for (final track in project?.tracks ?? const <TrackModel>[]) {
     if (track.locked ||
-        (track.trackType != TrackType.video && track.trackType != TrackType.audio)) {
+        (track.trackType != TrackType.video &&
+            track.trackType != TrackType.audio)) {
       continue;
     }
     final left = track.clips.where((clip) => clip.id == selected).firstOrNull;
@@ -1792,7 +1851,8 @@ final editorProvider =
         .toList();
     if (touching.length != 1) return null;
     final right = touching.single;
-    if (right.locked || playheadMs >= right.startMs + right.durationMs) return null;
+    if (right.locked || playheadMs >= right.startMs + right.durationMs)
+      return null;
     return (leftId: left.id, rightId: right.id, cutMs: cut);
   }
   return null;
@@ -1802,21 +1862,31 @@ final editorProvider =
     ProjectModel? project, String? selected, int playheadMs) {
   for (final track in project?.tracks ?? const <TrackModel>[]) {
     if (track.locked ||
-        (track.trackType != TrackType.video && track.trackType != TrackType.audio)) {
+        (track.trackType != TrackType.video &&
+            track.trackType != TrackType.audio)) {
       continue;
     }
     final clip = track.clips.where((clip) => clip.id == selected).firstOrNull;
     if (clip == null || clip.locked || playheadMs == clip.startMs) continue;
     final end = clip.startMs + clip.durationMs;
-    final before = track.clips.where((item) => item.id != clip.id &&
-        item.startMs + item.durationMs == clip.startMs).take(2).toList();
-    final after = track.clips.where((item) => item.id != clip.id &&
-        item.startMs == end).take(2).toList();
+    final before = track.clips
+        .where((item) =>
+            item.id != clip.id &&
+            item.startMs + item.durationMs == clip.startMs)
+        .take(2)
+        .toList();
+    final after = track.clips
+        .where((item) => item.id != clip.id && item.startMs == end)
+        .take(2)
+        .toList();
     if (before.length != 1 || after.length != 1) return null;
     final left = before.single;
     final right = after.single;
-    if (left.locked || right.locked || playheadMs <= left.startMs ||
-        playheadMs + clip.durationMs >= right.startMs + right.durationMs) return null;
+    if (left.locked ||
+        right.locked ||
+        playheadMs <= left.startMs ||
+        playheadMs + clip.durationMs >= right.startMs + right.durationMs)
+      return null;
     return (leftId: left.id, clip: clip, rightId: right.id);
   }
   return null;

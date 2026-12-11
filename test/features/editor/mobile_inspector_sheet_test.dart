@@ -10,18 +10,35 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 const _project = ProjectModel(
-  id: 'phone', name: 'Phone inspector', createdAt: 0, updatedAt: 0,
-  width: 1920, height: 1080, fps: 30,
-  tracks: [TrackModel(id: 'titles', name: 'Titles', trackType: TrackType.text, clips: [
-    ClipModel(id: 'title', assetId: '__text__', startMs: 0, durationMs: 1000,
-      properties: {'text_type': 'text_overlay', 'content': 'Phone title persisted',
-        'font_family': 'Inter-Bold', 'font_size': 64.0, 'color_hex': '#FF0000'},
-    ),
-  ])],
+  id: 'phone',
+  name: 'Phone inspector',
+  createdAt: 0,
+  updatedAt: 0,
+  width: 1920,
+  height: 1080,
+  fps: 30,
+  tracks: [
+    TrackModel(id: 'titles', name: 'Titles', trackType: TrackType.text, clips: [
+      ClipModel(
+        id: 'title',
+        assetId: '__text__',
+        startMs: 0,
+        durationMs: 1000,
+        properties: {
+          'text_type': 'text_overlay',
+          'content': 'Phone title persisted',
+          'font_family': 'Inter-Bold',
+          'font_size': 64.0,
+          'color_hex': '#FF0000'
+        },
+      ),
+    ])
+  ],
 );
 
 void main() {
-  testWidgets('audio inspector reads saved ducking and refreshes after a toggle',
+  testWidgets(
+      'audio inspector reads saved ducking and refreshes after a toggle',
       (tester) async {
     final project = _project.copyWith(tracks: [
       const TrackModel(id: 'voice', name: 'Voice', trackType: TrackType.audio),
@@ -31,9 +48,9 @@ void main() {
       overrides: [
         currentProjectProvider.overrideWithValue(project),
         editorProvider.overrideWith((ref) => editor = _Editor(
-          ref,
-          const EditorState(selectedTrackId: 'voice', showInspector: true),
-        )),
+              ref,
+              const EditorState(selectedTrackId: 'voice', showInspector: true),
+            )),
       ],
       child: const MaterialApp(home: Scaffold(body: InspectorPanel())),
     ));
@@ -68,17 +85,27 @@ void main() {
     final project = _project.copyWith(
       mediaAssets: const [
         MediaAssetModel(
-          id: 'piano', filePath: 'piano.wav', fileName: 'Piano.wav',
+          id: 'piano',
+          filePath: 'piano.wav',
+          fileName: 'Piano.wav',
           mediaType: MediaType.audio,
         ),
       ],
       tracks: const [
-        TrackModel(id: 'audio', name: 'Music', trackType: TrackType.audio, clips: [
-          ClipModel(
-            id: 'music', assetId: 'piano', startMs: 0, durationMs: 1000,
-            volume: 0.6, muted: true,
-          ),
-        ]),
+        TrackModel(
+            id: 'audio',
+            name: 'Music',
+            trackType: TrackType.audio,
+            clips: [
+              ClipModel(
+                id: 'music',
+                assetId: 'piano',
+                startMs: 0,
+                durationMs: 1000,
+                volume: 0.6,
+                muted: true,
+              ),
+            ]),
       ],
     );
     late _Editor editor;
@@ -86,21 +113,28 @@ void main() {
       overrides: [
         currentProjectProvider.overrideWithValue(project),
         editorProvider.overrideWith((ref) => editor = _Editor(
-          ref,
-          const EditorState(selectedClipId: 'music', showInspector: true),
-        )),
+              ref,
+              const EditorState(selectedClipId: 'music', showInspector: true),
+            )),
       ],
       child: const MaterialApp(home: Scaffold(body: InspectorPanel())),
     ));
     await tester.pumpAndSettle();
     final label = find.text('Mute clip audio');
-    final scrollable = find.descendant(
-      of: find.byType(InspectorPanel), matching: find.byType(Scrollable),
-    ).first;
+    final scrollable = find
+        .descendant(
+          of: find.byType(InspectorPanel),
+          matching: find.byType(Scrollable),
+        )
+        .first;
     await tester.scrollUntilVisible(label, 180, scrollable: scrollable);
-    expect(tester.widget<SwitchListTile>(
-      find.ancestor(of: label, matching: find.byType(SwitchListTile)),
-    ).value, isTrue);
+    expect(
+        tester
+            .widget<SwitchListTile>(
+              find.ancestor(of: label, matching: find.byType(SwitchListTile)),
+            )
+            .value,
+        isTrue);
     await tester.tap(label.hitTestable());
     expect(editor.changedAudioClip, 'music');
     expect(editor.changedMute, false);
@@ -114,7 +148,9 @@ void main() {
   });
 
   for (final selection in ['text', 'track', 'empty']) {
-    testWidgets('phone inspector dock scrolls $selection properties alongside the timeline', (tester) async {
+    testWidgets(
+        'phone inspector dock scrolls $selection properties alongside the timeline',
+        (tester) async {
       EngineService.instance.dispose();
       tester.view.physicalSize = const Size(393, 852);
       tester.view.devicePixelRatio = 1;
@@ -123,16 +159,21 @@ void main() {
       late _Editor editor;
       await tester.pumpWidget(ProviderScope(overrides: [
         currentProjectProvider.overrideWithValue(_project),
-        editorProvider.overrideWith((ref) => editor = _Editor(ref, EditorState(
-          selectedClipId: selection == 'text' ? 'title' : null,
-          selectedTrackId: selection == 'track' ? 'titles' : null,
-          showInspector: selection != 'empty',
-        ))),
+        editorProvider.overrideWith((ref) => editor = _Editor(
+            ref,
+            EditorState(
+              selectedClipId: selection == 'text' ? 'title' : null,
+              selectedTrackId: selection == 'track' ? 'titles' : null,
+              showInspector: selection != 'empty',
+            ))),
       ], child: const MaterialApp(home: EditorScreen(projectId: 'phone'))));
       await tester.pump();
-      await tester.tap(find.byTooltip(
-        selection == 'text' ? 'More clip actions' : 'Editing tools',
-      ));
+      if (selection == 'text') {
+        await tester.tap(find.bySemanticsLabel('More clip actions'));
+      } else {
+        await tester.tap(find.byTooltip('All editor tools'));
+        await tester.pumpAndSettle();
+      }
       await tester.pumpAndSettle();
       await tester.tap(find.text('Inspector').hitTestable());
       await tester.pumpAndSettle();
@@ -141,12 +182,18 @@ void main() {
       expect(find.byTooltip('Timeline zoom').hitTestable(), findsOneWidget);
       final panel = find.byType(InspectorPanel);
       expect(panel, findsOneWidget);
-      final scrollable = find.descendant(of: panel, matching: find.byType(Scrollable)).first;
+      final scrollable =
+          find.descendant(of: panel, matching: find.byType(Scrollable)).first;
       if (selection == 'text') {
         final content = find.byKey(const ValueKey('text-content'));
         await tester.scrollUntilVisible(content, 220, scrollable: scrollable);
-        expect(tester.widget<TextField>(content).controller!.text, 'Phone title persisted');
-        expect(tester.widget<Slider>(find.byKey(const ValueKey('text-Size'))).value, 64);
+        expect(tester.widget<TextField>(content).controller!.text,
+            'Phone title persisted');
+        expect(
+            tester
+                .widget<Slider>(find.byKey(const ValueKey('text-Size')))
+                .value,
+            64);
         final blue = find.byKey(const ValueKey('text-color-#0000FF'));
         await tester.scrollUntilVisible(blue, 100, scrollable: scrollable);
         // The dock is shorter than the inspector's content, so scrollUntilVisible
@@ -160,10 +207,12 @@ void main() {
         expect(editor.savedSize, 64);
       } else if (selection == 'track') {
         expect(find.text('Track Inspector'), findsOneWidget);
-        await tester.scrollUntilVisible(find.text('VOLUME'), 100, scrollable: scrollable);
+        await tester.scrollUntilVisible(find.text('VOLUME'), 100,
+            scrollable: scrollable);
       } else {
         expect(find.text('Select a clip'), findsOneWidget);
-        await tester.scrollUntilVisible(find.text('GPU ACCELERATION'), 100, scrollable: scrollable);
+        await tester.scrollUntilVisible(find.text('GPU ACCELERATION'), 100,
+            scrollable: scrollable);
       }
       expect(tester.takeException(), isNull);
       await tester.pumpWidget(const SizedBox.shrink());
@@ -172,7 +221,9 @@ void main() {
 }
 
 class _Editor extends EditorNotifier {
-  _Editor(super.ref, EditorState initial) { state = initial; }
+  _Editor(super.ref, EditorState initial) {
+    state = initial;
+  }
   String? savedColor;
   String? savedContent;
   double? savedSize;
@@ -211,8 +262,14 @@ class _Editor extends EditorNotifier {
   @override
   Future<void> initialize() async {}
   @override
-  Future<bool> updateTextOverlay({required String clipId, String? content,
-    String? fontFamily, double? fontSize, String? colorHex, double? positionX, double? positionY,
+  Future<bool> updateTextOverlay({
+    required String clipId,
+    String? content,
+    String? fontFamily,
+    double? fontSize,
+    String? colorHex,
+    double? positionX,
+    double? positionY,
   }) async {
     // The overlay update is a partial patch: omitted fields keep their value,
     // so the fake must not clear what an earlier call saved.

@@ -59,15 +59,19 @@ class _MediaAssetTile extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final extension = p.extension(asset.fileName).replaceFirst('.', '');
+    final missing = !File(asset.filePath).existsSync();
     final details = <String>[
       if (asset.width != null && asset.height != null)
         '${asset.width}×${asset.height}',
       if (extension.isNotEmpty) extension.toUpperCase(),
+      if (missing) 'Missing — tap to relink',
     ].join(' · ');
 
     return Semantics(
       button: true,
-      label: 'Add ${asset.fileName} to timeline',
+      label: missing
+          ? 'Relink missing media ${asset.fileName}'
+          : 'Add ${asset.fileName} to timeline',
       child: Material(
         color: StudioColors.surface,
         borderRadius: BorderRadius.circular(12),
@@ -113,13 +117,15 @@ class _MediaAssetTile extends StatelessWidget {
                       right: 6,
                       child: DecoratedBox(
                         decoration: BoxDecoration(
-                          color: StudioColors.blue.withValues(alpha: 0.9),
+                          color: missing
+                              ? StudioColors.error.withValues(alpha: 0.9)
+                              : StudioColors.blue.withValues(alpha: 0.9),
                           shape: BoxShape.circle,
                         ),
-                        child: const Padding(
-                          padding: EdgeInsets.all(4),
+                        child: Padding(
+                          padding: const EdgeInsets.all(4),
                           child: Icon(
-                            Icons.add,
+                            missing ? Icons.link_off : Icons.add,
                             size: 14,
                             color: Colors.white,
                           ),

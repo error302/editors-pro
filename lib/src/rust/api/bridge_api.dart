@@ -2363,6 +2363,11 @@ class EditorsProEngineApi {
     return result as String?;
   }
 
+  Future<int> getPendingProxyCount() async {
+    final result = await _call<dynamic>('get_pending_proxy_count', {});
+    return (result as num).toInt();
+  }
+
   Future<int> clearProxyCache() async {
     final result = await _call<dynamic>('clear_proxy_cache', {});
     return result as int;

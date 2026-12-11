@@ -125,6 +125,40 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
+  testWidgets('importing identical bytes again reuses the existing asset',
+      (tester) async {
+    final harness = await pumpEditor(tester);
+    final bytes = List<int>.generate(80, (index) => index);
+
+    for (var pick = 0; pick < 2; pick++) {
+      await tester.tap(find.byTooltip('Add audio'));
+      await tester.pump();
+      picker.result.complete(FilePickerResult([
+        PlatformFile(
+          name: 'Provider song.mp3',
+          size: bytes.length,
+          readStream: Stream.value(bytes),
+        )
+      ]));
+      await _waitFor(tester, () => !harness.editor.state.isImporting);
+      picker.reset();
+    }
+
+    // The engine import ran once; the second identical file reused the asset
+    // but still produced its own timeline clip.
+    expect(harness.editor.importedBytes, hasLength(1));
+    final project = harness.projects.state.currentProject!;
+    expect(project.mediaAssets, hasLength(1));
+    expect(project.tracks.single.clips, hasLength(2));
+    expect(
+      project.tracks.single.clips.every(
+        (clip) => clip.assetId == project.mediaAssets.single.id,
+      ),
+      isTrue,
+    );
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets(
       'back waits through picker and pending import before saving and leaving',
       (tester) async {
@@ -145,6 +179,7 @@ void main() {
       )
     ]));
     await _waitFor(tester, () => harness.editor.importedBytes.isNotEmpty);
+    expect(find.textContaining('Importing 1 of 1'), findsOneWidget);
     expect(harness.projects.savedProjects, isEmpty);
     expect(find.text('Projects home'), findsNothing);
     importBarrier.complete();
@@ -221,6 +256,7 @@ class _Editor extends EditorNotifier {
   _Editor(super.ref);
   final importedBytes = <List<int>>[];
   Completer<void>? importBarrier;
+  int _clipSequence = 0;
   @override
   Future<void> initialize() async {}
   @override
@@ -244,7 +280,7 @@ class _Editor extends EditorNotifier {
           required int startMs,
           int durationMs = 0}) async =>
       ClipInfo(
-        id: 'clip-$assetId',
+        id: 'clip-$assetId-${++_clipSequence}',
         trackId: trackId,
         assetId: assetId,
         startMs: startMs,
@@ -307,8 +343,14 @@ class _Paths extends PathProviderPlatform {
 }
 
 class _Picker extends FilePicker {
-  final result = Completer<FilePickerResult?>();
+  Completer<FilePickerResult?> result = Completer<FilePickerResult?>();
   bool withReadStreamRequested = false;
+
+  void reset() {
+    result = Completer<FilePickerResult?>();
+    withReadStreamRequested = false;
+  }
+
   @override
   Future<FilePickerResult?> pickFiles({
     String? dialogTitle,

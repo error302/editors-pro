@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
@@ -10,19 +12,54 @@ import '../providers/proxy_provider.dart';
 /// - "PROXY" in amber/yellow when viewing a proxy instead of the original
 /// - "4K→720p" style text indicating original → proxy resolution
 /// - An animated pulse when proxy generation is in progress
-class ProxyStatusBadge extends ConsumerWidget {
+class ProxyStatusBadge extends ConsumerStatefulWidget {
   const ProxyStatusBadge({super.key});
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
+  ConsumerState<ProxyStatusBadge> createState() => _ProxyStatusBadgeState();
+}
+
+class _ProxyStatusBadgeState extends ConsumerState<ProxyStatusBadge> {
+  Timer? _pollTimer;
+
+  @override
+  void initState() {
+    super.initState();
+    unawaited(_loadAndMaybePoll());
+  }
+
+  @override
+  void dispose() {
+    _pollTimer?.cancel();
+    super.dispose();
+  }
+
+  Future<void> _loadAndMaybePoll() async {
+    await ref.read(proxyProvider.notifier).loadSettings();
+    if (!mounted || ref.read(proxyProvider).pendingProxyCount == 0) return;
+    _pollTimer?.cancel();
+    _pollTimer = Timer.periodic(const Duration(seconds: 1), (_) async {
+      await ref.read(proxyProvider.notifier).refreshProxyInfo();
+      if (ref.read(proxyProvider).pendingProxyCount == 0) {
+        _pollTimer?.cancel();
+        _pollTimer = null;
+      }
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
     final proxyState = ref.watch(proxyProvider);
 
     // If proxy quality is off, don't show the badge
     if (proxyState.quality == 'Off') return const SizedBox.shrink();
 
-    // If generating, show animated badge
-    if (proxyState.isGenerating && proxyState.generatingAssetId != null) {
-      return _ProxyGeneratingBadge(quality: proxyState.quality);
+    // Background native worker: show live queued/running count.
+    if (proxyState.pendingProxyCount > 0 || proxyState.isGenerating) {
+      return _ProxyGeneratingBadge(
+        quality: proxyState.quality,
+        pendingCount: proxyState.pendingProxyCount,
+      );
     }
 
     // If there are active proxies, show proxy indicator
@@ -90,8 +127,9 @@ class ProxyStatusBadge extends ConsumerWidget {
 
 /// Animated badge shown while proxy is being generated.
 class _ProxyGeneratingBadge extends StatefulWidget {
-  const _ProxyGeneratingBadge({required this.quality});
+  const _ProxyGeneratingBadge({required this.quality, this.pendingCount = 0});
   final String quality;
+  final int pendingCount;
 
   @override
   State<_ProxyGeneratingBadge> createState() => _ProxyGeneratingBadgeState();
@@ -162,7 +200,9 @@ class _ProxyGeneratingBadgeState extends State<_ProxyGeneratingBadge>
             ),
             const SizedBox(width: 3),
             Text(
-              widget.quality,
+              widget.pendingCount > 1
+                  ? '${widget.quality} · ${widget.pendingCount} queued'
+                  : widget.quality,
               style: TextStyle(
                 fontSize: 9,
                 fontWeight: FontWeight.w500,

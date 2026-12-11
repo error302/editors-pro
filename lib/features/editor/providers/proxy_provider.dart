@@ -19,6 +19,7 @@ class ProxyState {
     this.quality = '480p',
     this.autoProxyEnabled = true,
     this.activeProxyCount = 0,
+    this.pendingProxyCount = 0,
     this.cacheSizeBytes = 0,
     this.proxyInfo = const {},
     this.generatingAssetId,
@@ -34,6 +35,9 @@ class ProxyState {
 
   /// Number of assets that currently have proxy files
   final int activeProxyCount;
+
+  /// Background proxy jobs queued or running on the native worker
+  final int pendingProxyCount;
 
   /// Total size of the proxy cache in bytes
   final int cacheSizeBytes;
@@ -54,6 +58,7 @@ class ProxyState {
     String? quality,
     bool? autoProxyEnabled,
     int? activeProxyCount,
+    int? pendingProxyCount,
     int? cacheSizeBytes,
     Map<String, ProxyInfoData>? proxyInfo,
     String? generatingAssetId,
@@ -66,6 +71,7 @@ class ProxyState {
       quality: quality ?? this.quality,
       autoProxyEnabled: autoProxyEnabled ?? this.autoProxyEnabled,
       activeProxyCount: activeProxyCount ?? this.activeProxyCount,
+      pendingProxyCount: pendingProxyCount ?? this.pendingProxyCount,
       cacheSizeBytes: cacheSizeBytes ?? this.cacheSizeBytes,
       proxyInfo: proxyInfo ?? this.proxyInfo,
       generatingAssetId: clearGeneratingAssetId
@@ -172,12 +178,15 @@ class ProxyNotifier extends StateNotifier<ProxyState> {
       final autoProxy = await engine.isAutoProxyEnabled();
       final count = await engine.getProxyCount();
       final cacheSize = await engine.getProxyCacheSize();
+      final pending = await engine.getPendingProxyCount();
 
       if (!mounted) return;
       state = state.copyWith(
         quality: quality,
         autoProxyEnabled: autoProxy,
         activeProxyCount: count,
+        pendingProxyCount: pending,
+        isGenerating: pending > 0,
         cacheSizeBytes: cacheSize,
       );
     } catch (e) {
@@ -341,6 +350,7 @@ class ProxyNotifier extends StateNotifier<ProxyState> {
       if (!mounted) return;
       state = state.copyWith(
         activeProxyCount: 0,
+        pendingProxyCount: 0,
         cacheSizeBytes: 0,
         proxyInfo: {},
       );
@@ -362,10 +372,13 @@ class ProxyNotifier extends StateNotifier<ProxyState> {
 
       final count = await engine.getProxyCount();
       final cacheSize = await engine.getProxyCacheSize();
+      final pending = await engine.getPendingProxyCount();
 
       if (!mounted) return;
       state = state.copyWith(
         activeProxyCount: count,
+        pendingProxyCount: pending,
+        isGenerating: pending > 0,
         cacheSizeBytes: cacheSize,
       );
     } catch (e) {

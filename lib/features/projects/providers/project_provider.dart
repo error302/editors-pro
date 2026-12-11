@@ -311,6 +311,27 @@ class ProjectNotifier extends StateNotifier<ProjectState> {
     });
   }
 
+  /// Repoint an existing asset ID at a replacement file (missing-media
+  /// relink). Clips keep referencing the same asset ID; the native project
+  /// registration is replaced by stable ID and the database row upserted.
+  Future<void> relinkMediaAsset(MediaAssetModel updated) {
+    return _serialize(() async {
+      final project = state.currentProject;
+      if (project == null) return;
+      final index =
+          project.mediaAssets.indexWhere((asset) => asset.id == updated.id);
+      if (index < 0) return;
+      await _repo.restoreMediaAssetInEngine(updated);
+      await _repo.addMediaAsset(project.id, updated);
+      if (state.currentProject?.id != project.id) return;
+      final assets = List<MediaAssetModel>.of(project.mediaAssets);
+      assets[index] = updated;
+      state = state.copyWith(
+        currentProject: state.currentProject!.copyWith(mediaAssets: assets),
+      );
+    });
+  }
+
   /// Add a clip to a track — updates the Flutter model (engine handles
   /// the actual clip creation via EditorNotifier).
   void addClipToTrack(String trackId, ClipModel clip) {

@@ -1086,6 +1086,9 @@ fn dispatch_method(
             };
             to_json_ok(&api.get_proxy_path(asset_id))
         }
+        "get_pending_proxy_count" => {
+            to_json_ok(&api.get_pending_proxy_count())
+        }
         "set_proxy_quality" => {
             let quality = match args.get("quality").and_then(|v| v.as_str()) {
                 Some(q) => q.to_string(),

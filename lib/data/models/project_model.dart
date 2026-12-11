@@ -378,11 +378,16 @@ class MediaAssetModel {
   final int? bitrate;
   final String? thumbnailPath;
 
-  MediaAssetModel copyWith({String? thumbnailPath}) {
+  MediaAssetModel copyWith({
+    String? filePath,
+    String? fileName,
+    String? thumbnailPath,
+    bool clearThumbnail = false,
+  }) {
     return MediaAssetModel(
       id: id,
-      filePath: filePath,
-      fileName: fileName,
+      filePath: filePath ?? this.filePath,
+      fileName: fileName ?? this.fileName,
       mediaType: mediaType,
       durationMs: durationMs,
       width: width,
@@ -390,7 +395,8 @@ class MediaAssetModel {
       fileSizeBytes: fileSizeBytes,
       codec: codec,
       bitrate: bitrate,
-      thumbnailPath: thumbnailPath ?? this.thumbnailPath,
+      thumbnailPath:
+          clearThumbnail ? null : (thumbnailPath ?? this.thumbnailPath),
     );
   }
 }

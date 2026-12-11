@@ -313,27 +313,36 @@ impl PreviewRenderer {
         let x_ratio = frame.width as f32 / target_width as f32;
         let y_ratio = frame.height as f32 / target_height as f32;
 
+        // Column sampling is identical for every row; compute it once
+        // instead of flooring/multiplying per pixel (the export hot loop).
+        let columns: Vec<(u32, u32, f32)> = (0..target_width)
+            .map(|x| {
+                let src_x = x as f32 * x_ratio;
+                let x0 = src_x.floor() as u32;
+                (x0, (x0 + 1).min(frame.width - 1), src_x - x0 as f32)
+            })
+            .collect();
+
         // Bilinear interpolation for better quality during export
         for y in 0..target_height {
+            let src_y = y as f32 * y_ratio;
+            let y0 = src_y.floor() as u32;
+            let y1 = (y0 + 1).min(frame.height - 1);
+            let fy = src_y - y0 as f32;
+            let top_row = (y0 * frame.width) as usize * 4;
+            let bottom_row = (y1 * frame.width) as usize * 4;
+
             for x in 0..target_width {
-                let src_x = x as f32 * x_ratio;
-                let src_y = y as f32 * y_ratio;
-
-                let x0 = src_x.floor() as u32;
-                let y0 = src_y.floor() as u32;
-                let x1 = (x0 + 1).min(frame.width - 1);
-                let y1 = (y0 + 1).min(frame.height - 1);
-
-                let fx = src_x - x0 as f32;
-                let fy = src_y - y0 as f32;
-
+                let (x0, x1, fx) = columns[x as usize];
                 let dst_idx = ((y * target_width + x) * 4) as usize;
+                let left = (x0 * 4) as usize;
+                let right = (x1 * 4) as usize;
 
                 for ch in 0..4 {
-                    let v00 = frame.data[((y0 * frame.width + x0) * 4 + ch as u32) as usize] as f32;
-                    let v10 = frame.data[((y0 * frame.width + x1) * 4 + ch as u32) as usize] as f32;
-                    let v01 = frame.data[((y1 * frame.width + x0) * 4 + ch as u32) as usize] as f32;
-                    let v11 = frame.data[((y1 * frame.width + x1) * 4 + ch as u32) as usize] as f32;
+                    let v00 = frame.data[top_row + left + ch as usize] as f32;
+                    let v10 = frame.data[top_row + right + ch as usize] as f32;
+                    let v01 = frame.data[bottom_row + left + ch as usize] as f32;
+                    let v11 = frame.data[bottom_row + right + ch as usize] as f32;
 
                     let top = v00 * (1.0 - fx) + v10 * fx;
                     let bottom = v01 * (1.0 - fx) + v11 * fx;

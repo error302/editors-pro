@@ -17,6 +17,7 @@ import '../../core/constants/frame_rates.dart';
 import '../../core/extensions/context_extensions.dart';
 import '../../core/theme/app_theme.dart';
 import '../cloud/providers/cloud_provider.dart';
+import '../editor/providers/proxy_provider.dart';
 import '../projects/providers/project_provider.dart';
 import 'providers/settings_provider.dart';
 
@@ -44,6 +45,11 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
     } catch (_) {
       // The provider exposes the error and keeps initialization retryable.
     }
+    try {
+      await ref.read(proxyProvider.notifier).loadSettings();
+    } catch (_) {
+      // Proxy controls stay usable with their defaults if the engine is off.
+    }
   }
 
   Future<void> _change(Future<void> Function() save) async {
@@ -58,6 +64,15 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
         );
       }
     }
+  }
+
+  String _formatBytes(int bytes) {
+    if (bytes >= 1073741824) {
+      return '${(bytes / 1073741824).toStringAsFixed(1)} GB';
+    }
+    if (bytes >= 1048576) return '${(bytes / 1048576).toStringAsFixed(1)} MB';
+    if (bytes >= 1024) return '${(bytes / 1024).toStringAsFixed(1)} KB';
+    return '$bytes B';
   }
 
   Future<void> _deleteAllProjects() async {
@@ -92,6 +107,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
   Widget build(BuildContext context) {
     final settings = ref.watch(settingsProvider);
     final settingsNotifier = ref.read(settingsProvider.notifier);
+    final proxyState = ref.watch(proxyProvider);
     final cloudProvider = ref.watch(cloudSyncProvider).providerName;
 
     return Scaffold(
@@ -423,6 +439,93 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                   ),
                   const SizedBox(height: 24),
                 ],
+
+                // ─── Proxies & Cache ───────────────────────────────
+                const _SectionHeader(title: 'Proxies & Cache'),
+                _SettingsCard(
+                  children: [
+                    SwitchListTile(
+                      secondary: const Icon(
+                        Icons.video_settings_outlined,
+                        color: AppTheme.primary,
+                      ),
+                      title: Text(
+                        'Auto-generate proxies',
+                        style: context.textTheme.bodyMedium,
+                      ),
+                      subtitle: Text(
+                        'High-resolution imports get a preview proxy in the background. Exports always use originals.',
+                        style: context.textTheme.bodySmall,
+                      ),
+                      value: proxyState.autoProxyEnabled,
+                      onChanged: (v) => unawaited(
+                        ref.read(proxyProvider.notifier).setAutoProxy(v),
+                      ),
+                    ),
+                    const Divider(height: 1),
+                    ListTile(
+                      leading: const Icon(
+                        Icons.high_quality_outlined,
+                        color: AppTheme.textSecondary,
+                      ),
+                      title: Text(
+                        'Proxy quality',
+                        style: context.textTheme.bodyMedium,
+                      ),
+                      trailing: DropdownButton<String>(
+                        value: proxyState.quality,
+                        underline: const SizedBox.shrink(),
+                        items: const [
+                          DropdownMenuItem(value: 'Off', child: Text('Off')),
+                          DropdownMenuItem(value: '360p', child: Text('360p')),
+                          DropdownMenuItem(value: '480p', child: Text('480p')),
+                          DropdownMenuItem(value: '720p', child: Text('720p')),
+                        ],
+                        onChanged: (v) {
+                          if (v != null) {
+                            unawaited(
+                              ref.read(proxyProvider.notifier).setQuality(v),
+                            );
+                          }
+                        },
+                      ),
+                    ),
+                    const Divider(height: 1),
+                    ListTile(
+                      leading: const Icon(
+                        Icons.storage_outlined,
+                        color: AppTheme.textSecondary,
+                      ),
+                      title: Text(
+                        'Proxy cache',
+                        style: context.textTheme.bodyMedium,
+                      ),
+                      subtitle: Text(
+                        '${proxyState.activeProxyCount} proxies · ${_formatBytes(proxyState.cacheSizeBytes)}'
+                        '${proxyState.pendingProxyCount > 0 ? ' · ${proxyState.pendingProxyCount} pending' : ''}',
+                        style: context.textTheme.bodySmall,
+                      ),
+                      trailing: TextButton(
+                        onPressed: proxyState.cacheSizeBytes > 0
+                            ? () async {
+                                await ref
+                                    .read(proxyProvider.notifier)
+                                    .clearProxyCache();
+                                if (mounted) {
+                                  ScaffoldMessenger.of(context).showSnackBar(
+                                    const SnackBar(
+                                      content: Text('Proxy cache cleared.'),
+                                    ),
+                                  );
+                                }
+                              }
+                            : null,
+                        child: const Text('Clear'),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 24),
 
                 // ─── Privacy & Data ────────────────────────────────
                 const _SectionHeader(title: 'Privacy & Data'),

@@ -1,6 +1,7 @@
 import 'dart:convert';
 import 'dart:typed_data';
 
+import 'package:editors_pro/features/onboarding/providers/onboarding_provider.dart';
 import 'package:editors_pro/features/photo_lab/data/photo_project_repository.dart';
 import 'package:editors_pro/features/photo_lab/data/photo_look_store.dart';
 import 'package:editors_pro/features/photo_lab/data/photo_recipe.dart';
@@ -22,9 +23,11 @@ void main() {
       final repository = _Projects();
       final renderer = _Render();
       SharedPreferences.setMockInitialValues({});
-      final presets = PhotoLookStore(await SharedPreferences.getInstance());
+      final prefs = await SharedPreferences.getInstance();
+      final presets = PhotoLookStore(prefs);
       await tester.pumpWidget(ProviderScope(
         overrides: [
+          sharedPreferencesProvider.overrideWithValue(prefs),
           photoProjectsProvider.overrideWithValue(repository),
           photoRendererProvider.overrideWithValue(renderer),
           photoLookStoreProvider.overrideWithValue(presets),

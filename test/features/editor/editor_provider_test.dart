@@ -140,8 +140,8 @@ void main() {
       final notifier = container.read(editorProvider.notifier);
 
       // Too low
-      notifier.setZoom(0.01);
-      expect(container.read(editorProvider).zoomLevel, equals(0.1));
+      notifier.setZoom(0.001);
+      expect(container.read(editorProvider).zoomLevel, equals(0.005));
 
       // Too high
       notifier.setZoom(100.0);

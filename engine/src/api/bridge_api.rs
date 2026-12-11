@@ -1593,6 +1593,12 @@ impl EditorsProEngineApi {
             .flatten()
     }
 
+    /// Number of background proxy jobs queued or running.
+    pub fn get_pending_proxy_count(&self) -> usize {
+        self.with_engine_recovery(|engine| Ok(engine.pending_proxy_count()))
+            .unwrap_or(0)
+    }
+
     /// Set the proxy quality setting.
     ///
     /// Valid values: "off", "360p", "480p", "720p".

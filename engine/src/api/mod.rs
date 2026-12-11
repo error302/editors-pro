@@ -715,15 +715,18 @@ impl EditorsProEngine {
     /// RGBA pixel data. Callers that only need the bytes can destructure
     /// the result.
     pub fn get_frame(&mut self, time_ms: u64) -> Result<crate::decoder::FrameData, EngineError> {
-        self.get_frame_internal(time_ms, true)
+        self.get_frame_internal(time_ms, true, true)
     }
 
     /// Render a frame with an explicit source policy. Preview may use a ready
-    /// proxy; export must always pass `use_proxies = false`.
+    /// proxy; export must always pass `use_proxies = false` and
+    /// `cache_frames = false` (sequential export frames are never reused, and
+    /// caching them only clones/evicts multi-megabyte RGBA buffers).
     fn get_frame_internal(
         &mut self,
         time_ms: u64,
         use_proxies: bool,
+        cache_frames: bool,
     ) -> Result<crate::decoder::FrameData, EngineError> {
         if !self.initialized {
             return Err(EngineError::InvalidState(
@@ -772,9 +775,13 @@ impl EditorsProEngine {
 
         let mut layers = Vec::with_capacity(frame_requests.len());
         for (primary, blend) in frame_requests {
-            let layer = self.decode_video_layer(primary)?;
+            let layer = self.decode_video_layer(primary, cache_frames)?;
             layers.push(if let Some((incoming, transition, progress)) = blend {
-                layer.transition_to(self.decode_video_layer(incoming)?, &transition, progress)
+                layer.transition_to(
+                    self.decode_video_layer(incoming, cache_frames)?,
+                    &transition,
+                    progress,
+                )
             } else {
                 layer
             });
@@ -812,12 +819,17 @@ impl EditorsProEngine {
         }
     }
 
-    fn decode_video_layer(&mut self, request: VideoFrameRequest) -> Result<CompositedLayer, EngineError> {
+    fn decode_video_layer(
+        &mut self,
+        request: VideoFrameRequest,
+        cache_frames: bool,
+    ) -> Result<CompositedLayer, EngineError> {
         let decoded = self.decode_asset_frame(
             &request.clip,
             &request.path,
             request.media_type,
             request.time_ms,
+            cache_frames,
         ).map_err(EngineError::DecoderError)?;
         Ok(self.renderer.prepare_video_layer(&request.clip, request.time_ms, decoded))
     }
@@ -828,6 +840,7 @@ impl EditorsProEngine {
         file_path: &str,
         media_type: MediaType,
         time_ms: u64,
+        cache_frames: bool,
     ) -> Result<crate::decoder::FrameData, String> {
         let relative_time = time_ms.saturating_sub(clip.start_ms);
         let source_time = if media_type == MediaType::Image {
@@ -838,13 +851,15 @@ impl EditorsProEngine {
         // Original and proxy frames must never share a cache entry.
         let cache_key = format!("{}:{}:{}", clip.asset_id, source_time, file_path);
 
-        if let Some(cached) = self.frame_cache.get(&cache_key) {
-            log::trace!(
-                "frame_cache HIT for asset {} @ {}ms",
-                clip.asset_id,
-                source_time
-            );
-            return Ok(cached);
+        if cache_frames {
+            if let Some(cached) = self.frame_cache.get(&cache_key) {
+                log::trace!(
+                    "frame_cache HIT for asset {} @ {}ms",
+                    clip.asset_id,
+                    source_time
+                );
+                return Ok(cached);
+            }
         }
 
         let decoded = if media_type == MediaType::Image {
@@ -862,15 +877,18 @@ impl EditorsProEngine {
             self.decoder.decode_frame_at(source_time)?
         };
 
-        let frame_size_bytes = u64::from(decoded.width) * u64::from(decoded.height) * 4;
-        self.frame_cache
-            .put(&cache_key, decoded.clone(), frame_size_bytes);
-        log::trace!(
-            "frame_cache MISS for asset {} @ {}ms ({} bytes)",
-            clip.asset_id,
-            source_time,
-            frame_size_bytes
-        );
+        if cache_frames {
+            let frame_size_bytes =
+                u64::from(decoded.width) * u64::from(decoded.height) * 4;
+            self.frame_cache
+                .put(&cache_key, decoded.clone(), frame_size_bytes);
+            log::trace!(
+                "frame_cache MISS for asset {} @ {}ms ({} bytes)",
+                clip.asset_id,
+                source_time,
+                frame_size_bytes
+            );
+        }
         Ok(decoded)
     }
 
@@ -987,13 +1005,22 @@ impl EditorsProEngine {
             //  the encoder already borrows self mutably through the settings.)
             let rgba_frame = self.render_export_frame(time_ms)?;
 
-            // Resize to output dimensions if needed
-            let resized = self
-                .renderer
-                .resize_frame(&rgba_frame, settings.width, settings.height);
+            // Resize to output dimensions if needed. The common case (canvas
+            // already at export size) encodes in place instead of cloning a
+            // full RGBA frame through resize_frame.
+            let resized;
+            let frame_data: &[u8] =
+                if rgba_frame.width == settings.width && rgba_frame.height == settings.height {
+                    &rgba_frame.data
+                } else {
+                    resized = self
+                        .renderer
+                        .resize_frame(&rgba_frame, settings.width, settings.height);
+                    &resized.data
+                };
 
             // Encode the frame
-            if let Err(e) = encoder.encode_video_frame(&resized.data, frame_num as i64) {
+            if let Err(e) = encoder.encode_video_frame(frame_data, frame_num as i64) {
                 return Err(format!("Encoding error at frame {}: {}", frame_num, e));
             }
 
@@ -1072,7 +1099,7 @@ impl EditorsProEngine {
     /// RGBA data without PNG encoding, which is what the encoder needs.
     fn render_export_frame(&mut self, time_ms: u64) -> Result<crate::decoder::FrameData, String> {
         // Export always decodes originals, even when a preview proxy is ready.
-        self.get_frame_internal(time_ms, false)
+        self.get_frame_internal(time_ms, false, false)
             .map_err(|error| error.to_string())
     }
 
@@ -2604,6 +2631,13 @@ impl EditorsProEngine {
         self.proxy_manager
             .get_proxy_path(asset_id)
             .map(String::from)
+    }
+
+    /// Number of proxy jobs queued/running on the background worker.
+    /// Collecting finished results first keeps this count current for the UI.
+    pub fn pending_proxy_count(&mut self) -> usize {
+        self.collect_finished_proxies();
+        self.pending_proxy_assets.len()
     }
 
     /// Set the proxy quality setting.

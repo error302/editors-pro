@@ -98,6 +98,8 @@ void main() {
     await tester.pump();
 
     expect(find.byIcon(Icons.movie_outlined), findsOneWidget);
+    expect(find.byIcon(Icons.link_off), findsOneWidget);
+    expect(find.textContaining('Missing — tap to relink'), findsOneWidget);
     expect(find.text('0:42'), findsOneWidget);
     expect(tester.takeException(), isNull);
   });

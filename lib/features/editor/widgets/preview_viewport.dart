@@ -16,6 +16,7 @@ import '../../../src/rust/api/bridge_api.dart' show KeyframeInfo;
 import '../../projects/providers/project_provider.dart';
 import '../providers/editor_provider.dart';
 import 'mobile_clip_tools.dart' show selectedTimelineClip;
+import 'proxy_status_badge.dart';
 import 'safe_zones_overlay.dart';
 import 'text_overlay_handle.dart';
 import 'transform_handles.dart';
@@ -248,6 +249,10 @@ class _PreviewViewportState extends ConsumerState<PreviewViewport> {
       // Leave the previous frame (or placeholder) in place.
     } finally {
       _fetchingFrame = false;
+      // The decoding indicator is driven by _fetchingFrame; an empty/failed
+      // frame takes no setState above, so rebuild here or the spinner (and
+      // any pumpAndSettle) would spin forever.
+      if (mounted && _currentFrameBytes == null) setState(() {});
       final queued = _queuedFrameTime;
       _queuedFrameTime = null;
       if (mounted && queued != null) unawaited(_requestFrame(queued));
@@ -282,6 +287,13 @@ class _PreviewViewportState extends ConsumerState<PreviewViewport> {
                     children: [
                       // Video frame display
                       Center(child: _buildPreviewContent(context, editorState)),
+
+                      // Proxy state is visible on phone and desktop alike.
+                      const Positioned(
+                        top: 8,
+                        left: 8,
+                        child: ProxyStatusBadge(),
+                      ),
 
                       // Safe zones overlay
                       if (_showSafeZones)

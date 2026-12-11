@@ -103,7 +103,6 @@ class _ScreenshotEditor extends EditorNotifier {
 
   @override
   Future<String?> addEffect(String filterTypeName) async => 'adjustment';
-
 }
 
 final _project = ProjectModel(
@@ -281,7 +280,8 @@ void main() {
         ],
       ),
     );
-    expect(find.text('All tools'), findsOneWidget);
+    expect(find.text('Tools'), findsOneWidget);
+    expect(find.byTooltip('All editor tools'), findsOneWidget);
     expect(find.byType(StudioPressable), findsWidgets);
     await _capture(tester, 'editor-dock-393x852');
   });

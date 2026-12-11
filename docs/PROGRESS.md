@@ -30,16 +30,24 @@ Owner/videographer feedback: adding media did not feel like CapCut's immediate g
 
 **Verification**
 
-- Focused Flutter import/media/timeline/provider/AV-sync/preview tests: **71 passed**.
-- Full Flutter suite: **508 passed, 17 failed**. The identical 17 failures reproduce on a clean detached worktree at baseline `0683246d`, so they are pre-existing and not claimed as fixed here.
-- Rust library tests: **1041 passed, 0 failed**; proxy tests **21 passed** including new async adoption/stale-result/reopen tests.
+- Focused Flutter import/media/timeline/provider/AV-sync/preview tests: **71 passed** for the ingest slice; later batches pass their focused suites (see below).
+- Full Flutter suite after the follow-up fixes: **528 passed, 0 failed**. The 17 failures reproduced at baseline `0683246d` were fixed: SharedPreferences overrides in adaptive/PhotoLab harnesses, timeline retention in side-by-side and portrait layouts, the stuck preview decoding spinner, and dock label/finder updates.
+- Rust library tests: **1041 passed, 0 failed**; proxy tests **21 passed** including async adoption/stale-result/reopen tests.
 - Analyzer on changed Dart files: **0 errors, 0 warnings** (older informational lints remain).
 - Android arm64-v8a and x86_64 native release libraries rebuilt; debug APK built at
-  `build/app/outputs/flutter-apk/app-debug.apk` (171,128,863 bytes, SHA-256
-  `AF61ECC0FB128BDD6838D687E775C483A95AE08C6916FC92FC84778171E719C7`). Flutter now supplies the application-cache directory to the native proxy engine during initialization.
-- Device verification remains pending: no Android device/emulator was reachable during this session.
+  `build/app/outputs/flutter-apk/app-debug.apk` (188,678,455 bytes, SHA-256
+  `192A31104C2B37B6167C570709E7BA2BE3611165AA55919298FDC68699AC3A29`). Flutter now supplies the application-cache directory to the native proxy engine during initialization.
+- Device: partial evidence on SM-S901U at `192.168.0.137:41865` — one 60s gallery clip imported with a rendered timeline thumbnail; playback measured ~1× (17.03s → 20.26s over ~3.2s) and paused cleanly. The interactive walkthrough stopped when the phone returned to active personal use (WhatsApp); multi-clip/>1080p import, proxy-ready confirmation and export-from-original verification remain pending with the phone idle.
 
-**Next exact task:** on a connected Android device, import several current gallery clips (including >1080p), confirm thumbnails appear, playback position is monotonic for 30+ seconds, the proxy becomes ready without blocking import, and an export still uses the original source.
+**Follow-up batch (same session)**
+
+- Proxy status badge now polls the native pending count (only while >0), shows over the preview on all sizes, and Settings gained Proxies & Cache controls (auto-proxy, quality, size/count, clear).
+- Timeline filmstrip tiles are generated at real clip timestamps by the bounded thumbnail worker and rendered across wide clips.
+- Import shows per-file progress; identical bytes (same size + sampled SHA-256) reuse the existing asset; missing-media tiles relink by stable asset ID.
+- Phone timeline auto-fits zoom on project load (minimum zoom lowered so long projects fit) and follows the playhead smoothly at a 30% anchor instead of jump-centring — the direct fix for “red marker moves too fast”.
+- Export hot path: no frame-cache clone/store during export, no same-size resize clone, hoisted bilinear column math.
+
+**Next exact task:** with the S22 idle, finish the device gate (multi-clip incl. >1080p import → thumbnails/filmstrip → 30s monotonic playback at fit zoom → proxy badge/cache → short export probed against originals), then profile export realtime factor on device.
 
 ## Local processing and Studio workflow — 8 December 2026
 

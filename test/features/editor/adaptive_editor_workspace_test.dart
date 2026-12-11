@@ -11,11 +11,13 @@ import 'package:editors_pro/features/editor/widgets/preview_viewport.dart';
 import 'package:editors_pro/features/editor/widgets/smart_edit_panel.dart';
 import 'package:editors_pro/features/editor/widgets/timeline_panel.dart';
 import 'package:editors_pro/features/editor/widgets/transition_picker.dart';
+import 'package:editors_pro/features/onboarding/providers/onboarding_provider.dart';
 import 'package:editors_pro/features/projects/providers/project_provider.dart';
 import 'package:editors_pro/src/rust/api/bridge_api.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 const _project = ProjectModel(
   id: 'adaptive',
@@ -33,6 +35,12 @@ const _project = ProjectModel(
 );
 
 void main() {
+  late SharedPreferences testPrefs;
+  setUp(() async {
+    SharedPreferences.setMockInitialValues({});
+    testPrefs = await SharedPreferences.getInstance();
+  });
+
   testWidgets(
       'OpenAI asks permission and drops a proposal if the timeline changes',
       (tester) async {
@@ -47,6 +55,7 @@ void main() {
       overrides: [
         editorProvider.overrideWith((ref) => editor = _Editor(ref)),
         currentProjectProvider.overrideWithValue(_project),
+        sharedPreferencesProvider.overrideWithValue(testPrefs),
         openAiSmartEditProvider.overrideWithValue(planner),
       ],
       child: const MaterialApp(home: EditorScreen(projectId: 'adaptive')),
@@ -106,6 +115,7 @@ void main() {
       await tester.pumpWidget(ProviderScope(
         overrides: [
           currentProjectProvider.overrideWithValue(_project),
+          sharedPreferencesProvider.overrideWithValue(testPrefs),
           editorProvider.overrideWith((ref) => editor = _Editor(ref)),
         ],
         child: const MaterialApp(home: EditorScreen(projectId: 'adaptive')),
@@ -198,6 +208,7 @@ void main() {
       await tester.pumpWidget(ProviderScope(
         overrides: [
           currentProjectProvider.overrideWithValue(project),
+          sharedPreferencesProvider.overrideWithValue(testPrefs),
           editorProvider.overrideWith((ref) => editor = _Editor(ref)),
         ],
         child: const MaterialApp(home: EditorScreen(projectId: 'adaptive')),
@@ -262,6 +273,7 @@ void main() {
         await tester.pumpWidget(ProviderScope(
             overrides: [
               currentProjectProvider.overrideWithValue(_project),
+              sharedPreferencesProvider.overrideWithValue(testPrefs),
               editorProvider.overrideWith(
                   (ref) => _Editor(ref, unavailable: unavailable)),
             ],
@@ -306,6 +318,7 @@ void main() {
     await tester.pumpWidget(ProviderScope(
       overrides: [
         currentProjectProvider.overrideWithValue(_project),
+        sharedPreferencesProvider.overrideWithValue(testPrefs),
         editorProvider.overrideWith((ref) => _Editor(ref)),
       ],
       child: const MaterialApp(home: EditorScreen(projectId: 'adaptive')),
@@ -351,6 +364,7 @@ void main() {
         await tester.pumpWidget(ProviderScope(
             overrides: [
               currentProjectProvider.overrideWithValue(_project),
+              sharedPreferencesProvider.overrideWithValue(testPrefs),
               editorProvider.overrideWith((ref) => _Editor(ref)),
             ],
             child: MaterialApp(

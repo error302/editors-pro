@@ -8,7 +8,7 @@ class AppConstants {
 
   // Timeline defaults
   static const double defaultTimelineZoom = 1.0;
-  static const double minTimelineZoom = 0.1;
+  static const double minTimelineZoom = 0.005;
   static const double maxTimelineZoom = 10.0;
   static const double timelinePixelsPerMs = 0.1;
   static const int defaultProjectFps = 30;

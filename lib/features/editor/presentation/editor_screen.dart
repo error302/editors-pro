@@ -2,6 +2,8 @@ import 'dart:async';
 import 'dart:collection';
 import 'dart:convert' show base64Encode;
 import 'dart:developer' as developer;
+import 'dart:io';
+import 'dart:math' as math;
 import 'dart:typed_data' show ByteData, Endian, Uint8List;
 
 // Phase F.3 + F.4 + F.5: top-level FFI wrappers
@@ -54,7 +56,6 @@ import '../widgets/media_asset_grid.dart';
 import '../widgets/mobile_clip_tools.dart';
 import '../widgets/overlay_layout_panel.dart';
 import '../widgets/preview_viewport.dart';
-import '../widgets/proxy_status_badge.dart';
 import '../widgets/safe_zones_overlay.dart';
 import '../widgets/slip_source_panel.dart';
 import '../widgets/smart_edit_panel.dart';
@@ -96,6 +97,9 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
   final MediaLibraryService _mediaLibrary = MediaLibraryService();
   final Queue<_ThumbnailJob> _thumbnailJobs = Queue<_ThumbnailJob>();
   bool _thumbnailWorkerRunning = false;
+  String? _importStatusLabel;
+  int _importDoneCount = 0;
+  int _importTotalCount = 0;
   final _previewKey = GlobalKey();
   _MobileEditorDock? _mobileDock;
 
@@ -239,11 +243,6 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
 
     final (selectedTrack, selectedClip) =
         selectedTimelineClip(project, editorState.selectedClipId);
-    final focusedEffects = effectsOpen &&
-        !shortScreen &&
-        !tabletToolRail &&
-        selectedTrack?.trackType == TrackType.video;
-
     final preview = Stack(
       fit: StackFit.expand,
       children: [
@@ -264,16 +263,36 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
               child: Card(
                 child: Padding(
                   padding: const EdgeInsets.all(16),
-                  child: Row(
+                  child: Column(
                     mainAxisSize: MainAxisSize.min,
                     children: [
-                      const SizedBox.square(
-                        dimension: 18,
-                        child: CircularProgressIndicator(strokeWidth: 2),
+                      Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          const SizedBox.square(
+                            dimension: 18,
+                            child: CircularProgressIndicator(strokeWidth: 2),
+                          ),
+                          const SizedBox(width: 10),
+                          Flexible(
+                            child: Text(
+                              _importStatusLabel ?? 'Importing media…',
+                              style: context.textTheme.labelLarge,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                          ),
+                        ],
                       ),
-                      const SizedBox(width: 10),
-                      Text('Importing media…',
-                          style: context.textTheme.labelLarge),
+                      const SizedBox(height: 10),
+                      SizedBox(
+                        width: 220,
+                        child: LinearProgressIndicator(
+                          value: _importTotalCount > 0
+                              ? _importDoneCount / _importTotalCount
+                              : null,
+                        ),
+                      ),
                     ],
                   ),
                 ),
@@ -294,7 +313,7 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
       compact: mobile,
       onAddMedia: mobile ? _importMedia : null,
       height: sideBySide
-          ? null
+          ? 96
           : shortScreen
               ? 96
               : (mobile && dock != null)
@@ -418,18 +437,10 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
                         child: Column(
                           children: [
                             Expanded(
-                              child: Row(
-                                children: [
-                                  if (mobileTools == null)
-                                    Expanded(child: timeline),
-                                  if (mobileTools != null) ...[
-                                    const VerticalDivider(width: 1),
-                                    Expanded(child: mobileTools),
-                                  ],
-                                ],
-                              ),
+                              child: mobileTools ?? timeline,
                             ),
-                            if (mobileTools == null) mobileActions,
+                            if (mobileTools != null) timeline,
+                            mobileActions,
                           ],
                         ),
                       ),
@@ -471,7 +482,7 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
                 if (editorState.showAudioMeterBridge &&
                     (!mobile || dock == null))
                   _buildAudioMeterBridge(context, editorState),
-                if (!effectsSearchFocus && !focusedEffects) timeline,
+                if (!effectsSearchFocus) timeline,
                 if (mobile && !tabletToolRail && mobileTools != null)
                   Expanded(
                     key: const ValueKey('mobile-editor-tool-panel'),
@@ -515,7 +526,6 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
           if (!compact) ...[
             const GpuStatusBadge(),
             const SizedBox(width: 8),
-            const ProxyStatusBadge(),
             IconButton(
               tooltip: 'SmartEdit',
               onPressed: () => _openDock(_MobileEditorDock.smartEdit),
@@ -1646,7 +1656,7 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
         Expanded(
           child: MediaAssetGrid(
             assets: assets,
-            onAddToTimeline: (asset) => _addAssetToTimeline(asset),
+            onAddToTimeline: (asset) => _onMediaAssetTap(asset),
           ),
         ),
       ],
@@ -1875,6 +1885,129 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
     );
   }
 
+  /// Find an existing project asset with identical sampled content and the
+  /// same byte size. Size pre-filtering keeps this cheap; the sampled hash
+  /// prevents false positives from unrelated same-size files.
+  Future<MediaAssetModel?> _findDuplicateAsset(String copiedPath) async {
+    try {
+      final copied = File(copiedPath);
+      if (!await copied.exists()) return null;
+      final size = await copied.length();
+      if (size <= 0) return null;
+      final project = ref.read(currentProjectProvider);
+      if (project == null) return null;
+      final candidates = project.mediaAssets
+          .where(
+            (asset) =>
+                asset.fileSizeBytes == size &&
+                File(asset.filePath).existsSync(),
+          )
+          .toList();
+      if (candidates.isEmpty) return null;
+      final fingerprint =
+          await MediaLibraryService.sampledFingerprint(copiedPath);
+      for (final candidate in candidates) {
+        if (await MediaLibraryService.sampledFingerprint(candidate.filePath) ==
+            fingerprint) {
+          return candidate;
+        }
+      }
+    } catch (error) {
+      developer.log(
+        'Duplicate check failed: $error',
+        name: 'MediaLibrary',
+      );
+    }
+    return null;
+  }
+
+  /// Media-tab tap: missing files relink instead of adding a broken clip.
+  Future<void> _onMediaAssetTap(MediaAssetModel asset) async {
+    if (!File(asset.filePath).existsSync()) {
+      await _relinkMediaAsset(asset);
+      return;
+    }
+    await _addAssetToTimeline(asset);
+  }
+
+  Future<void> _relinkMediaAsset(MediaAssetModel asset) async {
+    final state = ref.read(editorProvider);
+    if (state.isImporting || state.isExporting || _exitInProgress) return;
+    final result = await FilePicker.platform.pickFiles(
+      type: FileType.custom,
+      allowedExtensions: const [
+        'mp4',
+        'mov',
+        'mkv',
+        'webm',
+        'avi',
+        'm4v',
+        'wmv',
+        'flv',
+        '3gp',
+        'mpg',
+        'mpeg',
+        'ts',
+        'mp3',
+        'wav',
+        'aac',
+        'm4a',
+        'ogg',
+        'flac',
+        'opus',
+        'wma',
+        'jpg',
+        'jpeg',
+        'png',
+        'gif',
+        'bmp',
+        'webp',
+      ],
+      allowMultiple: false,
+      withReadStream: true,
+    );
+    final file = result?.files.singleOrNull;
+    if (file == null || !mounted) return;
+    try {
+      final copy = await _mediaLibrary.copyIntoLibrary(
+        sourcePath: file.path ?? file.identifier ?? '',
+        fileName: file.name,
+        readStream: file.readStream,
+      );
+      final updated = asset.copyWith(
+        filePath: copy.path,
+        fileName: file.name,
+        clearThumbnail: true,
+      );
+      await ref.read(projectProvider.notifier).relinkMediaAsset(updated);
+      if (!mounted) return;
+      final project = ref.read(currentProjectProvider);
+      var clipStartMs = 0;
+      for (final track in project?.tracks ?? const <TrackModel>[]) {
+        for (final clip in track.clips) {
+          if (clip.assetId == updated.id) {
+            clipStartMs = clip.startMs;
+            break;
+          }
+        }
+      }
+      _queueMediaThumbnail(updated, clipStartMs);
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Relinked ${file.name}')),
+      );
+    } catch (error) {
+      developer.log(
+        'Media relink failed for ${asset.fileName}: $error',
+        name: 'MediaLibrary',
+      );
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Could not relink that media file.')),
+        );
+      }
+    }
+  }
+
   /// Queue real thumbnail rendering one asset at a time. A multi-select must
   /// not enqueue twenty concurrent full-resolution decodes on the UI path.
   void _queueMediaThumbnail(MediaAssetModel asset, int timelineStartMs) {
@@ -1920,6 +2053,36 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
           await ref
               .read(projectProvider.notifier)
               .updateMediaThumbnail(job.asset.id, thumbnail.path);
+
+          // Filmstrip tiles at real timestamps inside the clip, generated by
+          // the same single worker so a multi-select stays bounded.
+          final durationMs = job.asset.durationMs ?? 0;
+          final tileCount = durationMs >= 60000
+              ? 6
+              : durationMs >= 20000
+                  ? 4
+                  : durationMs >= 5000
+                      ? 2
+                      : 0;
+          for (var i = 0; i < tileCount; i++) {
+            if (!mounted ||
+                ref.read(currentProjectProvider)?.id != job.projectId) {
+              break;
+            }
+            final offset = (((i + 0.5) / tileCount) * durationMs)
+                .round()
+                .clamp(0, math.max(0, durationMs - 1));
+            final tileBytes = await EngineService.instance.api.getFramePreview(
+              timeMs: BigInt.from(job.timelineStartMs + offset),
+              maxWidth: 320,
+            );
+            if (tileBytes.isEmpty) continue;
+            await _mediaLibrary.writeFilmstripTile(
+              assetId: job.asset.id,
+              index: i,
+              jpegBytes: tileBytes,
+            );
+          }
         } catch (error) {
           developer.log(
             'Thumbnail generation failed for ${job.asset.fileName}: $error',
@@ -2258,10 +2421,20 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
       var timelineAddedCount = 0;
       final failedFiles = <String>[];
       final timelineFailures = <String>[];
+      final duplicateNames = <String>[];
       final thumbnailJobs = <({MediaAssetModel asset, int startMs})>[];
       String? replacementError;
-      for (final pickedFile in pickedFiles) {
+      for (var fileIndex = 0; fileIndex < pickedFiles.length; fileIndex++) {
+        final pickedFile = pickedFiles[fileIndex];
         if (!sameProject()) return;
+        if (mounted) {
+          setState(() {
+            _importTotalCount = pickedFiles.length;
+            _importDoneCount = fileIndex;
+            _importStatusLabel =
+                'Importing ${fileIndex + 1} of ${pickedFiles.length}: ${pickedFile.name}';
+          });
+        }
         try {
           final sourcePath = pickedFile.path ?? '';
           if (sourcePath.isEmpty && pickedFile.readStream == null) {
@@ -2278,32 +2451,49 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
             return;
           }
 
-          final assetInfo = await editorNotifier.importMedia(copy.path);
-          if (assetInfo == null) {
+          MediaAssetModel? importedAsset;
+          final duplicate = await _findDuplicateAsset(copy.path);
+          if (!sameProject()) {
             await copy.delete();
-            throw StateError('The editing engine could not read this format.');
+            return;
           }
+          if (duplicate != null) {
+            // Identical bytes are already in the project: drop the extra
+            // copy and reuse the existing asset/clips instead of importing
+            // (and transcoding) the same media again.
+            await copy.delete();
+            importedAsset = duplicate;
+            duplicateNames.add(pickedFile.name);
+            importedCount++;
+          } else {
+            final assetInfo = await editorNotifier.importMedia(copy.path);
+            if (assetInfo == null) {
+              await copy.delete();
+              throw StateError(
+                  'The editing engine could not read this format.');
+            }
 
-          if (!sameProject()) return;
-          await ref.read(projectProvider.notifier).importMedia(
-                assetInfo.filePath,
-                pickedFile.name,
-                _mediaTypeFromString(assetInfo.mediaType),
-                assetId: assetInfo.id,
-                durationMs: assetInfo.durationMs?.toInt(),
-                width: assetInfo.width?.toInt(),
-                height: assetInfo.height?.toInt(),
-                fileSizeBytes: assetInfo.fileSizeBytes.toInt(),
-                codec: assetInfo.codec,
-                bitrate: assetInfo.bitrate?.toInt(),
-              );
-          importedCount++;
+            if (!sameProject()) return;
+            await ref.read(projectProvider.notifier).importMedia(
+                  assetInfo.filePath,
+                  pickedFile.name,
+                  _mediaTypeFromString(assetInfo.mediaType),
+                  assetId: assetInfo.id,
+                  durationMs: assetInfo.durationMs?.toInt(),
+                  width: assetInfo.width?.toInt(),
+                  height: assetInfo.height?.toInt(),
+                  fileSizeBytes: assetInfo.fileSizeBytes.toInt(),
+                  codec: assetInfo.codec,
+                  bitrate: assetInfo.bitrate?.toInt(),
+                );
+            importedCount++;
 
-          final importedAsset = ref
-              .read(currentProjectProvider)
-              ?.mediaAssets
-              .where((asset) => asset.id == assetInfo.id)
-              .firstOrNull;
+            importedAsset = ref
+                .read(currentProjectProvider)
+                ?.mediaAssets
+                .where((asset) => asset.id == assetInfo.id)
+                .firstOrNull;
+          }
           if (importedAsset == null) {
             timelineFailures.add(pickedFile.name);
             continue;
@@ -2333,7 +2523,13 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
           } else {
             timelineFailures.add(pickedFile.name);
           }
+          if (mounted) {
+            setState(() => _importDoneCount = fileIndex + 1);
+          }
         } catch (error, stackTrace) {
+          if (mounted) {
+            setState(() => _importDoneCount = fileIndex + 1);
+          }
           failedFiles.add(pickedFile.name);
           developer.log(
             'Media import failed for ${pickedFile.name}',
@@ -2359,6 +2555,11 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
               : asOverlay
                   ? 'Added $timelineAddedCount overlay${timelineAddedCount == 1 ? '' : 's'} at the playhead.'
                   : 'Added $timelineAddedCount item${timelineAddedCount == 1 ? '' : 's'} to the timeline.',
+        );
+      }
+      if (duplicateNames.isNotEmpty) {
+        messages.add(
+          'Already in project: ${duplicateNames.take(2).join(', ')}.',
         );
       }
       if (failedFiles.isNotEmpty) {
@@ -2395,6 +2596,11 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
     } finally {
       if (mounted) {
         editorNotifier.setImporting(false);
+        setState(() {
+          _importStatusLabel = null;
+          _importDoneCount = 0;
+          _importTotalCount = 0;
+        });
       }
       completion.complete();
       if (identical(_importCompletion, completion)) _importCompletion = null;

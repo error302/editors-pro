@@ -411,6 +411,17 @@ class EngineService {
     }
   }
 
+  /// Get the number of background proxy jobs queued or running.
+  Future<int> getPendingProxyCount() async {
+    if (!_initialized) return 0;
+    try {
+      return await _api!.getPendingProxyCount();
+    } catch (e) {
+      developer.log('getPendingProxyCount failed: $e', name: 'EngineService');
+      return 0;
+    }
+  }
+
   /// Enable or disable automatic proxy generation on import.
   Future<void> setAutoProxy(bool enabled) async {
     if (!_initialized) return;
