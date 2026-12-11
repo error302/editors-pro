@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:file_picker/file_picker.dart';
@@ -22,6 +23,7 @@ class LutBrowser extends StatefulWidget {
     required this.onIntensityChanged,
     super.key,
     this.initialIntensity = 1.0,
+    this.onClear,
   });
 
   /// Called with the parsed LUT data when the user picks one.
@@ -29,6 +31,9 @@ class LutBrowser extends StatefulWidget {
 
   /// Called when the user adjusts the LUT intensity (0.0–1.0).
   final void Function(double intensity) onIntensityChanged;
+
+  /// Called when the user removes the loaded LUT.
+  final VoidCallback? onClear;
 
   /// Initial intensity. Defaults to 1.0 (full LUT).
   final double initialIntensity;
@@ -51,20 +56,31 @@ class _LutBrowserState extends State<LutBrowser> {
   Future<void> _importLut() async {
     setState(() => _isLoading = true);
     try {
+      // Stream-based pick: SAF/content-URI selections often have no plain
+      // path, and the previous path-only read silently did nothing for them.
       final result = await FilePicker.platform.pickFiles(
         type: FileType.custom,
-        allowedExtensions: ['cube', '3dl'],
+        allowedExtensions: ['cube'],
+        withReadStream: true,
       );
       if (result == null || result.files.isEmpty) return;
 
-      final filePath = result.files.single.path;
-      if (filePath == null) return;
+      final file = result.files.single;
+      final String content;
+      if (file.readStream != null) {
+        final bytes = await file.readStream!
+            .fold<List<int>>(<int>[], (a, b) => a..addAll(b));
+        content = utf8.decode(bytes);
+      } else if (file.path != null) {
+        content = await File(file.path!).readAsString();
+      } else {
+        throw const FormatException('The selected LUT file could not be read.');
+      }
 
-      final content = await File(filePath).readAsString();
       final lutData = await lutLoadCubeContent(content: content);
-
+      if (!mounted) return;
       widget.onLutSelected(lutData);
-      setState(() => _loadedLutName = result.files.single.name);
+      setState(() => _loadedLutName = file.name);
     } catch (e) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
@@ -109,10 +125,23 @@ class _LutBrowserState extends State<LutBrowser> {
             const SizedBox(width: AppTheme.spacing8),
             if (_loadedLutName != null)
               Expanded(
-                child: Text(
-                  'Loaded: $_loadedLutName',
-                  style: Theme.of(context).textTheme.bodySmall,
-                  overflow: TextOverflow.ellipsis,
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: Text(
+                        'Loaded: $_loadedLutName',
+                        style: Theme.of(context).textTheme.bodySmall,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ),
+                    TextButton(
+                      onPressed: () {
+                        setState(() => _loadedLutName = null);
+                        widget.onClear?.call();
+                      },
+                      child: const Text('Remove'),
+                    ),
+                  ],
                 ),
               ),
           ],
@@ -128,10 +157,12 @@ class _LutBrowserState extends State<LutBrowser> {
           max: 1.0,
           divisions: 100,
           label: '${(_intensity * 100).round()}%',
-          onChanged: (v) {
-            setState(() => _intensity = v);
-            widget.onIntensityChanged(v);
-          },
+          onChanged: _loadedLutName == null
+              ? null
+              : (v) {
+                  setState(() => _intensity = v);
+                  widget.onIntensityChanged(v);
+                },
         ),
         const SizedBox(height: AppTheme.spacing8),
         Text(

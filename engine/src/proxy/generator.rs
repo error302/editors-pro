@@ -49,11 +49,10 @@ pub fn generate_proxy(
 
     let proxy_path = proxy_file_path(cache_dir, asset_id);
     let proxy_path_str = proxy_path.to_string_lossy().to_string();
-    let partial_path = {
-        let mut path = proxy_path.clone().into_os_string();
-        path.push(".partial");
-        std::path::PathBuf::from(path)
-    };
+    // Keep the .mp4 extension on the staging file: FFmpeg guesses the muxer
+    // from the extension, and a trailing ".partial" suffix makes output
+    // creation fail ("format not found") on device.
+    let partial_path = proxy_path.with_extension("partial.mp4");
     let partial_path_str = partial_path.to_string_lossy().to_string();
 
     // Get source video info using FFmpeg
@@ -269,9 +268,17 @@ fn transcode_with_ffmpeg(
     let mut output = ffmpeg::format::output(output_path)
         .map_err(|e| format!("Failed to create output: {}", e))?;
 
-    // Find the H.264 encoder
-    let codec =
-        ffmpeg::encoder::find(ffmpeg_next::codec::Id::H264).ok_or("H.264 encoder not found")?;
+    // Find the H.264 encoder. On Android this must be MediaCodec: the
+    // generic first-match encoder plus libx264-only preset/crf options fails
+    // to open there (verified on the S22: proxy dir created, then empty).
+    #[cfg(target_os = "android")]
+    let codec = ffmpeg::encoder::find_by_name("h264_mediacodec")
+        .or_else(|| ffmpeg::encoder::find(ffmpeg_next::codec::Id::H264))
+        .ok_or("H.264 encoder not found")?;
+    #[cfg(not(target_os = "android"))]
+    let codec = ffmpeg::encoder::find_by_name("libx264")
+        .or_else(|| ffmpeg::encoder::find(ffmpeg_next::codec::Id::H264))
+        .ok_or("H.264 encoder not found")?;
 
     // Create output video stream
     let mut output_video_stream = output
@@ -297,15 +304,20 @@ fn transcode_with_ffmpeg(
     encoder_ctx.set_time_base(encoder_time_base);
     encoder_ctx.set_format(ffmpeg_next::format::Pixel::YUV420P);
 
-    // Apply preset via codec options
-    let mut codec_opts = ffmpeg::Dictionary::new();
-    codec_opts.set("preset", "ultrafast");
-    codec_opts.set("crf", "23");
-
-    // Open the encoder
-    let mut encoder = encoder_ctx
-        .open_with(codec_opts)
-        .map_err(|e| format!("Failed to open encoder: {}", e))?;
+    // Open the encoder. MediaCodec accepts no preset/crf options (mirrors the
+    // export encoder); libx264 gets ultrafast for proxy throughput.
+    let mut encoder = if cfg!(target_os = "android") {
+        encoder_ctx
+            .open()
+            .map_err(|e| format!("Failed to open encoder: {}", e))?
+    } else {
+        let mut codec_opts = ffmpeg::Dictionary::new();
+        codec_opts.set("preset", "ultrafast");
+        codec_opts.set("crf", "23");
+        encoder_ctx
+            .open_with(codec_opts)
+            .map_err(|e| format!("Failed to open encoder: {}", e))?
+    };
 
     output_video_stream.set_time_base(encoder_time_base);
     output_video_stream.set_parameters(&encoder);

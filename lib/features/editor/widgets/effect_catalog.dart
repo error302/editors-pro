@@ -98,6 +98,18 @@ class _EffectCatalogState extends ConsumerState<EffectCatalog> {
     _loadPreferences();
     _loadCatalog();
     _loadMyLooks();
+    // CapCut behaviour: opening Effects targets the clip under the playhead
+    // when nothing is selected, so applying never silently no-ops. An
+    // explicitly selected audio/text clip is respected (hint shown instead).
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      if (ref.read(editorProvider).selectedClipId == null) {
+        final target = _playheadClipId();
+        if (target != null) {
+          ref.read(editorProvider.notifier).selectClip(target);
+        }
+      }
+    });
   }
 
   void _loadPreferences() {
@@ -222,12 +234,47 @@ class _EffectCatalogState extends ConsumerState<EffectCatalog> {
         track.clips.any((clip) => clip.id == clipId && !clip.locked));
   }
 
+  /// First unlocked visible video clip under the playhead, if any.
+  String? _playheadClipId() {
+    final project = ref.read(currentProjectProvider);
+    if (project == null) return null;
+    final timeMs = ref.read(editorProvider).currentTimeMs;
+    for (final track in project.tracks) {
+      if (track.trackType != TrackType.video ||
+          track.locked ||
+          !track.visible) {
+        continue;
+      }
+      for (final clip in track.clips) {
+        if (!clip.locked &&
+            timeMs >= clip.startMs &&
+            timeMs < clip.startMs + clip.durationMs) {
+          return clip.id;
+        }
+      }
+    }
+    return null;
+  }
+
+  /// Select the playhead clip when nothing is selected so an apply tap
+  /// never silently does nothing. A deliberately selected non-video clip
+  /// is respected (returns false) instead of being overridden.
+  bool _ensureTargetClip() {
+    final selectedId = ref.read(editorProvider).selectedClipId;
+    final project = ref.read(currentProjectProvider);
+    if (selectedId != null) return _isVisualClip(selectedId, project);
+    final target = _playheadClipId();
+    if (target == null) return false;
+    ref.read(editorProvider.notifier).selectClip(target);
+    return true;
+  }
+
   bool get _canEdit {
     final state = ref.read(editorProvider);
     return !_busy &&
         !state.isImporting &&
         !state.isExporting &&
-        _isVisualClip(state.selectedClipId, ref.read(currentProjectProvider));
+        _ensureTargetClip();
   }
 
   void _message(String message) {
@@ -587,8 +634,9 @@ class _EffectCatalogState extends ConsumerState<EffectCatalog> {
   @override
   Widget build(BuildContext context) {
     final state = ref.watch(editorProvider);
-    final supports =
-        _isVisualClip(state.selectedClipId, ref.watch(currentProjectProvider));
+    final supports = _isVisualClip(
+            state.selectedClipId, ref.watch(currentProjectProvider)) ||
+        (state.selectedClipId == null && _playheadClipId() != null);
     final enabled =
         supports && !_busy && !state.isImporting && !state.isExporting;
     ref.listen(editorProvider.select((state) => state.selectedClipId), (_, __) {
@@ -647,7 +695,7 @@ class _EffectCatalogState extends ConsumerState<EffectCatalog> {
                         items: [
                           'Looks',
                           constraints.maxWidth < 350 ? 'FX' : 'Visual FX',
-                          'Stack',
+                          'Applied',
                           'Saved',
                         ],
                         index: _tab,
@@ -1532,8 +1580,8 @@ class _EffectCatalogState extends ConsumerState<EffectCatalog> {
             const SizedBox(width: StudioSpace.x2),
             Expanded(
               child: Text(
-                'Select a photo or video clip on an unlocked video track to '
-                'use looks and adjustments.',
+                'Move the playhead over a video clip — effects apply to the '
+                'clip under the playhead automatically.',
                 style: const TextStyle(
                     fontSize: 11.5, color: StudioColors.textSecondary),
               ),

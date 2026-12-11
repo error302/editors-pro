@@ -37,6 +37,7 @@ import '../../../data/models/project_model.dart';
 import '../../projects/providers/project_provider.dart';
 import '../../settings/providers/settings_provider.dart';
 import '../providers/editor_provider.dart';
+import '../providers/proxy_provider.dart';
 import '../services/media_library_service.dart';
 import '../widgets/audio_loudness_meter.dart';
 // Phase F.2: pro videographer widgets
@@ -110,6 +111,9 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
   /// Phase F.5: the currently-loaded LUT (parsed JSON from lutLoadCubeContent).
   /// When non-null, the LUT is applied in the engine's get_frame via setActiveLut.
   Map<String, dynamic>? _loadedLutJson;
+
+  /// Latest computed scopes, shown inline in the Scopes panel.
+  ScopesData? _scopesData;
 
   /// Phase F.5: LUT application intensity (0.0 = no LUT, 1.0 = full LUT).
   double _lutIntensity = 1.0;
@@ -1038,7 +1042,8 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
   /// widget expects.
   Widget _buildScopesPanel(BuildContext context, EditorState state) {
     return ColorScopesPanel(
-      scopes: null, // computed on-demand via onRequestRefresh
+      scopes: _scopesData,
+      autoRefresh: true,
       onRequestRefresh: () => _refreshScopes(context, state),
     );
   }
@@ -1085,14 +1090,10 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
         frameBase64: frameB64,
       );
 
-      // Parse into the ScopesData DTO
+      // Parse into the ScopesData DTO and show it inline in the panel.
       final scopes = _parseScopesResult(result);
-      if (!context.mounted) return;
-
-      // Show the scopes in a dialog (the panel widget itself is stateless
-      // and doesn't hold the scopes; in a future iteration, hoist scopes
-      // into EditorState for live preview).
-      _showScopesDialog(context, scopes);
+      if (!context.mounted || !mounted) return;
+      setState(() => _scopesData = scopes);
     } catch (e) {
       developer.log('_refreshScopes failed: $e', name: 'ScopesPanel');
       if (!context.mounted) return;
@@ -1140,28 +1141,6 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
         blue: parseParadeChannel(rp['blue']),
       ),
       histogram: HistogramData(bins: histBins),
-    );
-  }
-
-  /// Phase F.3: show the computed scopes in a dialog. The dialog renders
-  /// the ColorScopesPanel in a larger size for detailed inspection.
-  void _showScopesDialog(BuildContext context, ScopesData scopes) {
-    showDialog(
-      context: context,
-      builder: (ctx) => Dialog(
-        child: SizedBox(
-          width: 600,
-          height: 500,
-          child: Padding(
-            padding: const EdgeInsets.all(AppTheme.spacing16),
-            child: ColorScopesPanel(
-              scopes: scopes,
-              onRequestRefresh: () =>
-                  _refreshScopes(context, ref.read(editorProvider)),
-            ),
-          ),
-        ),
-      ),
     );
   }
 
@@ -1364,6 +1343,10 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
       onIntensityChanged: (intensity) {
         _lutIntensity = intensity;
         _applyActiveLut();
+      },
+      onClear: () async {
+        _loadedLutJson = null;
+        await _applyActiveLut();
       },
     );
   }
@@ -2547,6 +2530,9 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
       for (final job in thumbnailJobs) {
         _queueMediaThumbnail(job.asset, job.startMs);
       }
+      // Pick up any native proxy work queued by the import so the preview
+      // badge starts polling without waiting for a manual refresh.
+      unawaited(ref.read(proxyProvider.notifier).refreshProxyInfo());
       final messages = <String>[];
       if (timelineAddedCount > 0) {
         messages.add(

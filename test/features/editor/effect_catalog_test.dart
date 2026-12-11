@@ -284,8 +284,8 @@ void main() {
       final notifier = await pump(tester, trackType: type, initialLook: true);
       // The library is visible but inert: tiles keep their labels and never
       // pretend to accept an edit on a track that cannot carry video.
-      expect(
-          find.textContaining('Select a photo or video clip'), findsOneWidget);
+      expect(find.textContaining('Move the playhead over a video clip'),
+          findsOneWidget);
       expect(find.byKey(const ValueKey('look-warm')), findsOneWidget);
       expect(
           tester
@@ -322,7 +322,8 @@ void main() {
     final adjustment =
         tester.widget<StudioPressable>(find.byKey(const ValueKey('fx-Hue')));
     expect(adjustment.onTap, isNull);
-    expect(find.textContaining('Select a photo or video clip'), findsOneWidget);
+    expect(find.textContaining('Move the playhead over a video clip'),
+        findsOneWidget);
   });
 
   testWidgets('look collections keep native looks and effects separate',
@@ -463,7 +464,7 @@ void main() {
     expect(notifier.applied, ['warm']);
     expect(find.text('Native look rejected'), findsOneWidget);
     expect(find.text('Intensity'), findsNothing);
-    expect(find.textContaining('Applied'), findsNothing);
+    expect(find.textContaining('Applied top to bottom'), findsNothing);
   });
 
   testWidgets(

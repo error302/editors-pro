@@ -37,6 +37,10 @@ class _ProxyStatusBadgeState extends ConsumerState<ProxyStatusBadge> {
   Future<void> _loadAndMaybePoll() async {
     await ref.read(proxyProvider.notifier).loadSettings();
     if (!mounted || ref.read(proxyProvider).pendingProxyCount == 0) return;
+    _startPolling();
+  }
+
+  void _startPolling() {
     _pollTimer?.cancel();
     _pollTimer = Timer.periodic(const Duration(seconds: 1), (_) async {
       await ref.read(proxyProvider.notifier).refreshProxyInfo();
@@ -49,6 +53,13 @@ class _ProxyStatusBadgeState extends ConsumerState<ProxyStatusBadge> {
 
   @override
   Widget build(BuildContext context) {
+    // A proxy queued after this badge mounted (e.g. a fresh import) must
+    // start polling even though the initial load saw an idle engine.
+    ref.listen<ProxyState>(proxyProvider, (_, next) {
+      if (next.pendingProxyCount > 0 && _pollTimer == null) {
+        _startPolling();
+      }
+    });
     final proxyState = ref.watch(proxyProvider);
 
     // If proxy quality is off, don't show the badge

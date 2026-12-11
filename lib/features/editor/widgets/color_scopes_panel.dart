@@ -21,6 +21,7 @@ class ColorScopesPanel extends StatefulWidget {
     required this.onRequestRefresh,
     super.key,
     this.scopes,
+    this.autoRefresh = false,
   });
 
   /// Called when the user wants to refresh the scopes from the current frame.
@@ -32,12 +33,25 @@ class ColorScopesPanel extends StatefulWidget {
   /// If null, the widget shows a placeholder prompting the user to refresh.
   final ScopesData? scopes;
 
+  /// Compute scopes once when the panel opens instead of waiting for a tap.
+  final bool autoRefresh;
+
   @override
   State<ColorScopesPanel> createState() => _ColorScopesPanelState();
 }
 
 class _ColorScopesPanelState extends State<ColorScopesPanel> {
   ScopeType _selected = ScopeType.waveform;
+
+  @override
+  void initState() {
+    super.initState();
+    if (widget.autoRefresh && widget.scopes == null) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) widget.onRequestRefresh();
+      });
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
