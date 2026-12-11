@@ -47,9 +47,14 @@ pub fn generate_proxy(
     std::fs::create_dir_all(&proxy_dir)
         .map_err(|e| format!("Failed to create proxy cache directory: {}", e))?;
 
-    let proxy_filename = format!("{}_proxy.mp4", sanitize_filename(asset_id));
-    let proxy_path = proxy_dir.join(&proxy_filename);
+    let proxy_path = proxy_file_path(cache_dir, asset_id);
     let proxy_path_str = proxy_path.to_string_lossy().to_string();
+    let partial_path = {
+        let mut path = proxy_path.clone().into_os_string();
+        path.push(".partial");
+        std::path::PathBuf::from(path)
+    };
+    let partial_path_str = partial_path.to_string_lossy().to_string();
 
     // Get source video info using FFmpeg
     let (original_width, original_height) = get_video_dimensions(source_path)?;
@@ -58,15 +63,24 @@ pub fn generate_proxy(
     let (proxy_width, proxy_height) =
         calculate_proxy_dimensions(original_width, original_height, quality);
 
-    // Use FFmpeg CLI for transcoding (via command invocation for reliability)
+    // The final path is published only after a complete transcode. A killed
+    // job therefore cannot leave a partial MP4 for reopen-restore to adopt.
     let bitrate = proxy_bitrate(quality);
-    let output = transcode_with_ffmpeg(
+    let transcode_result = transcode_with_ffmpeg(
         source_path,
-        &proxy_path_str,
+        &partial_path_str,
         proxy_width,
         proxy_height,
         bitrate,
-    )?;
+    );
+    if let Err(error) = transcode_result {
+        let _ = std::fs::remove_file(&partial_path);
+        return Err(error);
+    }
+    if let Err(error) = std::fs::rename(&partial_path, &proxy_path) {
+        let _ = std::fs::remove_file(&partial_path);
+        return Err(format!("Failed to publish proxy file: {error}"));
+    }
 
     // Get the file size
     let file_size = std::fs::metadata(&proxy_path).map(|m| m.len()).unwrap_or(0);
@@ -84,6 +98,50 @@ pub fn generate_proxy(
         proxy_height,
         generated_at,
         file_size_bytes: file_size,
+    })
+}
+
+/// Deterministic cache location shared by generation and project reopen.
+pub(crate) fn proxy_file_path(cache_dir: &str, asset_id: &str) -> std::path::PathBuf {
+    Path::new(cache_dir)
+        .join("proxies")
+        .join(format!("{}_proxy.mp4", sanitize_filename(asset_id)))
+}
+
+/// Restore an already complete proxy without probing or re-transcoding it.
+/// The app-owned asset ID and immutable library copy make this path stable.
+pub(crate) fn cached_proxy_metadata(
+    asset_id: &str,
+    source_path: &str,
+    original_width: u32,
+    original_height: u32,
+    quality: ProxyQuality,
+    cache_dir: &str,
+) -> Option<ProxyMetadata> {
+    let proxy_path = proxy_file_path(cache_dir, asset_id);
+    let file = std::fs::metadata(&proxy_path).ok()?;
+    if !file.is_file() || file.len() == 0 {
+        return None;
+    }
+    let (proxy_width, proxy_height) =
+        calculate_proxy_dimensions(original_width, original_height, quality);
+    let generated_at = file
+        .modified()
+        .ok()
+        .and_then(|modified| modified.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|duration| duration.as_secs() as i64)
+        .unwrap_or(0);
+    Some(ProxyMetadata {
+        original_asset_id: asset_id.to_string(),
+        original_path: source_path.to_string(),
+        proxy_path: proxy_path.to_string_lossy().to_string(),
+        quality,
+        original_width,
+        original_height,
+        proxy_width,
+        proxy_height,
+        generated_at,
+        file_size_bytes: file.len(),
     })
 }
 

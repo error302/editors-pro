@@ -3,6 +3,7 @@ import 'dart:developer' as developer;
 
 import 'package:editors_pro/src/rust/api/bridge_api.dart';
 import 'package:editors_pro/src/rust/frb_generated.dart';
+import 'package:path_provider/path_provider.dart';
 
 // Re-export ProxyInfo so consumers don't need to import the bridge
 typedef EngineProxyInfo = ProxyInfo;
@@ -82,6 +83,17 @@ class EngineService {
       // If the engine is in noOp mode, skip native initialization.
       if (engineApi.isEngineAvailable) {
         await engineApi.initialize();
+        try {
+          final cacheDirectory = await getApplicationCacheDirectory();
+          await engineApi.setCacheDir(path: cacheDirectory.path);
+        } catch (error) {
+          // Proxy generation can still use the native fallback, but an
+          // explicit app-cache directory is the reliable Android location.
+          developer.log(
+            'Could not set native proxy cache directory: $error',
+            name: 'EngineService',
+          );
+        }
       } else {
         developer.log(
           'Engine is in noOp mode — skipping native initialization',

@@ -288,6 +288,29 @@ class ProjectNotifier extends StateNotifier<ProjectState> {
     state = state.copyWith(currentProject: updatedProject);
   }
 
+  /// Attach a real decoded thumbnail without changing source media or the
+  /// native asset ID. Safe to call when a background thumbnail finishes late;
+  /// a stale result for another open project is ignored.
+  Future<void> updateMediaThumbnail(String assetId, String thumbnailPath) {
+    return _serialize(() async {
+      final project = state.currentProject;
+      if (project == null) return;
+      final assets = project.mediaAssets;
+      final index = assets.indexWhere((asset) => asset.id == assetId);
+      if (index < 0 || assets[index].thumbnailPath == thumbnailPath) return;
+      final updatedAsset = assets[index].copyWith(thumbnailPath: thumbnailPath);
+      await _repo.addMediaAsset(project.id, updatedAsset);
+      if (state.currentProject?.id != project.id) return;
+      final updatedAssets = List<MediaAssetModel>.of(assets);
+      updatedAssets[index] = updatedAsset;
+      state = state.copyWith(
+        currentProject: state.currentProject!.copyWith(
+          mediaAssets: updatedAssets,
+        ),
+      );
+    });
+  }
+
   /// Add a clip to a track — updates the Flutter model (engine handles
   /// the actual clip creation via EditorNotifier).
   void addClipToTrack(String trackId, ClipModel clip) {

@@ -1,13 +1,45 @@
 # Editors Pro — Progress Ledger
 
-**Last updated** 8 December 2026
+**Last updated** 11 December 2026
 **Branch** `codex/android-apk-build-fix`
-**Session baseline commit** `b5f55bbd` (feature work below is uncommitted at
-the time of writing; see the commit that follows this document).
+**Session baseline commit** `0683246d` (media ingest/proxy slice below was
+uncommitted at the time of writing).
 
 This ledger records what was actually run. A check is "host-verified" when the
 named command passed on the host; "device-verified" requires a named Android
 device/emulator run. Implementation alone is not completion.
+
+## Session entry — immediate gallery, media thumbnails and background proxies — 11 December 2026
+
+Owner/videographer feedback: adding media did not feel like CapCut's immediate gallery, loaded media looked legacy, and inserted media lagged.
+
+**Confirmed causes**
+
+- The editor Media tab rendered generic 64×48 icon rows and video import never populated the existing thumbnail field.
+- `import_media` synchronously transcoded an entire >1080p source to a proxy before returning.
+- Even after generation, preview decoding ignored the proxy and always opened the original; the frame-cache key also lacked the resolved source path.
+
+**Change**
+
+- Preserved the direct Android Photo Picker (`pickMultipleMedia`) for New video/Add media; no second home-grown gallery was added.
+- Added `MediaAssetGrid`: adaptive real-media cards with decoded thumbnails, duration, resolution and type; honest icon fallback while/if decoding fails.
+- Video thumbnails now render through the native preview path one job at a time, publish atomically to `media/thumbnails`, and persist their path without changing the stable asset ID.
+- High-resolution proxies now run on one lazily started native worker. Import returns after probing; a complete proxy is adopted only if it still matches the active project/source, and completed proxies are reused after reopen.
+- Preview may use a ready proxy; export explicitly forces originals. Frame-cache keys include the resolved path.
+- Recorded the evidence and remaining device gate in [EDITING_AUDIT.md](EDITING_AUDIT.md).
+
+**Verification**
+
+- Focused Flutter import/media/timeline/provider/AV-sync/preview tests: **71 passed**.
+- Full Flutter suite: **508 passed, 17 failed**. The identical 17 failures reproduce on a clean detached worktree at baseline `0683246d`, so they are pre-existing and not claimed as fixed here.
+- Rust library tests: **1041 passed, 0 failed**; proxy tests **21 passed** including new async adoption/stale-result/reopen tests.
+- Analyzer on changed Dart files: **0 errors, 0 warnings** (older informational lints remain).
+- Android arm64-v8a and x86_64 native release libraries rebuilt; debug APK built at
+  `build/app/outputs/flutter-apk/app-debug.apk` (171,128,863 bytes, SHA-256
+  `AF61ECC0FB128BDD6838D687E775C483A95AE08C6916FC92FC84778171E719C7`). Flutter now supplies the application-cache directory to the native proxy engine during initialization.
+- Device verification remains pending: no Android device/emulator was reachable during this session.
+
+**Next exact task:** on a connected Android device, import several current gallery clips (including >1080p), confirm thumbnails appear, playback position is monotonic for 30+ seconds, the proxy becomes ready without blocking import, and an export still uses the original source.
 
 ## Local processing and Studio workflow — 8 December 2026
 

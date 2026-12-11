@@ -120,6 +120,32 @@ void main() {
     expect(await imported.parent.list().length, 1);
   });
 
+  test('publishes a decoded thumbnail atomically under thumbnails', () async {
+    final thumbnail = await service.writeThumbnail(
+      assetId: 'asset/with unsafe:id',
+      jpegBytes: const [255, 216, 255, 217],
+    );
+
+    expect(
+        thumbnail.path,
+        contains(
+            '${Platform.pathSeparator}thumbnails${Platform.pathSeparator}'));
+    expect(thumbnail.path, endsWith('asset_with_unsafe_id.jpg'));
+    expect(await thumbnail.readAsBytes(), [255, 216, 255, 217]);
+    expect(await thumbnail.parent.list().length, 1);
+  });
+
+  test('rejects an empty decoded thumbnail without publishing a file',
+      () async {
+    await expectLater(
+      service.writeThumbnail(assetId: 'empty-thumb', jpegBytes: const []),
+      throwsA(isA<ArgumentError>()),
+    );
+
+    final media = Directory('${testDirectory.path}/media');
+    expect(await media.exists() ? await media.list().length : 0, 0);
+  });
+
   test('a provider stream failure leaves no partial or published asset',
       () async {
     Stream<List<int>> failingStream() async* {

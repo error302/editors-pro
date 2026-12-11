@@ -1,6 +1,6 @@
 # Editors Pro — Performance
 
-**Last updated** 6 December 2026
+**Last updated** 11 December 2026
 **Status** Measurement plan + known structural costs. Most device numbers are
 **not yet measured on the current build**.
 
@@ -17,13 +17,14 @@
 
 | Area | Cost | Source |
 | --- | --- | --- |
-| Preview request loop | ~66 ms timer ⇒ request ceiling ≈15 fps; in-flight requests are skipped | `preview_viewport.dart`, audit |
+| Preview request loop | 16 ms tick with project-frame de-duplication and in-flight suppression; playback uses a 720p-max JPEG preview | `preview_viewport.dart`, `get_frame_preview` |
 | RGBA frame size | 3840×2160×4 ≈ 32 MiB per frame before copies | audit |
-| Export frame path | Renders/resizes each frame before encode; copies are expensive | `engine/src/api/mod.rs`, audit |
+| Export frame path | Renders/resizes each frame before encode; copies are expensive. Preview proxies are explicitly excluded | `engine/src/api/mod.rs`, audit |
 | Audio | 100 ms chunks; bounded queue capped at ~3 s of samples | `AudioPlayerService`, `mix_audio_at_format` |
 | Metering (new) | One O(n) peak/RMS pass over each source segment plus the mixed chunk per `mix_audio` call | `engine/src/audio/mixer.rs` |
 | Decode | FFmpeg decode per requested frame; frame cache (LRU) mitigates scrubbing | `frame_cache`, audit |
-| Proxy | High-resolution media can generate proxies to reduce decode cost | `engine/src/proxy` |
+| Proxy | >1080p work is queued to one native worker after import returns; preview adopts only complete, project-matching results and export keeps originals | `engine/src/proxy`, `engine/src/api/mod.rs` |
+| Media thumbnails | Decoded through the native preview path one asset at a time, bounded to 480 px, atomically published and persisted | `editor_screen.dart`, `MediaLibraryService` |
 
 Metering note: the added pass runs only when audio is mixed (playback/export),
 not every Flutter frame. Per-track RMS sums squares in f64 for accuracy; if

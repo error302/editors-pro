@@ -41,6 +41,46 @@ class MediaLibraryService {
 
   final Directory? _storageDirectory;
 
+  Future<Directory> _mediaDirectory() async {
+    var storageDirectory = _storageDirectory;
+    if (storageDirectory == null && Platform.isAndroid) {
+      storageDirectory = await getExternalStorageDirectory();
+    }
+    storageDirectory ??= await getApplicationSupportDirectory();
+    final mediaDirectory =
+        Directory(p.join(storageDirectory.path, AppConstants.mediaDir));
+    await mediaDirectory.create(recursive: true);
+    return mediaDirectory;
+  }
+
+  /// Persist a real decoded JPEG thumbnail with an atomic rename. The source
+  /// media remains untouched and a zero-byte render is never published.
+  Future<File> writeThumbnail({
+    required String assetId,
+    required List<int> jpegBytes,
+  }) async {
+    if (assetId.isEmpty || jpegBytes.isEmpty) {
+      throw ArgumentError('A thumbnail needs an asset ID and JPEG bytes.');
+    }
+    final mediaDirectory = await _mediaDirectory();
+    final thumbnailDirectory =
+        Directory(p.join(mediaDirectory.path, 'thumbnails'));
+    await thumbnailDirectory.create(recursive: true);
+    final safeId = assetId.replaceAll(RegExp(r'[^A-Za-z0-9_-]'), '_');
+    final destination = File(p.join(thumbnailDirectory.path, '$safeId.jpg'));
+    final partial = File('${destination.path}.partial');
+    try {
+      await partial.writeAsBytes(jpegBytes, flush: true);
+      if (await partial.length() == 0) {
+        throw FileSystemException('The decoded thumbnail is empty.', assetId);
+      }
+      return await partial.rename(destination.path);
+    } catch (_) {
+      if (await partial.exists()) await partial.delete();
+      rethrow;
+    }
+  }
+
   Future<File> copyIntoLibrary({
     required String sourcePath,
     required String fileName,
@@ -74,15 +114,7 @@ class MediaLibraryService {
       input = source.openRead();
     }
 
-    var storageDirectory = _storageDirectory;
-    if (storageDirectory == null && Platform.isAndroid) {
-      storageDirectory = await getExternalStorageDirectory();
-    }
-    storageDirectory ??= await getApplicationSupportDirectory();
-    final mediaDirectory =
-        Directory(p.join(storageDirectory.path, AppConstants.mediaDir));
-    await mediaDirectory.create(recursive: true);
-
+    final mediaDirectory = await _mediaDirectory();
     final destination = File(
       p.join(mediaDirectory.path, '${const Uuid().v4()}$extension'),
     );

@@ -16,6 +16,8 @@ pub mod project_preview;
 mod bridge_api_tests;
 #[cfg(test)]
 mod commands_tests;
+#[cfg(test)]
+mod proxy_async_tests;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -88,6 +90,20 @@ struct VideoFrameRequest {
     time_ms: u64,
 }
 
+/// Completion message from a native proxy worker. The engine receives these
+/// without holding the project/decoder lock while FFmpeg transcodes.
+struct ProxyJobResult {
+    asset_id: String,
+    result: Result<crate::proxy::ProxyMetadata, String>,
+}
+
+struct ProxyJob {
+    asset_id: String,
+    source_path: String,
+    quality: ProxyQuality,
+    cache_dir: String,
+}
+
 /// The main engine API that Flutter interacts with
 pub struct EditorsProEngine {
     project: Option<Project>,
@@ -114,6 +130,15 @@ pub struct EditorsProEngine {
     cache_dir: String,
     /// Whether to automatically generate proxies when importing high-res media
     auto_proxy_enabled: bool,
+    /// Proxy generation runs off the engine thread. Results are collected by
+    /// preview calls only after the complete file exists.
+    proxy_result_sender: std::sync::mpsc::Sender<ProxyJobResult>,
+    proxy_result_receiver: std::sync::mpsc::Receiver<ProxyJobResult>,
+    /// Lazily created single-worker queue. One engine therefore runs at most
+    /// one background transcode at a time, regardless of selection size.
+    proxy_job_sender: Option<std::sync::mpsc::Sender<ProxyJob>>,
+    /// Prevents duplicate whole-file transcodes for the same asset.
+    pending_proxy_assets: std::collections::HashSet<String>,
     /// Phase B.12: decoded-frame cache.
     ///
     /// Keyed by `"{asset_id}:{source_time_ms}"`. Stores the most recently
@@ -164,6 +189,7 @@ pub use crate::project::TrackMixerState;
 impl EditorsProEngine {
     /// Create a new engine instance
     pub fn new() -> Self {
+        let (proxy_result_sender, proxy_result_receiver) = std::sync::mpsc::channel();
         Self {
             project: None,
             decoder: HardwareDecoder::new(),
@@ -178,6 +204,10 @@ impl EditorsProEngine {
             proxy_manager: ProxyManager::new(ProxyQuality::P480),
             cache_dir: String::new(),
             auto_proxy_enabled: true,
+            proxy_result_sender,
+            proxy_result_receiver,
+            proxy_job_sender: None,
+            pending_proxy_assets: std::collections::HashSet::new(),
             frame_cache: crate::storage::lru_cache::LruCache::with_budget_mb(256),
             marker_manager: crate::effects::markers::MarkerManager::new(),
             track_mixer_state: std::collections::HashMap::new(),
@@ -300,34 +330,13 @@ impl EditorsProEngine {
         let asset_id = asset.id.clone();
         project.add_media_asset(asset);
 
-        // Auto-proxy: if the resolution exceeds the threshold, generate
-        // a proxy in the background.  We only check video assets that
-        // have resolution metadata.
+        // High-resolution proxy generation is deliberately not on the import
+        // critical path. The old implementation transcoded the entire source
+        // here before the clip could appear on the timeline.
         if self.auto_proxy_enabled {
             if let (Some(w), Some(h)) = (asset_info.width, asset_info.height) {
                 if self.proxy_manager.should_generate_proxy(w, h) {
-                    log::info!(
-                        "Auto-proxy: asset {} ({}x{}) exceeds threshold, generating proxy…",
-                        asset_id,
-                        w,
-                        h
-                    );
-                    match self.generate_proxy(&asset_id, file_path) {
-                        Ok(proxy_path) => {
-                            log::info!(
-                                "Auto-proxy: generated proxy for asset {} at {}",
-                                asset_id,
-                                proxy_path
-                            );
-                        }
-                        Err(e) => {
-                            log::warn!(
-                                "Auto-proxy: failed to generate proxy for asset {}: {}",
-                                asset_id,
-                                e
-                            );
-                        }
-                    }
+                    self.queue_proxy_generation(&asset_id, file_path);
                 }
             }
         }
@@ -706,11 +715,22 @@ impl EditorsProEngine {
     /// RGBA pixel data. Callers that only need the bytes can destructure
     /// the result.
     pub fn get_frame(&mut self, time_ms: u64) -> Result<crate::decoder::FrameData, EngineError> {
+        self.get_frame_internal(time_ms, true)
+    }
+
+    /// Render a frame with an explicit source policy. Preview may use a ready
+    /// proxy; export must always pass `use_proxies = false`.
+    fn get_frame_internal(
+        &mut self,
+        time_ms: u64,
+        use_proxies: bool,
+    ) -> Result<crate::decoder::FrameData, EngineError> {
         if !self.initialized {
             return Err(EngineError::InvalidState(
                 "Engine not initialized".to_string(),
             ));
         }
+        self.collect_finished_proxies();
 
         // First, gather the information we need from the project (immutable borrow)
         let frame_requests = {
@@ -728,7 +748,7 @@ impl EditorsProEngine {
                     EngineError::DecoderError(format!("Missing media for clip {}", clip.id)))?;
                 Ok(VideoFrameRequest {
                     clip: clip.clone(),
-                    path: asset.file_path.clone(),
+                    path: self.resolve_asset_path(asset, use_proxies),
                     media_type: asset.media_type,
                     time_ms: sample_time,
                 })
@@ -782,6 +802,16 @@ impl EditorsProEngine {
         Ok(composed)
     }
 
+    fn resolve_asset_path(&self, asset: &MediaAsset, use_proxies: bool) -> String {
+        if use_proxies && asset.media_type == MediaType::Video {
+            self.proxy_manager
+                .preview_path(&asset.id, &asset.file_path)
+                .to_string()
+        } else {
+            asset.file_path.clone()
+        }
+    }
+
     fn decode_video_layer(&mut self, request: VideoFrameRequest) -> Result<CompositedLayer, EngineError> {
         let decoded = self.decode_asset_frame(
             &request.clip,
@@ -805,7 +835,8 @@ impl EditorsProEngine {
         } else {
             clip.trim_start_ms + (relative_time as f32 * clip.speed_at(relative_time)) as u64
         };
-        let cache_key = format!("{}:{}", clip.asset_id, source_time);
+        // Original and proxy frames must never share a cache entry.
+        let cache_key = format!("{}:{}:{}", clip.asset_id, source_time, file_path);
 
         if let Some(cached) = self.frame_cache.get(&cache_key) {
             log::trace!(
@@ -1040,7 +1071,9 @@ impl EditorsProEngine {
     /// This is the same logic as `get_frame()` but returns only the
     /// RGBA data without PNG encoding, which is what the encoder needs.
     fn render_export_frame(&mut self, time_ms: u64) -> Result<crate::decoder::FrameData, String> {
-        self.get_frame(time_ms).map_err(|error| error.to_string())
+        // Export always decodes originals, even when a preview proxy is ready.
+        self.get_frame_internal(time_ms, false)
+            .map_err(|error| error.to_string())
     }
 
     /// Undo the last action
@@ -1077,6 +1110,10 @@ impl EditorsProEngine {
         self.audio_cache.clear();
         self.frame_cache.clear();
         self.proxy_manager.clear();
+        self.pending_proxy_assets.clear();
+        // Completed workers are filtered against the newly active project in
+        // collect_finished_proxies; stale source paths are never adopted.
+        while self.proxy_result_receiver.try_recv().is_ok() {}
         if let Ok(mut reading) = self.last_loudness.lock() { *reading = None; }
         if let Ok(mut meters) = self.last_meters.lock() { *meters = None; }
         self.last_loudness_analysis_ms.store(0, std::sync::atomic::Ordering::Relaxed);
@@ -1090,6 +1127,7 @@ impl EditorsProEngine {
         let info = ProjectInfo::from_project(&project);
         self.project = Some(project);
         self.command_history.clear();
+        self.restore_cached_proxies();
         info
     }
 
@@ -2405,22 +2443,149 @@ impl EditorsProEngine {
 
     // ─── Proxy Workflow (Phase 10) ────────────────────────────────────
 
-    /// Generate a proxy for the given asset.
-    ///
-    /// Creates a lower-resolution copy of the source video for smooth
-    /// editing. The proxy is stored in the cache directory.
-    /// Returns the path to the generated proxy file.
-    pub fn generate_proxy(&mut self, asset_id: &str, source_path: &str) -> Result<String, String> {
-        let cache_dir = if self.cache_dir.is_empty() {
-            // Use a default cache directory
+    fn effective_cache_dir(&mut self) -> String {
+        if self.cache_dir.is_empty() {
             let dir = std::env::temp_dir().join("editors-pro").join("cache");
             let dir_str = dir.to_string_lossy().to_string();
             self.cache_dir = dir_str.clone();
             dir_str
         } else {
             self.cache_dir.clone()
-        };
+        }
+    }
 
+    fn proxy_worker_sender(&mut self) -> std::sync::mpsc::Sender<ProxyJob> {
+        if let Some(sender) = &self.proxy_job_sender {
+            return sender.clone();
+        }
+        let (job_sender, job_receiver) = std::sync::mpsc::channel::<ProxyJob>();
+        let result_sender = self.proxy_result_sender.clone();
+        std::thread::spawn(move || {
+            while let Ok(job) = job_receiver.recv() {
+                let result = crate::proxy::generator::generate_proxy(
+                    &job.source_path,
+                    &job.asset_id,
+                    job.quality,
+                    &job.cache_dir,
+                );
+                if result_sender
+                    .send(ProxyJobResult {
+                        asset_id: job.asset_id,
+                        result,
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+        self.proxy_job_sender = Some(job_sender.clone());
+        job_sender
+    }
+
+    /// Start queued native transcode work for an asset and return immediately.
+    /// Preview continues with the original until a complete proxy is received.
+    fn queue_proxy_generation(&mut self, asset_id: &str, source_path: &str) {
+        if self.proxy_manager.has_proxy(asset_id) ||
+            self.pending_proxy_assets.contains(asset_id)
+        {
+            return;
+        }
+        let job = ProxyJob {
+            asset_id: asset_id.to_string(),
+            source_path: source_path.to_string(),
+            quality: self.proxy_manager.quality(),
+            cache_dir: self.effective_cache_dir(),
+        };
+        self.pending_proxy_assets.insert(asset_id.to_string());
+        log::info!("Queueing background proxy for asset {asset_id}");
+        if self.proxy_worker_sender().send(job).is_err() {
+            self.pending_proxy_assets.remove(asset_id);
+            self.proxy_job_sender = None;
+            log::warn!("Proxy worker is unavailable for asset {asset_id}");
+        }
+    }
+
+    /// Adopt only completed proxies that still belong to the active project.
+    /// Stale workers from a previously open project cannot replace its media.
+    fn collect_finished_proxies(&mut self) {
+        while let Ok(completed) = self.proxy_result_receiver.try_recv() {
+            self.pending_proxy_assets.remove(&completed.asset_id);
+            match completed.result {
+                Ok(metadata) => {
+                    let belongs_to_project = self.project.as_ref().is_some_and(|project| {
+                        project.find_media_asset(&completed.asset_id).is_some_and(|asset| {
+                            asset.file_path == metadata.original_path
+                        })
+                    });
+                    if belongs_to_project && std::path::Path::new(&metadata.proxy_path).is_file() {
+                        log::info!(
+                            "Background proxy ready for asset {} at {}",
+                            completed.asset_id,
+                            metadata.proxy_path
+                        );
+                        self.proxy_manager.register_proxy(metadata);
+                        // Original/proxy frames have different cache identities;
+                        // clearing also releases the larger original RGBA frames.
+                        self.frame_cache.clear();
+                    } else {
+                        log::warn!(
+                            "Discarding stale proxy result for asset {}",
+                            completed.asset_id
+                        );
+                    }
+                }
+                Err(error) => {
+                    log::warn!(
+                        "Background proxy failed for asset {}: {}",
+                        completed.asset_id,
+                        error
+                    );
+                }
+            }
+        }
+    }
+
+    /// Reuse completed app-owned proxies after project reopen. Missing files
+    /// are ignored; export never depends on this cache.
+    fn restore_cached_proxies(&mut self) {
+        let cache_dir = self.effective_cache_dir();
+        let quality = self.proxy_manager.quality();
+        let assets = self.project.as_ref().map(|project| {
+            project.media_assets.iter()
+                .filter(|asset| asset.media_type == MediaType::Video)
+                .map(|asset| (
+                    asset.id.clone(),
+                    asset.file_path.clone(),
+                    asset.width.unwrap_or(0),
+                    asset.height.unwrap_or(0),
+                ))
+                .collect::<Vec<_>>()
+        }).unwrap_or_default();
+        for (asset_id, source_path, width, height) in assets {
+            if width == 0 || height == 0 || self.proxy_manager.has_proxy(&asset_id) {
+                continue;
+            }
+            if let Some(metadata) = crate::proxy::generator::cached_proxy_metadata(
+                &asset_id,
+                &source_path,
+                width,
+                height,
+                quality,
+                &cache_dir,
+            ) {
+                self.proxy_manager.register_proxy(metadata);
+            }
+        }
+    }
+
+    /// Generate a proxy for the given asset.
+    ///
+    /// Creates a lower-resolution copy of the source video for smooth
+    /// editing. The proxy is stored in the cache directory.
+    /// Returns the path to the generated proxy file.
+    pub fn generate_proxy(&mut self, asset_id: &str, source_path: &str) -> Result<String, String> {
+        let cache_dir = self.effective_cache_dir();
         let quality = self.proxy_manager.quality();
         let metadata =
             crate::proxy::generator::generate_proxy(source_path, asset_id, quality, &cache_dir)?;

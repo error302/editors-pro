@@ -1,8 +1,9 @@
 # Editors Pro — Feature Matrix
 
-**Snapshot** 6 December 2026
+**Snapshot** 11 December 2026
 **Evidence sources** host runs in [PROGRESS.md](PROGRESS.md),
-`docs/ANDROID_EDITOR_AUDIT_2026-11-21.md`, and the source tree.
+`docs/ANDROID_EDITOR_AUDIT_2026-11-21.md`, `docs/EDITING_AUDIT.md`, and the
+source tree.
 
 ## Status legend
 
@@ -24,6 +25,8 @@ device was attached during the 6 December 2026 session.
 | Feature | Status | Evidence / boundary |
 | --- | --- | --- |
 | Android content-URI import (video/audio/image) | ✅ | S22 walkthrough; `StorageIntegration.kt` |
+| Direct Android gallery multi-select + real media cards/thumbnails | 🟢 | Photo Picker remains the immediate gallery; `MediaAssetGrid` renders real decoded thumbnails/duration/resolution with bounded background generation. Current-build device walkthrough pending |
+| Background high-resolution preview proxies | 🟢 | Single native worker, stale-result rejection, preview-only adoption and reopen reuse; export forces originals. Rust proxy tests pass; device timing pending |
 | Composed preview from Rust renderer | ✅ | S22 decoded preview/export parity on fixtures |
 | Split at playhead | ✅ | Native + S22 |
 | Trim start/end, ripple delete | ✅ | Mobile toolbar; native workflow tests |
@@ -81,7 +84,7 @@ device was attached during the 6 December 2026 session.
 | --- | --- | --- |
 | Brightness/looks/manual grading | ✅ | S22 graded fixture |
 | Distinctive effects (grain, halation, chromatic aberration, VHS, light leak, duotone, bleach bypass, tilt-shift, glitch, posterize) | 🟢 | 21 native filters + 8 new looks; deterministic pixel-change tests; device preview check pending |
-| Preview playback rate | 🟡 | 66 ms cap removed (16 ms tick + in-flight suppression); device smoothness check pending |
+| Preview playback rate | 🟡 | 66 ms cap removed (16 ms tick + in-flight suppression); single AV clock and serialized transitions in source; ready proxies now feed preview while export uses originals. Repeat monotonic device measurement pending |
 | Real scopes (waveform/vectorscope) | 🟢 | `engine/src/analysis/scopes.rs`, bridge `computeScopes`, wired in editor |
 | LUT import/apply | 🟡 | Native LUT path; device preview/export parity unqualified |
 | Per-clip color controls and recipes | 🟢 | Native effect recipe + tests |

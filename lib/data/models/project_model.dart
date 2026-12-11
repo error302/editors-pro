@@ -377,6 +377,22 @@ class MediaAssetModel {
   final String? codec;
   final int? bitrate;
   final String? thumbnailPath;
+
+  MediaAssetModel copyWith({String? thumbnailPath}) {
+    return MediaAssetModel(
+      id: id,
+      filePath: filePath,
+      fileName: fileName,
+      mediaType: mediaType,
+      durationMs: durationMs,
+      width: width,
+      height: height,
+      fileSizeBytes: fileSizeBytes,
+      codec: codec,
+      bitrate: bitrate,
+      thumbnailPath: thumbnailPath ?? this.thumbnailPath,
+    );
+  }
 }
 
 /// Media type enum

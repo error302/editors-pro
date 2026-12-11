@@ -2336,6 +2336,10 @@ class EditorsProEngineApi {
     return await _call<void>('set_proxy_quality', {'quality': quality});
   }
 
+  Future<void> setCacheDir({required String path}) async {
+    return await _call<void>('set_cache_dir', {'path': path});
+  }
+
   Future<String> getProxyQuality() async {
     final result = await _call<dynamic>('get_proxy_quality', {});
     return result as String;

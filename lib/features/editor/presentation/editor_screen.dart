@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:collection';
 import 'dart:convert' show base64Encode;
 import 'dart:developer' as developer;
 import 'dart:typed_data' show ByteData, Endian, Uint8List;
@@ -49,6 +50,7 @@ import '../widgets/inspector_panel.dart';
 import '../widgets/keyframe_graph_editor.dart';
 import '../widgets/lut_browser.dart';
 import '../widgets/markers_panel.dart';
+import '../widgets/media_asset_grid.dart';
 import '../widgets/mobile_clip_tools.dart';
 import '../widgets/overlay_layout_panel.dart';
 import '../widgets/preview_viewport.dart';
@@ -92,6 +94,8 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
   bool _autoSaveChecking = false;
   Completer<void>? _importCompletion;
   final MediaLibraryService _mediaLibrary = MediaLibraryService();
+  final Queue<_ThumbnailJob> _thumbnailJobs = Queue<_ThumbnailJob>();
+  bool _thumbnailWorkerRunning = false;
   final _previewKey = GlobalKey();
   _MobileEditorDock? _mobileDock;
 
@@ -127,7 +131,8 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
     WidgetsBinding.instance.addPostFrameCallback((_) async {
       if (!mounted) return;
       await ref.read(editorProvider.notifier).initialize();
-      if (!mounted || widget.initialMedia.isEmpty ||
+      if (!mounted ||
+          widget.initialMedia.isEmpty ||
           ref.read(currentProjectProvider)?.id != widget.projectId) return;
       await _runMediaImport(() async => _fromImagePicker(widget.initialMedia));
     });
@@ -201,6 +206,7 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
   @override
   void dispose() {
     _autoSaveTimer?.cancel();
+    _thumbnailJobs.clear();
     WidgetsBinding.instance.removeObserver(this);
     super.dispose();
   }
@@ -475,8 +481,7 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
                 // On portrait phones the open tool panel replaces the dock so
                 // only one navigation layer is on screen. Short landscape
                 // keeps the dock beside the side-by-side panel.
-                if (mobile && mobileTools == null)
-                  mobileActions,
+                if (mobile && mobileTools == null) mobileActions,
               ],
             ],
           ),
@@ -1612,43 +1617,39 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
       );
     }
 
-    return ListView.builder(
-      padding: const EdgeInsets.all(8),
-      itemCount: assets.length + 1, // +1 for import actions
-      itemBuilder: (context, index) {
-        if (index == 0) {
-          return Padding(
-            padding: const EdgeInsets.all(8),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                OutlinedButton.icon(
-                  onPressed: () => _importMedia(),
-                  icon: const Icon(Icons.photo_library_outlined, size: 18),
-                  label: const Text('Choose from Gallery'),
-                  style: OutlinedButton.styleFrom(
-                    minimumSize: const Size.fromHeight(44),
-                  ),
+    return Column(
+      children: [
+        Padding(
+          padding: const EdgeInsets.fromLTRB(12, 8, 12, 0),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              OutlinedButton.icon(
+                onPressed: () => _importMedia(),
+                icon: const Icon(Icons.photo_library_outlined, size: 18),
+                label: const Text('Choose from Gallery'),
+                style: OutlinedButton.styleFrom(
+                  minimumSize: const Size.fromHeight(44),
                 ),
-                Align(
-                  alignment: Alignment.center,
-                  child: TextButton.icon(
-                    onPressed: () => _browseMediaFiles(),
-                    icon: const Icon(Icons.folder_open, size: 18),
-                    label: const Text('Browse files'),
-                  ),
+              ),
+              Align(
+                alignment: Alignment.center,
+                child: TextButton.icon(
+                  onPressed: () => _browseMediaFiles(),
+                  icon: const Icon(Icons.folder_open, size: 18),
+                  label: const Text('Browse files'),
                 ),
-              ],
-            ),
-          );
-        }
-
-        final asset = assets[index - 1];
-        return _MediaAssetItem(
-          asset: asset,
-          onAddToTimeline: () => _addAssetToTimeline(asset),
-        );
-      },
+              ),
+            ],
+          ),
+        ),
+        Expanded(
+          child: MediaAssetGrid(
+            assets: assets,
+            onAddToTimeline: (asset) => _addAssetToTimeline(asset),
+          ),
+        ),
+      ],
     );
   }
 
@@ -1874,6 +1875,66 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
     );
   }
 
+  /// Queue real thumbnail rendering one asset at a time. A multi-select must
+  /// not enqueue twenty concurrent full-resolution decodes on the UI path.
+  void _queueMediaThumbnail(MediaAssetModel asset, int timelineStartMs) {
+    if (asset.mediaType == MediaType.audio) return;
+    final projectId = ref.read(currentProjectProvider)?.id;
+    if (projectId == null) return;
+    if (asset.mediaType == MediaType.image) {
+      unawaited(ref
+          .read(projectProvider.notifier)
+          .updateMediaThumbnail(asset.id, asset.filePath));
+      return;
+    }
+    if (asset.thumbnailPath != null && asset.thumbnailPath!.isNotEmpty) return;
+    _thumbnailJobs.add(_ThumbnailJob(
+      projectId: projectId,
+      asset: asset,
+      timelineStartMs: timelineStartMs,
+    ));
+    unawaited(_drainThumbnailJobs());
+  }
+
+  Future<void> _drainThumbnailJobs() async {
+    if (_thumbnailWorkerRunning) return;
+    _thumbnailWorkerRunning = true;
+    try {
+      while (mounted && _thumbnailJobs.isNotEmpty) {
+        final job = _thumbnailJobs.removeFirst();
+        if (ref.read(currentProjectProvider)?.id != job.projectId) continue;
+        try {
+          final bytes = await EngineService.instance.api.getFramePreview(
+            timeMs: BigInt.from(job.timelineStartMs),
+            maxWidth: 480,
+          );
+          if (bytes.isEmpty) continue;
+          final thumbnail = await _mediaLibrary.writeThumbnail(
+            assetId: job.asset.id,
+            jpegBytes: bytes,
+          );
+          if (!mounted ||
+              ref.read(currentProjectProvider)?.id != job.projectId) {
+            continue;
+          }
+          await ref
+              .read(projectProvider.notifier)
+              .updateMediaThumbnail(job.asset.id, thumbnail.path);
+        } catch (error) {
+          developer.log(
+            'Thumbnail generation failed for ${job.asset.fileName}: $error',
+            name: 'MediaLibrary',
+          );
+        }
+      }
+    } finally {
+      _thumbnailWorkerRunning = false;
+      if (mounted && _thumbnailJobs.isNotEmpty) {
+        unawaited(_drainThumbnailJobs());
+      }
+    }
+  }
+
   // ─── "Add to Timeline" Implementation ───────────────────────────
 
   /// Add a media asset to the appropriate track on the timeline.
@@ -1884,6 +1945,7 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
   Future<bool> _addAssetToTimeline(
     MediaAssetModel asset, {
     bool showFeedback = true,
+    ValueChanged<int>? onAdded,
   }) async {
     final project = ref.read(currentProjectProvider);
     if (project == null) return false;
@@ -1952,6 +2014,7 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
         durationMs: clipDurationMs,
       );
       ref.read(projectProvider.notifier).addClipToTrack(targetTrack.id, clip);
+      onAdded?.call(lastClipEnd);
 
       if (showFeedback && mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
@@ -2089,8 +2152,9 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
     }, asOverlay: asOverlay);
   }
 
-  List<_PickedMedia> _fromImagePicker(List<XFile> files) =>
-      files.map((file) => _PickedMedia(path: file.path, name: file.name)).toList();
+  List<_PickedMedia> _fromImagePicker(List<XFile> files) => files
+      .map((file) => _PickedMedia(path: file.path, name: file.name))
+      .toList();
 
   Future<void> _importAudio() async {
     await _runMediaImport(() async {
@@ -2194,6 +2258,7 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
       var timelineAddedCount = 0;
       final failedFiles = <String>[];
       final timelineFailures = <String>[];
+      final thumbnailJobs = <({MediaAssetModel asset, int startMs})>[];
       String? replacementError;
       for (final pickedFile in pickedFiles) {
         if (!sameProject()) return;
@@ -2244,13 +2309,22 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
             continue;
           }
 
+          var timelineStartMs = playhead;
           final added = replacementClipId != null
               ? await editorNotifier.replaceClipSource(
                   replacementClipId, importedAsset.id)
               : asOverlay
                   ? await editorNotifier.addOverlay(importedAsset.id, playhead)
-                  : await _addAssetToTimeline(importedAsset,
-                      showFeedback: false);
+                  : await _addAssetToTimeline(
+                      importedAsset,
+                      showFeedback: false,
+                      onAdded: (startMs) => timelineStartMs = startMs,
+                    );
+          if (added) {
+            thumbnailJobs.add(
+              (asset: importedAsset, startMs: timelineStartMs),
+            );
+          }
           if (!added && replacementClipId != null) {
             replacementError = ref.read(editorProvider).lastError;
           }
@@ -2274,6 +2348,9 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
       final projectSaved = importedCount == 0 ||
           await ref.read(projectProvider.notifier).saveCurrentProject();
       if (!mounted) return;
+      for (final job in thumbnailJobs) {
+        _queueMediaThumbnail(job.asset, job.startMs);
+      }
       final messages = <String>[];
       if (timelineAddedCount > 0) {
         messages.add(
@@ -2348,138 +2425,16 @@ class _PickedMedia {
   final Stream<List<int>>? readStream;
 }
 
-class _MediaAssetItem extends StatelessWidget {
-  const _MediaAssetItem({
+class _ThumbnailJob {
+  const _ThumbnailJob({
+    required this.projectId,
     required this.asset,
-    required this.onAddToTimeline,
+    required this.timelineStartMs,
   });
+
+  final String projectId;
   final MediaAssetModel asset;
-  final VoidCallback onAddToTimeline;
-
-  @override
-  Widget build(BuildContext context) {
-    final isVideo = asset.mediaType == MediaType.video;
-    final isAudio = asset.mediaType == MediaType.audio;
-
-    return Card(
-      margin: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-      color: AppTheme.surfaceVariant,
-      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
-      child: InkWell(
-        borderRadius: BorderRadius.circular(8),
-        onTap: onAddToTimeline,
-        child: Padding(
-          padding: const EdgeInsets.all(8),
-          child: Row(
-            children: [
-              // Thumbnail
-              Container(
-                width: 64,
-                height: 48,
-                decoration: BoxDecoration(
-                  color: isVideo
-                      ? AppTheme.videoTrackColor.withValues(alpha: 0.15)
-                      : isAudio
-                          ? AppTheme.audioTrackColor.withValues(alpha: 0.15)
-                          : AppTheme.primary.withValues(alpha: 0.15),
-                  borderRadius: BorderRadius.circular(6),
-                ),
-                child: Stack(
-                  alignment: Alignment.center,
-                  children: [
-                    Icon(
-                      isVideo
-                          ? Icons.videocam
-                          : isAudio
-                              ? Icons.audiotrack
-                              : Icons.image,
-                      color: isVideo
-                          ? AppTheme.videoTrackColor
-                          : isAudio
-                              ? AppTheme.audioTrackColor
-                              : AppTheme.primary,
-                      size: 24,
-                    ),
-                    if (asset.durationMs != null)
-                      Positioned(
-                        bottom: 2,
-                        right: 4,
-                        child: Container(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 4,
-                            vertical: 1,
-                          ),
-                          decoration: BoxDecoration(
-                            color: Colors.black87,
-                            borderRadius: BorderRadius.circular(3),
-                          ),
-                          child: Text(
-                            Duration(milliseconds: asset.durationMs!).formatted,
-                            style: const TextStyle(
-                              fontSize: 9,
-                              color: Colors.white,
-                              fontWeight: FontWeight.w600,
-                            ),
-                          ),
-                        ),
-                      ),
-                  ],
-                ),
-              ),
-              const SizedBox(width: 10),
-              // Info
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      asset.fileName,
-                      style: context.textTheme.bodySmall
-                          ?.copyWith(fontWeight: FontWeight.w500),
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                    ),
-                    const SizedBox(height: 2),
-                    Text(
-                      [
-                        if (asset.width != null && asset.height != null)
-                          '${asset.width}×${asset.height}',
-                        if (asset.durationMs != null)
-                          Duration(milliseconds: asset.durationMs!).formatted,
-                        if (asset.fileSizeBytes > 0)
-                          _formatBytes(asset.fileSizeBytes),
-                      ].join(' · '),
-                      style: context.textTheme.labelSmall
-                          ?.copyWith(color: AppTheme.textSecondary),
-                    ),
-                  ],
-                ),
-              ),
-              // Add button
-              Container(
-                width: 32,
-                height: 32,
-                decoration: BoxDecoration(
-                  color: AppTheme.primary.withValues(alpha: 0.15),
-                  borderRadius: BorderRadius.circular(6),
-                ),
-                child: const Icon(Icons.add, size: 18, color: AppTheme.primary),
-              ),
-            ],
-          ),
-        ),
-      ),
-    );
-  }
-
-  String _formatBytes(int bytes) {
-    if (bytes >= 1073741824) {
-      return '${(bytes / 1073741824).toStringAsFixed(1)} GB';
-    }
-    if (bytes >= 1048576) return '${(bytes / 1048576).toStringAsFixed(1)} MB';
-    if (bytes >= 1024) return '${(bytes / 1024).toStringAsFixed(1)} KB';
-    return '$bytes B';
-  }
+  final int timelineStartMs;
 }
 
 // Note: _EffectCard replaced by EffectCatalog widget in effect_catalog.dart
