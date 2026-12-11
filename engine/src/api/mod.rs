@@ -146,6 +146,11 @@ pub struct EditorsProEngine {
     /// doesn't re-hit FFmpeg. Memory budget defaults to 256 MB; entries
     /// are evicted LRU when the budget is exceeded.
     frame_cache: crate::storage::lru_cache::LruCache<crate::decoder::FrameData>,
+    /// Last decoded source time per asset+path. Sequential playback frames
+    /// (≤100 ms after the previous one) skip the cache clone/put: they are
+    /// never reused, and cloning multi-megabyte RGBA frames at 30–60 fps is
+    /// pure overhead on the preview hot path.
+    last_decode_source_time: std::collections::HashMap<String, u64>,
     /// Phase F.3: timeline markers. Persisted in-memory; future versions
     /// should serialize to the .epp project file alongside tracks + clips.
     /// See engine/src/effects/markers.rs and persona/skills/.../SKILL.md.
@@ -209,6 +214,7 @@ impl EditorsProEngine {
             proxy_job_sender: None,
             pending_proxy_assets: std::collections::HashSet::new(),
             frame_cache: crate::storage::lru_cache::LruCache::with_budget_mb(256),
+            last_decode_source_time: std::collections::HashMap::new(),
             marker_manager: crate::effects::markers::MarkerManager::new(),
             track_mixer_state: std::collections::HashMap::new(),
             track_eq_settings: std::collections::HashMap::new(),
@@ -878,16 +884,27 @@ impl EditorsProEngine {
         };
 
         if cache_frames {
-            let frame_size_bytes =
-                u64::from(decoded.width) * u64::from(decoded.height) * 4;
-            self.frame_cache
-                .put(&cache_key, decoded.clone(), frame_size_bytes);
-            log::trace!(
-                "frame_cache MISS for asset {} @ {}ms ({} bytes)",
-                clip.asset_id,
-                source_time,
-                frame_size_bytes
-            );
+            let sequential_key = format!("{}:{}", clip.asset_id, file_path);
+            let sequential = self
+                .last_decode_source_time
+                .get(&sequential_key)
+                .is_some_and(|previous| {
+                    source_time >= *previous && source_time - *previous <= 100
+                });
+            self.last_decode_source_time
+                .insert(sequential_key, source_time);
+            if !sequential {
+                let frame_size_bytes =
+                    u64::from(decoded.width) * u64::from(decoded.height) * 4;
+                self.frame_cache
+                    .put(&cache_key, decoded.clone(), frame_size_bytes);
+                log::trace!(
+                    "frame_cache MISS for asset {} @ {}ms ({} bytes)",
+                    clip.asset_id,
+                    source_time,
+                    frame_size_bytes
+                );
+            }
         }
         Ok(decoded)
     }
@@ -1136,6 +1153,7 @@ impl EditorsProEngine {
         self.current_file_path = None;
         self.audio_cache.clear();
         self.frame_cache.clear();
+        self.last_decode_source_time.clear();
         self.proxy_manager.clear();
         self.pending_proxy_assets.clear();
         // Completed workers are filtered against the newly active project in

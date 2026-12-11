@@ -151,7 +151,10 @@ class _PreviewViewportState extends ConsumerState<PreviewViewport> {
   /// Ticks at ~60 Hz and lets [_requestFrame]'s in-flight suppression decide
   /// the real rate: a fast decode shows every frame, a slow one simply skips
   /// requests. The old fixed 66 ms timer capped preview at ~15 fps no matter
-  /// how fast the engine was, which made 30 fps footage look choppy.
+  /// how fast the engine was, which made 30 fps footage look choppy. The
+  /// request cadence is capped at 60 fps even for 120 fps projects: asking
+  /// the engine for 120 decodes/s when the source is 30/60 fps only contends
+  /// for the bridge lock and makes motion feel slower, not smoother.
   void _startContinuousDecode() {
     _playbackDecodeTimer?.cancel();
     _lastDecodedFrameIndex = null;
@@ -165,7 +168,8 @@ class _PreviewViewportState extends ConsumerState<PreviewViewport> {
         return;
       }
       final fps = ref.read(currentProjectProvider)?.fps ?? 0;
-      final frameInterval = fps > 0 ? 1000 / fps : 0;
+      final effectiveFps = fps > 60 ? 60.0 : fps;
+      final frameInterval = effectiveFps > 0 ? 1000 / effectiveFps : 0;
       final frameIndex = frameInterval > 0
           ? (state.currentTimeMs / frameInterval).floor()
           : -1;

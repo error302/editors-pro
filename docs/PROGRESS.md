@@ -35,8 +35,8 @@ Owner/videographer feedback: adding media did not feel like CapCut's immediate g
 - Rust library tests: **1041 passed, 0 failed**; proxy tests **21 passed** including async adoption/stale-result/reopen tests.
 - Analyzer on changed Dart files: **0 errors, 0 warnings** (older informational lints remain).
 - Android arm64-v8a and x86_64 native release libraries rebuilt; debug APK built at
-  `build/app/outputs/flutter-apk/app-debug.apk` (188,678,455 bytes, SHA-256
-  `192A31104C2B37B6167C570709E7BA2BE3611165AA55919298FDC68699AC3A29`). Flutter now supplies the application-cache directory to the native proxy engine during initialization.
+  `build/app/outputs/flutter-apk/app-debug.apk` (188,672,334 bytes, SHA-256
+  `D79190D4F31F5508F1E89E720788B9D856AAC776278EE5C424692AA21A43EB98`). Flutter now supplies the application-cache directory to the native proxy engine during initialization.
 - Device: partial evidence on SM-S901U at `192.168.0.137:41865` — one 60s gallery clip imported with a rendered timeline thumbnail; playback measured ~1× (17.03s → 20.26s over ~3.2s) and paused cleanly. The interactive walkthrough stopped when the phone returned to active personal use (WhatsApp); multi-clip/>1080p import, proxy-ready confirmation and export-from-original verification remain pending with the phone idle.
 
 **Follow-up batch (same session)**
@@ -45,6 +45,7 @@ Owner/videographer feedback: adding media did not feel like CapCut's immediate g
 - Timeline filmstrip tiles are generated at real clip timestamps by the bounded thumbnail worker and rendered across wide clips.
 - Import shows per-file progress; identical bytes (same size + sampled SHA-256) reuse the existing asset; missing-media tiles relink by stable asset ID.
 - Phone timeline auto-fits zoom on project load (minimum zoom lowered so long projects fit) and follows the playhead smoothly at a 30% anchor instead of jump-centring — the direct fix for “red marker moves too fast”.
+- Slow-motion perception fix: the playhead clock measured exactly 1.00× on the S22 (13.33s→19.50s over 6.17s; burst frames all changed), so the lag was preview delivery — a 120 fps project requesting 120 decodes/s. Preview cadence is now capped at 60 fps, and sequential playback frames skip the native frame-cache clone/put.
 - Export hot path: no frame-cache clone/store during export, no same-size resize clone, hoisted bilinear column math.
 
 **Next exact task:** with the S22 idle, finish the device gate (multi-clip incl. >1080p import → thumbnails/filmstrip → 30s monotonic playback at fit zoom → proxy badge/cache → short export probed against originals), then profile export realtime factor on device.

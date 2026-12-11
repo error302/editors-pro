@@ -15,7 +15,7 @@
 | Rust proxy tests | 21 passed, including 4 new async proxy tests |
 | Flutter analyzer (changed files) | 0 errors, 0 warnings; informational lints remain in older files |
 | Android native builds | arm64-v8a and x86_64 release libraries rebuilt with the LGPL FFmpeg profile |
-| Debug APK | `build/app/outputs/flutter-apk/app-debug.apk`, 188,678,455 bytes, SHA-256 `192A31104C2B37B6167C570709E7BA2BE3611165AA55919298FDC68699AC3A29` |
+| Debug APK | `build/app/outputs/flutter-apk/app-debug.apk`, 188,672,334 bytes, SHA-256 `D79190D4F31F5508F1E89E720788B9D856AAC776278EE5C424692AA21A43EB98` |
 | Device | Partial evidence on SM-S901U (Android 15) at `192.168.0.137:41865`: one gallery clip imported (`VID_20261210_062653_695.mp4`, 60s), timeline thumbnail rendered, playback measured ~1× (17.03s → 20.26s over ~3.2s), paused cleanly. Multi-clip/>1080p import, proxy-ready confirmation and export-from-original remain pending because the phone returned to active personal use (WhatsApp) mid-walkthrough and interactive taps stopped |
 
 ## Confirmed root causes addressed
@@ -49,7 +49,7 @@
 | Direct Android gallery for New video/Add media | `ImagePicker.pickMultipleMedia` | Native picker returns app-accessible copies for durable import | Selected files are copied into app storage | Existing import workflow tests | Pending on current build | Host-verified |
 | Post-import media cards | Editor Media tab → `MediaAssetGrid` | Real image files or decoded video JPEG thumbnails | Thumbnail path persisted in Drift/app model | New grid and thumbnail-service widget/unit tests | Pending | Host-verified |
 | Background high-res proxy | Native import queue → single worker → `ProxyManager` | Preview uses proxy when ready; export always uses original | Completed proxy files reused after reopen | 4 new Rust async proxy tests | Pending | Host-verified |
-| Playback clock | Editor provider + AV sync coordinator | One wall-clock origin when engine is ready; serialized start/stop/seek; rate-limited drift correction | N/A | Existing provider/AV-sync/preview tests | ~1× measured on S22 (see above) | Host-verified |
+| Playback clock | Editor provider + AV sync coordinator | One wall-clock origin when engine is ready; serialized start/stop/seek; rate-limited drift correction; preview requests capped at 60 fps even for 120 fps projects; sequential frames skip cache clones | N/A | Existing provider/AV-sync/preview tests | ~1× measured on S22 (see above) | Host-verified |
 | Proxy status + cache controls | Preview overlay badge + Settings → Proxies & Cache | Native pending count polled only while >0; export unaffected | Cache size/count from engine | Proxy/provider/settings tests | Pending | Host-verified |
 | Timeline filmstrip | Thumbnail worker tiles at real clip timestamps | Tiles decoded via native preview path, shown across clip width | `<asset>_tile<i>.jpg` beside thumbnail | Service + timeline tests | Pending | Host-verified |
 | Duplicate reuse / relink / import progress | Import loop + Media tab | Sampled SHA-256 duplicate check before engine import; missing files relink by stable asset ID; per-file progress overlay | DB upsert + engine restore by ID | Import workflow duplicate test | Pending | Host-verified |
