@@ -8,8 +8,8 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../ai/providers/ai_providers.dart';
 import 'package:go_router/go_router.dart';
 
-import '../../../core/theme/app_theme.dart';
-import '../../editor/widgets/mobile_clip_tools.dart' show MobileEditAction;
+import '../../../core/theme/studio_tokens.dart';
+import '../../../core/widgets/studio_motion.dart';
 import '../data/openai_photo_suggestions.dart';
 import '../data/photo_edit_plan.dart';
 import '../data/photo_look_store.dart';
@@ -354,13 +354,13 @@ class _PhotoWorkspaceState extends ConsumerState<_PhotoWorkspace> {
             if (sideBySide) {
               return Row(children: [
                 Expanded(flex: 3, child: preview),
-                const VerticalDivider(width: 1),
+                const VerticalDivider(width: 1, color: StudioColors.hairline),
                 Expanded(flex: 2, child: controls),
               ]);
             }
             return Column(children: [
               Expanded(flex: 5, child: preview),
-              const Divider(height: 1),
+              const Divider(height: 1, color: StudioColors.hairline),
               Expanded(flex: 3, child: controls),
             ]);
           }),
@@ -375,40 +375,54 @@ class _PhotoWorkspaceState extends ConsumerState<_PhotoWorkspace> {
         _panel == _PhotoPanel.masks && !_compare ? _activeMask : null;
     final retouch = _panel == _PhotoPanel.retouch && !_compare;
     return ColoredBox(
-      color: Colors.black,
+      color: StudioColors.canvas,
       child: Column(
         children: [
           Expanded(
-            child: Center(
-              child: pixels != null
-                  ? retouch
-                      ? _positionedPreview(
-                          pixels, _cloneSource, _placeCloneSpot,
-                          radius: _cloneRadius)
-                      : activeMask != null
-                          ? _positionedPreview(
-                              pixels,
-                              Offset(activeMask.centerX, activeMask.centerY),
-                              (point) => _edit(_replaceActiveMask(
-                                  activeMask.copyWith(
-                                      centerX: point.dx, centerY: point.dy))))
-                          : InteractiveViewer(
-                              child: Image.memory(
-                                pixels,
-                                fit: BoxFit.contain,
-                                gaplessPlayback: true,
-                                semanticLabel: _compare
-                                    ? 'Original photo'
-                                    : _proposalPreview != null
-                                        ? 'Proposed photo edit'
-                                        : 'Edited photo',
-                              ),
-                            )
-                  : _previewError != null
-                      ? TextButton(
-                          onPressed: _requestPreview,
-                          child: Text(_previewError!))
-                      : const CircularProgressIndicator(),
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(12, 12, 12, 6),
+              child: DecoratedBox(
+                decoration: BoxDecoration(
+                  borderRadius: BorderRadius.circular(StudioRadius.card),
+                  border: Border.all(color: StudioColors.hairline),
+                ),
+                child: ClipRRect(
+                  borderRadius: BorderRadius.circular(StudioRadius.card - 1),
+                  child: Center(
+                    child: pixels != null
+                        ? retouch
+                            ? _positionedPreview(
+                                pixels, _cloneSource, _placeCloneSpot,
+                                radius: _cloneRadius)
+                            : activeMask != null
+                                ? _positionedPreview(
+                                    pixels,
+                                    Offset(
+                                        activeMask.centerX, activeMask.centerY),
+                                    (point) => _edit(_replaceActiveMask(
+                                        activeMask.copyWith(
+                                            centerX: point.dx,
+                                            centerY: point.dy))))
+                                : InteractiveViewer(
+                                    child: Image.memory(
+                                      pixels,
+                                      fit: BoxFit.contain,
+                                      gaplessPlayback: true,
+                                      semanticLabel: _compare
+                                          ? 'Original photo'
+                                          : _proposalPreview != null
+                                              ? 'Proposed photo edit'
+                                              : 'Edited photo',
+                                    ),
+                                  )
+                        : _previewError != null
+                            ? TextButton(
+                                onPressed: _requestPreview,
+                                child: Text(_previewError!))
+                            : const CircularProgressIndicator(),
+                  ),
+                ),
+              ),
             ),
           ),
           if (_busy ||
@@ -420,7 +434,7 @@ class _PhotoWorkspaceState extends ConsumerState<_PhotoWorkspace> {
             TextButton(onPressed: _requestPreview, child: Text(_previewError!)),
           if (_status case final message?)
             Material(
-              color: AppTheme.surfaceVariant,
+              color: StudioColors.elevated,
               child: SizedBox(
                 width: double.infinity,
                 child: Padding(
@@ -439,43 +453,59 @@ class _PhotoWorkspaceState extends ConsumerState<_PhotoWorkspace> {
               ),
             ),
           Material(
-            color: AppTheme.surface,
-            child: Row(
-              children: [
-                IconButton(
-                  tooltip: 'Undo photo edit',
-                  onPressed: _undo.isEmpty || _busy
-                      ? null
-                      : () => _history(undo: true),
-                  icon: const Icon(Icons.undo),
+            color: StudioColors.surface,
+            child: Container(
+              decoration: const BoxDecoration(
+                border: Border(
+                  top: BorderSide(color: StudioColors.hairline),
                 ),
-                IconButton(
-                  tooltip: 'Redo photo edit',
-                  onPressed: _redo.isEmpty || _busy
-                      ? null
-                      : () => _history(undo: false),
-                  icon: const Icon(Icons.redo),
-                ),
-                Expanded(
-                  child: Align(
-                    alignment: Alignment.centerRight,
-                    child: TextButton(
-                      onPressed: () {
-                        setState(() {
-                          _compare = !_compare;
-                          _previewError = null;
-                        });
-                        _requestPreview();
-                      },
-                      child: Text(
-                        _compare ? 'Edited' : 'Original',
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
+              ),
+              child: Row(
+                children: [
+                  IconButton(
+                    tooltip: 'Undo photo edit',
+                    color: StudioColors.textSecondary,
+                    onPressed: _undo.isEmpty || _busy
+                        ? null
+                        : () => _history(undo: true),
+                    icon: const Icon(Icons.undo),
+                  ),
+                  IconButton(
+                    tooltip: 'Redo photo edit',
+                    color: StudioColors.textSecondary,
+                    onPressed: _redo.isEmpty || _busy
+                        ? null
+                        : () => _history(undo: false),
+                    icon: const Icon(Icons.redo),
+                  ),
+                  Expanded(
+                    child: Align(
+                      alignment: Alignment.centerRight,
+                      child: TextButton(
+                        style: TextButton.styleFrom(
+                          foregroundColor: StudioColors.blue,
+                          textStyle: const TextStyle(
+                            fontSize: 12.5,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                        onPressed: () {
+                          setState(() {
+                            _compare = !_compare;
+                            _previewError = null;
+                          });
+                          _requestPreview();
+                        },
+                        child: Text(
+                          _compare ? 'Edited' : 'Original',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                        ),
                       ),
                     ),
                   ),
-                ),
-              ],
+                ],
+              ),
             ),
           ),
         ],
@@ -579,74 +609,100 @@ class _PhotoWorkspaceState extends ConsumerState<_PhotoWorkspace> {
   }
 
   Widget _buildControls(BuildContext context) => Material(
-        color: AppTheme.surface,
+        color: StudioColors.canvas,
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            SizedBox(
-              height: 54,
-              child: Row(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  for (final (panel, icon, label) in [
-                    (_PhotoPanel.adjust, Icons.tune, 'Adjust'),
-                    (_PhotoPanel.presets, Icons.palette_outlined, 'Presets'),
-                    (_PhotoPanel.masks, Icons.gradient, 'Masks'),
-                    (_PhotoPanel.crop, Icons.crop, 'Crop'),
-                    (_PhotoPanel.retouch, Icons.healing_outlined, 'Retouch'),
-                    (_PhotoPanel.suggest, Icons.auto_awesome, 'Suggest'),
-                  ])
-                    Expanded(
-                      child: Semantics(
-                        selected: _panel == panel,
-                        child: MobileEditAction(
-                          icon: icon,
-                          label: label,
-                          primary: _panel == panel,
-                          onPressed: () {
-                            final resumeEdit =
-                                panel == _PhotoPanel.retouch && _compare;
-                            setState(() {
-                              _panel = panel;
-                              _cloneSource = null;
-                              if (resumeEdit) _compare = false;
-                            });
-                            if (resumeEdit) _requestPreview();
-                          },
-                        ),
-                      ),
-                    ),
-                ],
+            Container(
+              decoration: const BoxDecoration(
+                color: StudioColors.surface,
+                border: Border(
+                  bottom: BorderSide(color: StudioColors.hairline),
+                ),
+              ),
+              child: SizedBox(
+                height: 54,
+                child: Row(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    for (final (panel, icon, label) in [
+                      (_PhotoPanel.adjust, Icons.tune, 'Adjust'),
+                      (_PhotoPanel.presets, Icons.palette_outlined, 'Presets'),
+                      (_PhotoPanel.masks, Icons.gradient, 'Masks'),
+                      (_PhotoPanel.crop, Icons.crop, 'Crop'),
+                      (_PhotoPanel.retouch, Icons.healing_outlined, 'Retouch'),
+                      (_PhotoPanel.suggest, Icons.auto_awesome, 'Suggest'),
+                    ])
+                      _railItem(panel, icon, label),
+                  ],
+                ),
               ),
             ),
-            const Divider(height: 1),
             Expanded(
-              child: ListView(
-                key: ValueKey(_panel),
-                padding: const EdgeInsets.fromLTRB(12, 4, 12, 16),
-                children: switch (_panel) {
-                  _PhotoPanel.adjust => [
-                      _slider('Exposure', _recipe.exposure, -3, 3,
-                          (value) => _recipe.copyWith(exposure: value)),
-                      _slider('Contrast', _recipe.contrast, -1, 1,
-                          (value) => _recipe.copyWith(contrast: value)),
-                      _slider('Saturation', _recipe.saturation, -1, 1,
-                          (value) => _recipe.copyWith(saturation: value)),
-                      _slider('Warmth', _recipe.warmth, -1, 1,
-                          (value) => _recipe.copyWith(warmth: value)),
-                      const Divider(height: 32),
-                      const Text('Curves'),
-                      ..._curveTools(),
-                      const Divider(height: 32),
-                      const Text('HSL mixer'),
-                      ..._hslTools(),
-                    ],
-                  _PhotoPanel.presets => _presetTools(),
-                  _PhotoPanel.masks => _maskTools(),
-                  _PhotoPanel.retouch => _retouchTools(),
-                  _PhotoPanel.suggest => _suggestionTools(),
-                  _PhotoPanel.crop => _cropTools(),
-                },
+              child: AnimatedSwitcher(
+                duration: const Duration(milliseconds: 180),
+                reverseDuration: const Duration(milliseconds: 140),
+                switchInCurve: Curves.easeOut,
+                switchOutCurve: Curves.easeIn,
+                child: ListView(
+                  key: ValueKey(_panel),
+                  padding: const EdgeInsets.fromLTRB(12, 12, 12, 20),
+                  children: switch (_panel) {
+                    _PhotoPanel.adjust => [
+                        _sectionCard(
+                          icon: Icons.tune_rounded,
+                          title: 'Tone',
+                          children: [
+                            _slider('Exposure', _recipe.exposure, -3, 3,
+                                (value) => _recipe.copyWith(exposure: value)),
+                            _slider('Contrast', _recipe.contrast, -1, 1,
+                                (value) => _recipe.copyWith(contrast: value)),
+                            _slider('Saturation', _recipe.saturation, -1, 1,
+                                (value) => _recipe.copyWith(saturation: value)),
+                            _slider('Warmth', _recipe.warmth, -1, 1,
+                                (value) => _recipe.copyWith(warmth: value)),
+                            // --- Tone controls (highlights..grain) ---
+                            _slider('Highlights', _recipe.highlights, -1, 1,
+                                (value) => _recipe.copyWith(highlights: value)),
+                            _slider('Shadows', _recipe.shadows, -1, 1,
+                                (value) => _recipe.copyWith(shadows: value)),
+                            _slider('Whites', _recipe.whites, -1, 1,
+                                (value) => _recipe.copyWith(whites: value)),
+                            _slider('Blacks', _recipe.blacks, -1, 1,
+                                (value) => _recipe.copyWith(blacks: value)),
+                            _slider('Vibrance', _recipe.vibrance, -1, 1,
+                                (value) => _recipe.copyWith(vibrance: value)),
+                            _slider('Clarity', _recipe.clarity, -1, 1,
+                                (value) => _recipe.copyWith(clarity: value)),
+                            _slider('Texture', _recipe.texture, -1, 1,
+                                (value) => _recipe.copyWith(texture: value)),
+                            _slider('Vignette', _recipe.vignette, -1, 1,
+                                (value) => _recipe.copyWith(vignette: value)),
+                            _slider('Grain', _recipe.grain, 0, 1,
+                                (value) => _recipe.copyWith(grain: value)),
+                            // --- End tone controls ---
+                          ],
+                        ),
+                        const SizedBox(height: StudioSpace.x3),
+                        _sectionCard(
+                          icon: Icons.show_chart_rounded,
+                          title: 'Curves',
+                          children: _curveTools(),
+                        ),
+                        const SizedBox(height: StudioSpace.x3),
+                        _sectionCard(
+                          icon: Icons.palette_outlined,
+                          title: 'HSL mixer',
+                          children: _hslTools(),
+                        ),
+                      ],
+                    _PhotoPanel.presets => _presetTools(),
+                    _PhotoPanel.masks => _maskTools(),
+                    _PhotoPanel.retouch => _retouchTools(),
+                    _PhotoPanel.suggest => _suggestionTools(),
+                    _PhotoPanel.crop => _cropTools(),
+                  },
+                ),
               ),
             ),
             if (_panel == _PhotoPanel.suggest)
@@ -743,11 +799,158 @@ class _PhotoWorkspaceState extends ConsumerState<_PhotoWorkspace> {
   }
 
   Color _curveColor(PhotoCurveChannel channel) => switch (channel) {
-        PhotoCurveChannel.master => AppTheme.primaryLight,
-        PhotoCurveChannel.red => const Color(0xFFE5534B),
-        PhotoCurveChannel.green => const Color(0xFF57AB5A),
-        PhotoCurveChannel.blue => const Color(0xFF539BF5),
+        PhotoCurveChannel.master => StudioColors.textPrimary,
+        PhotoCurveChannel.red => const Color(0xFFFF5B52),
+        PhotoCurveChannel.green => StudioColors.success,
+        PhotoCurveChannel.blue => const Color(0xFF5EB1EF),
       };
+
+  static const _hslBandColors = [
+    Color(0xFFFF453A),
+    Color(0xFFFF9500),
+    Color(0xFFFFD60A),
+    Color(0xFF30D158),
+    Color(0xFF64D2FF),
+    Color(0xFF0A84FF),
+    Color(0xFFBF5AF2),
+    Color(0xFFFF375F),
+  ];
+
+  /// Small colour dot used as a chip avatar (curve channel / HSL band).
+  static Widget _chipDot(Color color) => Container(
+        width: 8,
+        height: 8,
+        decoration: BoxDecoration(
+          color: color,
+          shape: BoxShape.circle,
+          border: Border.all(color: const Color(0x40000000), width: 0.5),
+        ),
+      );
+
+  /// Studio chip styling for the Adjust panel's chip rows: soft-blue
+  /// selection, hairline borders, capsule shape, no checkmarks.
+  Widget _styledChips(Widget child) => Theme(
+        data: Theme.of(context).copyWith(
+          chipTheme: ChipThemeData(
+            backgroundColor: StudioColors.elevated,
+            selectedColor: StudioColors.blueSoft,
+            labelStyle: const TextStyle(
+              fontSize: 12,
+              fontWeight: FontWeight.w500,
+              color: StudioColors.textSecondary,
+            ),
+            secondaryLabelStyle: const TextStyle(
+              fontSize: 12,
+              fontWeight: FontWeight.w600,
+              color: StudioColors.textPrimary,
+            ),
+            padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(StudioRadius.capsule),
+            ),
+            side: const BorderSide(color: StudioColors.hairline),
+          ),
+        ),
+        child: child,
+      );
+
+  /// Grouped Adjust section: icon + title header over a hairline card.
+  Widget _sectionCard({
+    required IconData icon,
+    required String title,
+    required List<Widget> children,
+  }) =>
+      Container(
+        decoration: BoxDecoration(
+          color: StudioColors.surface,
+          borderRadius: BorderRadius.circular(StudioRadius.card),
+          border: Border.all(color: StudioColors.hairline),
+        ),
+        padding: const EdgeInsets.fromLTRB(12, 12, 12, 10),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Row(
+              children: [
+                Icon(icon, size: 17, color: StudioColors.blue),
+                const SizedBox(width: StudioSpace.x2),
+                Text(
+                  title,
+                  style: const TextStyle(
+                    fontSize: 13.5,
+                    fontWeight: FontWeight.w600,
+                    color: StudioColors.textPrimary,
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: StudioSpace.x2),
+            ...children,
+          ],
+        ),
+      );
+
+  /// One panel-rail destination: pill-highlighted icon over its label.
+  Widget _railItem(_PhotoPanel panel, IconData icon, String label) {
+    final selected = _panel == panel;
+    final reduce = StudioMotion.reduced(context);
+    return Expanded(
+      child: Semantics(
+        selected: selected,
+        child: StudioPressable(
+          semanticLabel: label,
+          onTap: () {
+            final resumeEdit = panel == _PhotoPanel.retouch && _compare;
+            setState(() {
+              _panel = panel;
+              _cloneSource = null;
+              if (resumeEdit) _compare = false;
+            });
+            if (resumeEdit) _requestPreview();
+          },
+          child: Column(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              AnimatedContainer(
+                duration: reduce ? Duration.zero : StudioMotion.fast,
+                curve: StudioMotion.snappy,
+                width: 36,
+                height: 28,
+                decoration: BoxDecoration(
+                  color: selected ? StudioColors.blueSoft : Colors.transparent,
+                  borderRadius: BorderRadius.circular(9),
+                  border: Border.all(
+                    color:
+                        selected ? StudioColors.blueBorder : Colors.transparent,
+                  ),
+                ),
+                child: Icon(
+                  icon,
+                  size: 19,
+                  color:
+                      selected ? StudioColors.blue : StudioColors.textSecondary,
+                ),
+              ),
+              const SizedBox(height: 3),
+              Text(
+                label,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  fontSize: 10.5,
+                  height: 1.1,
+                  fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
+                  color: selected
+                      ? StudioColors.textPrimary
+                      : StudioColors.textSecondary,
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
 
   List<Widget> _curveTools() {
     final points = _recipe.curves.pointsFor(_curveChannel);
@@ -757,31 +960,39 @@ class _PhotoWorkspaceState extends ConsumerState<_PhotoWorkspace> {
     final inputMin = isEndpoint ? point.x : points[index - 1].x + 0.02;
     final inputMax = isEndpoint ? point.x : points[index + 1].x - 0.02;
     return [
-      Wrap(
-        spacing: 8,
-        children: [
-          for (final channel in PhotoCurveChannel.values)
-            ChoiceChip(
-              label: Text(switch (channel) {
-                PhotoCurveChannel.master => 'Master',
-                PhotoCurveChannel.red => 'Red',
-                PhotoCurveChannel.green => 'Green',
-                PhotoCurveChannel.blue => 'Blue',
-              }),
-              selected: channel == _curveChannel,
-              onSelected: _busy
-                  ? null
-                  : (selected) {
-                      if (!selected) return;
-                      setState(() {
-                        _curveChannel = channel;
-                        _curvePointIndex = index;
-                      });
-                    },
-            ),
-        ],
+      _styledChips(
+        Wrap(
+          spacing: 8,
+          runSpacing: 6,
+          children: [
+            for (final channel in PhotoCurveChannel.values)
+              ChoiceChip(
+                avatar: _chipDot(_curveColor(channel)),
+                showCheckmark: false,
+                label: Text(switch (channel) {
+                  PhotoCurveChannel.master => 'Master',
+                  PhotoCurveChannel.red => 'Red',
+                  PhotoCurveChannel.green => 'Green',
+                  PhotoCurveChannel.blue => 'Blue',
+                }),
+                selected: channel == _curveChannel,
+                onSelected: _busy
+                    ? null
+                    : (selected) {
+                        if (!selected) return;
+                        setState(() {
+                          _curveChannel = channel;
+                          // Keep the selection valid for the channel
+                          // being switched to (it may have fewer points).
+                          final target = _recipe.curves.pointsFor(channel);
+                          _curvePointIndex = index.clamp(0, target.length - 1);
+                        });
+                      },
+              ),
+          ],
+        ),
       ),
-      const SizedBox(height: 8),
+      const SizedBox(height: 10),
       PhotoCurveEditor(
         points: points,
         curveColor: _curveColor(_curveChannel),
@@ -832,7 +1043,10 @@ class _PhotoWorkspaceState extends ConsumerState<_PhotoWorkspace> {
           TextButton(
             onPressed: _busy || _recipe.curves.isIdentity
                 ? null
-                : () => _edit(_recipe.copyWith(curves: const PhotoCurves())),
+                : () {
+                    setState(() => _curvePointIndex = 1);
+                    _edit(_recipe.copyWith(curves: const PhotoCurves()));
+                  },
             child: const Text('Reset curves'),
           ),
         ],
@@ -863,22 +1077,27 @@ class _PhotoWorkspaceState extends ConsumerState<_PhotoWorkspace> {
     final name = PhotoHsl.bandNames[band];
     final hsl = _recipe.hsl;
     return [
-      Wrap(
-        spacing: 8,
-        runSpacing: 4,
-        children: [
-          for (var bandIndex = 0; bandIndex < PhotoHsl.bandCount; bandIndex++)
-            ChoiceChip(
-              label: Text(PhotoHsl.bandNames[bandIndex]),
-              selected: bandIndex == band,
-              onSelected: _busy
-                  ? null
-                  : (selected) {
-                      if (selected) setState(() => _hslBand = bandIndex);
-                    },
-            ),
-        ],
+      _styledChips(
+        Wrap(
+          spacing: 8,
+          runSpacing: 6,
+          children: [
+            for (var bandIndex = 0; bandIndex < PhotoHsl.bandCount; bandIndex++)
+              ChoiceChip(
+                avatar: _chipDot(_hslBandColors[bandIndex]),
+                showCheckmark: false,
+                label: Text(PhotoHsl.bandNames[bandIndex]),
+                selected: bandIndex == band,
+                onSelected: _busy
+                    ? null
+                    : (selected) {
+                        if (selected) setState(() => _hslBand = bandIndex);
+                      },
+              ),
+          ],
+        ),
       ),
+      const SizedBox(height: StudioSpace.x2),
       _slider('$name hue', hsl.hue[band], -180, 180,
           (value) => _recipe.copyWith(hsl: hsl.copyWithBand(band, hue: value))),
       _slider(
@@ -1227,6 +1446,11 @@ class _PhotoWorkspaceState extends ConsumerState<_PhotoWorkspace> {
           ('Original', null),
           ('1:1', 1.0),
           ('4:5', 0.8),
+          ('5:4', 5 / 4),
+          ('3:2', 3 / 2),
+          ('2:3', 2 / 3),
+          ('4:3', 4 / 3),
+          ('3:4', 3 / 4),
           ('16:9', 16 / 9),
           ('9:16', 9 / 16),
         ])
@@ -1266,6 +1490,8 @@ class _PhotoWorkspaceState extends ConsumerState<_PhotoWorkspace> {
                   )),
         ),
       ]),
+      const Divider(height: 32),
+      const Text('Freeform size'),
       _slider(
           'Crop width',
           crop.width,
@@ -1324,16 +1550,15 @@ class _PhotoWorkspaceState extends ConsumerState<_PhotoWorkspace> {
       _edit(_recipe.copyWith(crop: const PhotoCrop()));
       return;
     }
-    final sourceRatio = widget.project.width / widget.project.height;
-    final desired = _recipe.quarterTurns.isOdd ? 1 / ratio : ratio;
-    final width = (desired / sourceRatio).clamp(0.0, 1.0);
-    final height = (sourceRatio / desired).clamp(0.0, 1.0);
+    // The crop is stored in original orientation and the engine rotates
+    // after cropping, so centeredCropForAspectRatio inverts the ratio for
+    // odd quarter turns and the preview/export match the tapped chip.
     _edit(_recipe.copyWith(
-        crop: PhotoCrop(
-      left: (1 - width) / 2,
-      top: (1 - height) / 2,
-      width: width,
-      height: height,
+        crop: centeredCropForAspectRatio(
+      sourceWidth: widget.project.width,
+      sourceHeight: widget.project.height,
+      ratio: ratio,
+      quarterTurns: _recipe.quarterTurns,
     )));
   }
 
@@ -1348,21 +1573,57 @@ class _PhotoWorkspaceState extends ConsumerState<_PhotoWorkspace> {
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         Row(children: [
-          Expanded(child: Text(name)),
-          Text(value.toStringAsFixed(2)),
+          Expanded(
+            child: Text(
+              name,
+              style: const TextStyle(
+                fontSize: 12.5,
+                fontWeight: FontWeight.w500,
+                color: StudioColors.textSecondary,
+              ),
+            ),
+          ),
+          Container(
+            padding: const EdgeInsets.symmetric(
+                horizontal: StudioSpace.x2, vertical: 3),
+            decoration: BoxDecoration(
+              color: StudioColors.elevated,
+              borderRadius: BorderRadius.circular(StudioRadius.capsule),
+            ),
+            child: Text(
+              value.toStringAsFixed(2),
+              style: const TextStyle(
+                fontSize: 11.5,
+                fontWeight: FontWeight.w600,
+                color: StudioColors.textPrimary,
+                fontFeatures: StudioText.tabular,
+              ),
+            ),
+          ),
         ]),
         Semantics(
           label: name,
-          child: Slider(
-            value: value.clamp(min, max),
-            min: min,
-            max: max,
-            divisions: 120,
-            label: value.toStringAsFixed(2),
-            onChangeStart: _busy ? null : (_) => _sliderStart = _recipe,
-            onChanged:
-                _busy ? null : (value) => _edit(recipe(value), remember: false),
-            onChangeEnd: _busy ? null : (_) => _finishSliderGesture(),
+          child: SliderTheme(
+            data: SliderTheme.of(context).copyWith(
+              activeTrackColor: StudioColors.blue,
+              inactiveTrackColor: StudioColors.hairline,
+              thumbColor: Colors.white,
+              trackHeight: 3,
+              thumbShape: const RoundSliderThumbShape(enabledThumbRadius: 7),
+              overlayShape: const RoundSliderOverlayShape(overlayRadius: 16),
+            ),
+            child: Slider(
+              value: value.clamp(min, max),
+              min: min,
+              max: max,
+              divisions: 120,
+              label: value.toStringAsFixed(2),
+              onChangeStart: _busy ? null : (_) => _sliderStart = _recipe,
+              onChanged: _busy
+                  ? null
+                  : (value) => _edit(recipe(value), remember: false),
+              onChangeEnd: _busy ? null : (_) => _finishSliderGesture(),
+            ),
           ),
         ),
       ],

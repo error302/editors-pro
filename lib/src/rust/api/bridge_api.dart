@@ -61,6 +61,10 @@ class ProjectInfo {
   final int trackCount;
   final int mediaCount;
 
+  /// Persisted mixer master fader gain (0.0–1.0). Defaults to full gain
+  /// when the engine response predates the field.
+  final double masterVolume;
+
   const ProjectInfo({
     required this.id,
     required this.name,
@@ -70,6 +74,7 @@ class ProjectInfo {
     this.durationMs = 0,
     this.trackCount = 0,
     this.mediaCount = 0,
+    this.masterVolume = 1.0,
   });
 
   factory ProjectInfo.fromJson(Map<String, dynamic> json) => ProjectInfo(
@@ -81,6 +86,7 @@ class ProjectInfo {
         durationMs: json['duration_ms'] as int? ?? 0,
         trackCount: json['track_count'] as int? ?? 0,
         mediaCount: json['media_count'] as int? ?? 0,
+        masterVolume: (json['master_volume'] as num?)?.toDouble() ?? 1.0,
       );
 }
 
@@ -1716,31 +1722,6 @@ class EditorsProEngineApi {
     return BridgeExportResult.fromJson(result as Map<String, dynamic>);
   }
 
-  /// Export the project with streaming progress.
-  Stream<BridgeExportProgress> exportVideoStreaming({
-    required String outputPath,
-    required BridgeExportSettings settings,
-  }) {
-    final controller = StreamController<BridgeExportProgress>();
-    _call<BridgeExportResult>('export_video_streaming', {
-      'output_path': outputPath,
-      'settings': settings.toJson(),
-    }).then((result) {
-      controller.add(const BridgeExportProgress(
-        progress: 1.0,
-        currentFrame: 0,
-        totalFrames: 0,
-        estimatedSecondsRemaining: 0,
-        stageName: 'Complete',
-      ));
-      controller.close();
-    }).catchError((error) {
-      controller.addError(error as Object);
-      controller.close();
-    });
-    return controller.stream;
-  }
-
   /// Get the list of available export preset names.
   Future<List<String>> getExportPresets() async {
     final result = await _call<dynamic>('get_export_presets', {});
@@ -1779,6 +1760,20 @@ class EditorsProEngineApi {
   }
 
   // ─── Audio Operations ────────────────────────────────────────────
+
+  /// Set the mixer master fader gain (0.0–1.0). Persisted in the project
+  /// and applied by the engine when mixing for preview and export.
+  Future<void> setMasterVolume({required double volume}) async {
+    return await _call<void>('set_master_volume', {
+      'volume': volume,
+    });
+  }
+
+  /// Current mixer master fader gain (0.0–1.0).
+  Future<double> getMasterVolume() async {
+    final result = await _call<dynamic>('get_master_volume', {});
+    return (result as num).toDouble();
+  }
 
   /// Set the volume level for a track.
   Future<void> setTrackVolume({
@@ -2483,6 +2478,14 @@ class EditorsProEngineApi {
     return ProjectInfo.fromJson(result as Map<String, dynamic>);
   }
 
+  /// List the media assets registered in the currently open project.
+  Future<List<MediaAssetInfo>> getMediaAssets() async {
+    final result = await _call<dynamic>('get_media_assets', {});
+    return (result as List)
+        .map((e) => MediaAssetInfo.fromJson(e as Map<String, dynamic>))
+        .toList();
+  }
+
   // ─── Transcription Operations (Phase 10) ──────────────────────────
 
   /// Transcribe audio from a media asset.
@@ -2730,20 +2733,6 @@ Future<int> getMemoryUsageBytes() async {
   final result =
       await RustLib.instance.api._call<dynamic>('get_memory_usage_bytes', {});
   return result as int;
-}
-
-/// Check if the engine should release caches due to memory pressure.
-Future<bool> shouldReleaseCaches() async {
-  final result =
-      await RustLib.instance.api._call<dynamic>('should_release_caches', {});
-  return result as bool;
-}
-
-/// Check if the engine should reduce quality due to memory pressure.
-Future<bool> shouldReduceQuality() async {
-  final result =
-      await RustLib.instance.api._call<dynamic>('should_reduce_quality', {});
-  return result as bool;
 }
 
 // ═══════════════════════════════════════════════════════════════════════

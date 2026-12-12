@@ -4,6 +4,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../core/services/engine_service.dart';
 import '../../../src/rust/api/bridge_api.dart' show TemplateInfo;
+import '../../projects/providers/project_provider.dart';
 
 /// Template data model for the UI
 class TemplateData {
@@ -164,7 +165,8 @@ class TemplateCreationState {
 /// Template notifier — manages template selection, media assignment,
 /// and project creation from templates.
 class TemplateNotifier extends StateNotifier<TemplateCreationState> {
-  TemplateNotifier() : super(const TemplateCreationState());
+  TemplateNotifier(this._ref) : super(const TemplateCreationState());
+  final Ref _ref;
 
   /// Load available templates from the engine.
   Future<void> loadTemplates() async {
@@ -209,32 +211,49 @@ class TemplateNotifier extends StateNotifier<TemplateCreationState> {
   }
 
   /// Create a project from the selected template with current assignments.
+  ///
+  /// Delegates to [ProjectNotifier.createProjectFromTemplate], which
+  /// instantiates in the engine and registers the result (DB assets, .epp,
+  /// current/recent state) the same way normal project creation does, so
+  /// the returned ID is the registered project the editor can open.
+  /// Returns `null` (with [TemplateCreationState.errorMessage] set) when
+  /// instantiation or registration fails.
   Future<String?> createProject() async {
-    if (state.selectedTemplate == null) return null;
+    final selected = state.selectedTemplate;
+    if (selected == null) return null;
+    if (state.mediaAssignments.isEmpty) {
+      state = state.copyWith(
+        errorMessage:
+            'Assign at least one media file before creating a project.',
+      );
+      return null;
+    }
 
     state = state.copyWith(isCreating: true, clearError: true);
 
     try {
-      final projectInfo = await EngineService.instance.instantiateTemplate(
-        state.selectedTemplate!.id,
-        state.mediaAssignments,
-      );
+      final project =
+          await _ref.read(projectProvider.notifier).createProjectFromTemplate(
+                templateId: selected.id,
+                assignments: Map<String, String>.from(state.mediaAssignments),
+              );
 
-      state = state.copyWith(isCreating: false);
-
-      if (projectInfo != null) {
-        developer.log(
-          'Created project ${projectInfo.id} from template ${state.selectedTemplate!.id}',
-          name: 'TemplateNotifier',
-        );
-        return projectInfo.id;
-      } else {
+      if (project == null) {
+        final projectError = _ref.read(projectProvider).error;
         state = state.copyWith(
           isCreating: false,
-          errorMessage: 'Failed to create project from template',
+          errorMessage: projectError ??
+              'Failed to create project from template. Try again.',
         );
         return null;
       }
+
+      developer.log(
+        'Created project ${project.id} from template ${selected.id}',
+        name: 'TemplateNotifier',
+      );
+      state = state.copyWith(isCreating: false);
+      return project.id;
     } catch (e) {
       developer.log('createProject failed: $e', name: 'TemplateNotifier');
       state = state.copyWith(
@@ -256,5 +275,5 @@ class TemplateNotifier extends StateNotifier<TemplateCreationState> {
 /// Provider for template state management
 final templateProvider =
     StateNotifierProvider<TemplateNotifier, TemplateCreationState>(
-  (ref) => TemplateNotifier(),
+  (ref) => TemplateNotifier(ref),
 );

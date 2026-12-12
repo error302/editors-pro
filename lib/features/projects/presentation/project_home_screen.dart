@@ -1448,7 +1448,7 @@ class _CreateProjectDialog extends StatefulWidget {
 class _CreateProjectDialogState extends State<_CreateProjectDialog> {
   final _nameController = TextEditingController(text: 'Untitled Project');
   late String _selectedResolution;
-  _CanvasPreset _selectedCanvas = _CanvasPreset.landscape;
+  CanvasPreset _selectedCanvas = CanvasPreset.landscape;
   late double _selectedFrameRate;
   bool _isCreating = false;
   String? _errorMessage;
@@ -1535,7 +1535,7 @@ class _CreateProjectDialogState extends State<_CreateProjectDialog> {
                       spacing: 8,
                       runSpacing: 8,
                       children: [
-                        for (final preset in _CanvasPreset.values)
+                        for (final preset in CanvasPreset.values)
                           ChoiceChip(
                             label: Text(preset.label),
                             selected: _selectedCanvas == preset,
@@ -1642,22 +1642,11 @@ class _CreateProjectDialogState extends State<_CreateProjectDialog> {
 
   ({int width, int height}) get _dimensions {
     final resolution = _selectedResolutionOption;
-    final long = resolution.width > resolution.height
-        ? resolution.width
-        : resolution.height;
-    final short = resolution.width > resolution.height
-        ? resolution.height
-        : resolution.width;
-    return switch (_selectedCanvas) {
-      _CanvasPreset.landscape => (width: long, height: short),
-      _CanvasPreset.portrait => (width: short, height: long),
-      _CanvasPreset.portrait45 => (
-          width: (short * 4 / 5).round(),
-          height: long
-        ),
-      _CanvasPreset.classic43 => (width: long, height: (long * 3 / 4).round()),
-      _CanvasPreset.square => (width: short, height: short),
-    };
+    return projectCanvasDimensions(
+      preset: _selectedCanvas,
+      tierWidth: resolution.width,
+      tierHeight: resolution.height,
+    );
   }
 
   Widget _sectionLabel(BuildContext context, String label) => Padding(
@@ -1692,15 +1681,55 @@ class _CreateProjectDialogState extends State<_CreateProjectDialog> {
   }
 }
 
-enum _CanvasPreset {
-  landscape('16:9'),
-  portrait('9:16'),
-  portrait45('4:5'),
-  classic43('4:3'),
-  square('1:1');
+/// Canvas aspect presets offered when creating a project.
+///
+/// [label] is the short ratio shown on the picker chip; [aspectRatio] is
+/// width / height. Order groups video-first ratios (16:9, 9:16, ultrawide,
+/// cinematic) before the classic/photo ratios.
+enum CanvasPreset {
+  landscape('16:9', 16 / 9),
+  portrait('9:16', 9 / 16),
+  ultrawide('21:9', 21 / 9),
+  cinematic('2.39:1', 2.39),
+  classic43('4:3', 4 / 3),
+  portrait34('3:4', 3 / 4),
+  portrait45('4:5', 4 / 5),
+  square('1:1', 1);
 
-  const _CanvasPreset(this.label);
+  const CanvasPreset(this.label, this.aspectRatio);
   final String label;
+  final double aspectRatio;
+}
+
+/// Pixel dimensions for [preset] derived from a resolution tier's
+/// [tierWidth] x [tierHeight] (1280x720, 1920x1080 or 3840x2160).
+///
+/// Landscape presets keep the tier's long edge as width and portrait
+/// presets keep it as height; [CanvasPreset.square] keeps the short edge
+/// on both sides (2160x2160 at the 4K tier, not 3840x3840), matching the
+/// original presets. The derived edge is rounded to an even number
+/// (H.264 requires even dimensions) and stays within 0.5% of the preset's
+/// exact ratio for every preset x tier combination. No preset exceeds
+/// the tier's long edge, so 4K ultrawide/cinematic canvases stay at most
+/// 3840px wide — the same bound as 4K 16:9 — and need no extra cap.
+({int width, int height}) projectCanvasDimensions({
+  required CanvasPreset preset,
+  required int tierWidth,
+  required int tierHeight,
+}) {
+  final longEdge = tierWidth > tierHeight ? tierWidth : tierHeight;
+  final shortEdge = tierWidth > tierHeight ? tierHeight : tierWidth;
+  final ratio = preset.aspectRatio;
+  if (ratio == 1) return (width: shortEdge, height: shortEdge);
+  if (ratio > 1) {
+    return (width: longEdge, height: _evenDimension(longEdge / ratio));
+  }
+  return (width: _evenDimension(longEdge * ratio), height: longEdge);
+}
+
+int _evenDimension(double value) {
+  final even = (value / 2).round() * 2;
+  return even < 2 ? 2 : even;
 }
 
 const _projectResolutions = [

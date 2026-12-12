@@ -2,7 +2,6 @@ import 'dart:async';
 import 'dart:collection';
 import 'dart:developer' as developer;
 import 'dart:math' as math;
-import 'dart:ui' show FontFeature;
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
@@ -10,12 +9,15 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../core/extensions/context_extensions.dart';
 import '../../../core/services/engine_service.dart';
-import '../../../core/theme/app_theme.dart';
+import '../../../core/services/profiling_service.dart';
+import '../../../core/theme/studio_tokens.dart';
+import '../../../core/widgets/studio_motion.dart';
 import '../../../data/models/project_model.dart';
 import '../../../src/rust/api/bridge_api.dart' show KeyframeInfo;
 import '../../projects/providers/project_provider.dart';
 import '../providers/editor_provider.dart';
 import 'mobile_clip_tools.dart' show selectedTimelineClip;
+import 'performance_overlay.dart';
 import 'proxy_status_badge.dart';
 import 'safe_zones_overlay.dart';
 import 'text_overlay_handle.dart';
@@ -50,6 +52,9 @@ class _PreviewViewportState extends ConsumerState<PreviewViewport> {
 
   /// Whether the safe zones overlay is visible.
   bool _showSafeZones = false;
+
+  /// Whether the performance overlay is visible.
+  bool _showPerformanceOverlay = false;
 
   /// Currently enabled safe zone types.
   Set<SafeZoneType> _enabledSafeZones = const {
@@ -233,11 +238,21 @@ class _PreviewViewportState extends ConsumerState<PreviewViewport> {
     var failed = false;
     try {
       final apiTime = BigInt.from(timeMs);
+      final stopwatch = Stopwatch()..start();
       final bytes = await (widget.frameLoader?.call(timeMs) ??
           (previewWidth == 0
               ? EngineService.instance.api.getFrame(timeMs: apiTime)
               : EngineService.instance.api
                   .getFramePreview(timeMs: apiTime, maxWidth: previewWidth)));
+      stopwatch.stop();
+      // Feed the performance overlay with real decode timings (and the
+      // project frame rate as its budget), instead of zeros.
+      final monitor = PerformanceMonitor.instance;
+      final projectFps = project?.fps ?? 0;
+      if (projectFps > 0) monitor.setTargetFps(projectFps);
+      monitor.recordDecodeDuration(stopwatch.elapsed);
+      monitor.recordFrameDuration(stopwatch.elapsed);
+      monitor.emitUpdate();
 
       if (!mounted) return;
       if (generation != _frameGeneration ||
@@ -309,7 +324,7 @@ class _PreviewViewportState extends ConsumerState<PreviewViewport> {
     final project = ref.watch(currentProjectProvider);
 
     return Container(
-      color: Colors.black,
+      color: StudioColors.videoCanvas,
       child: Column(
         children: [
           // Overlay toggle toolbar (above preview)
@@ -323,25 +338,34 @@ class _PreviewViewportState extends ConsumerState<PreviewViewport> {
                     (project?.width ?? 1920) / (project?.height ?? 1080),
                 child: Container(
                   decoration: BoxDecoration(
-                    color: Colors.black,
-                    borderRadius: BorderRadius.circular(4),
-                    border: Border.all(color: AppTheme.border, width: 1),
+                    color: StudioColors.videoCanvas,
+                    // Outer radius; the clipped frame inside uses outer − 1
+                    // (the border width) so corners stay concentric.
+                    borderRadius: BorderRadius.circular(StudioRadius.control),
+                    border: Border.all(color: StudioColors.hairline, width: 1),
                   ),
-                  child: Stack(
-                    children: [
+                  child: ClipRRect(
+                    borderRadius:
+                        BorderRadius.circular(StudioRadius.control - 1),
+                    child: Stack(
+                      children: [
                       // Video frame display
                       Center(child: _buildPreviewContent(context, editorState)),
 
                       // Proxy state is visible on phone and desktop alike.
                       const Positioned(
-                        top: 8,
-                        left: 8,
+                        top: StudioSpace.x2,
+                        left: StudioSpace.x2,
                         child: ProxyStatusBadge(),
                       ),
 
                       // Safe zones overlay
                       if (_showSafeZones)
                         SafeZonesOverlay(config: _safeZoneConfig),
+
+                      // Performance overlay (toggled from the toolbar above)
+                      if (_showPerformanceOverlay)
+                        const PerformanceOverlayWidget(),
 
                       // Text overlay handles for selected text clips
                       _buildTextOverlayHandles(context, editorState),
@@ -354,21 +378,42 @@ class _PreviewViewportState extends ConsumerState<PreviewViewport> {
                           !editorState.isPlaying &&
                           editorState.selectedClipId == null)
                         Center(
-                          child: GestureDetector(
-                            onTap: () => ref
-                                .read(editorProvider.notifier)
-                                .togglePlayback(),
-                            child: Container(
-                              width: 64,
-                              height: 64,
-                              decoration: const BoxDecoration(
-                                color: AppTheme.primary,
-                                shape: BoxShape.circle,
-                              ),
-                              child: const Icon(
-                                Icons.play_arrow,
-                                color: Colors.white,
-                                size: 36,
+                          child: TweenAnimationBuilder<double>(
+                            tween: Tween(begin: 0.92, end: 1),
+                            duration: const Duration(milliseconds: 200),
+                            curve: Curves.easeOut,
+                            builder: (context, scale, child) =>
+                                Transform.scale(scale: scale, child: child),
+                            child: StudioPressable(
+                              scale: 0.97,
+                              semanticLabel: 'Play',
+                              onTap: () => ref
+                                  .read(editorProvider.notifier)
+                                  .togglePlayback(),
+                              child: Container(
+                                width: 64,
+                                height: 64,
+                                decoration: BoxDecoration(
+                                  color: StudioColors.blue,
+                                  shape: BoxShape.circle,
+                                  border: Border.all(
+                                    color: Colors.white.withValues(alpha: 0.28),
+                                    width: 1,
+                                  ),
+                                  boxShadow: [
+                                    BoxShadow(
+                                      color:
+                                          Colors.black.withValues(alpha: 0.45),
+                                      blurRadius: 16,
+                                      offset: const Offset(0, 4),
+                                    ),
+                                  ],
+                                ),
+                                child: const Icon(
+                                  Icons.play_arrow,
+                                  color: Colors.white,
+                                  size: 36,
+                                ),
                               ),
                             ),
                           ),
@@ -377,23 +422,28 @@ class _PreviewViewportState extends ConsumerState<PreviewViewport> {
                       // Playback speed indicator
                       if (editorState.playbackSpeed != 1.0)
                         Positioned(
-                          top: 8,
-                          right: 8,
+                          top: StudioSpace.x2,
+                          right: StudioSpace.x2,
                           child: Container(
                             padding: const EdgeInsets.symmetric(
-                              horizontal: 6,
-                              vertical: 2,
+                              horizontal: StudioSpace.x2,
+                              vertical: 3,
                             ),
                             decoration: BoxDecoration(
-                              color: AppTheme.surfaceVariant,
-                              borderRadius: BorderRadius.circular(4),
+                              color:
+                                  StudioColors.elevated.withValues(alpha: 0.88),
+                              borderRadius:
+                                  BorderRadius.circular(StudioRadius.capsule),
+                              border: Border.all(
+                                  color: StudioColors.hairline, width: 1),
                             ),
                             child: Text(
                               '${editorState.playbackSpeed}x',
                               style: const TextStyle(
-                                color: AppTheme.textPrimary,
+                                color: StudioColors.textPrimary,
                                 fontSize: 11,
                                 fontWeight: FontWeight.w600,
+                                fontFeatures: StudioText.tabular,
                               ),
                             ),
                           ),
@@ -402,18 +452,19 @@ class _PreviewViewportState extends ConsumerState<PreviewViewport> {
                       // Decoding indicator
                       if (_fetchingFrame && _currentFrameBytes == null)
                         const Positioned(
-                          bottom: 8,
-                          right: 8,
+                          bottom: StudioSpace.x2,
+                          right: StudioSpace.x2,
                           child: SizedBox(
                             width: 14,
                             height: 14,
                             child: CircularProgressIndicator(
                               strokeWidth: 2,
-                              color: AppTheme.primary,
+                              color: StudioColors.blue,
                             ),
                           ),
                         ),
-                    ],
+                      ],
+                    ),
                   ),
                 ),
               ),
@@ -439,14 +490,18 @@ class _PreviewViewportState extends ConsumerState<PreviewViewport> {
     }
 
     return Material(
-      color: AppTheme.surface,
+      color: StudioColors.surface,
       // Shrink-wrap the tap targets: the default 48 px padded targets make the
       // transport row overflow on phone-landscape widths.
-      child: Theme(
-        data: Theme.of(context)
-            .copyWith(materialTapTargetSize: MaterialTapTargetSize.shrinkWrap),
-        child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 4),
+      child: DecoratedBox(
+        decoration: const BoxDecoration(
+          border: Border(top: BorderSide(color: StudioColors.hairline)),
+        ),
+        child: Theme(
+          data: Theme.of(context).copyWith(
+              materialTapTargetSize: MaterialTapTargetSize.shrinkWrap),
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: StudioSpace.x1),
           child: Row(
             children: [
               Expanded(
@@ -457,8 +512,9 @@ class _PreviewViewportState extends ConsumerState<PreviewViewport> {
                       child: Text(
                         Duration(milliseconds: state.currentTimeMs).formatted,
                         textAlign: TextAlign.center,
-                        style: context.textTheme.labelMedium?.copyWith(
-                          fontFeatures: const [FontFeature.tabularFigures()],
+                        style: StudioText.timecode.copyWith(
+                          color: StudioColors.textPrimary,
+                          fontWeight: FontWeight.w600,
                         ),
                       )),
                 ),
@@ -471,10 +527,16 @@ class _PreviewViewportState extends ConsumerState<PreviewViewport> {
                     hasMedia && state.currentTimeMs > 0 ? () => step(-1) : null,
                 icon: const Icon(Icons.skip_previous, size: 20),
               ),
-              IconButton.filledTonal(
+              IconButton.filled(
                 tooltip: state.isPlaying ? 'Pause' : 'Play',
                 padding: EdgeInsets.zero,
                 constraints: const BoxConstraints(minWidth: 40, minHeight: 36),
+                style: IconButton.styleFrom(
+                  backgroundColor: StudioColors.blue,
+                  foregroundColor: Colors.white,
+                  disabledBackgroundColor: StudioColors.elevated,
+                  disabledForegroundColor: StudioColors.textTertiary,
+                ),
                 onPressed: hasMedia ? editor.togglePlayback : null,
                 icon: Icon(state.isPlaying ? Icons.pause : Icons.play_arrow,
                     size: 22),
@@ -496,10 +558,8 @@ class _PreviewViewportState extends ConsumerState<PreviewViewport> {
                       child: Text(
                         Duration(milliseconds: state.durationMs).formatted,
                         textAlign: TextAlign.center,
-                        style: context.textTheme.labelSmall?.copyWith(
-                          color: AppTheme.textSecondary,
-                          fontFeatures: const [FontFeature.tabularFigures()],
-                        ),
+                        style: StudioText.timecode
+                            .copyWith(color: StudioColors.textSecondary),
                       )),
                 ),
               ),
@@ -508,6 +568,9 @@ class _PreviewViewportState extends ConsumerState<PreviewViewport> {
                 child: IconButton(
                   tooltip: 'Safe zones',
                   isSelected: _showSafeZones,
+                  color: _showSafeZones
+                      ? StudioColors.blue
+                      : StudioColors.textSecondary,
                   padding: EdgeInsets.zero,
                   constraints:
                       const BoxConstraints(minWidth: 36, minHeight: 36),
@@ -522,6 +585,9 @@ class _PreviewViewportState extends ConsumerState<PreviewViewport> {
               IconButton(
                 tooltip: 'Audio meters',
                 isSelected: state.showAudioMeterBridge,
+                color: state.showAudioMeterBridge
+                    ? StudioColors.blue
+                    : StudioColors.textSecondary,
                 padding: EdgeInsets.zero,
                 constraints: const BoxConstraints(minWidth: 36, minHeight: 36),
                 onPressed: () =>
@@ -529,6 +595,7 @@ class _PreviewViewportState extends ConsumerState<PreviewViewport> {
                 icon: const Icon(Icons.graphic_eq, size: 17),
               ),
             ],
+          ),
           ),
         ),
       ),
@@ -545,8 +612,8 @@ class _PreviewViewportState extends ConsumerState<PreviewViewport> {
     return Container(
       height: 32,
       decoration: const BoxDecoration(
-        color: AppTheme.surface,
-        border: Border(bottom: BorderSide(color: AppTheme.border)),
+        color: StudioColors.surface,
+        border: Border(bottom: BorderSide(color: StudioColors.hairline)),
       ),
       child: Row(
         children: [
@@ -556,7 +623,7 @@ class _PreviewViewportState extends ConsumerState<PreviewViewport> {
             tooltip: 'Previous frame',
             padding: EdgeInsets.zero,
             constraints: const BoxConstraints(minWidth: 28, minHeight: 28),
-            color: AppTheme.textSecondary,
+            color: StudioColors.textSecondary,
             onPressed: () {
               final newTime = _stepFrame(editorState.currentTimeMs, -1)
                   .clamp(0, editorState.durationMs);
@@ -570,7 +637,7 @@ class _PreviewViewportState extends ConsumerState<PreviewViewport> {
             tooltip: 'Next frame',
             padding: EdgeInsets.zero,
             constraints: const BoxConstraints(minWidth: 28, minHeight: 28),
-            color: AppTheme.textSecondary,
+            color: StudioColors.textSecondary,
             onPressed: () {
               final newTime = _stepFrame(editorState.currentTimeMs, 1)
                   .clamp(0, editorState.durationMs);
@@ -578,7 +645,11 @@ class _PreviewViewportState extends ConsumerState<PreviewViewport> {
             },
           ),
 
-          Container(width: 1, height: 16, color: AppTheme.border),
+          Container(
+              width: 1,
+              height: 16,
+              margin: const EdgeInsets.symmetric(horizontal: StudioSpace.x1),
+              color: StudioColors.hairline),
 
           // Safe zones toggle
           _OverlayToggleButton(
@@ -594,25 +665,40 @@ class _PreviewViewportState extends ConsumerState<PreviewViewport> {
             },
           ),
 
+          const SizedBox(width: StudioSpace.x1),
+
+          // Performance overlay toggle
+          _OverlayToggleButton(
+            icon: Icons.speed,
+            label: 'Perf',
+            isActive: _showPerformanceOverlay,
+            onTap: () {
+              setState(() => _showPerformanceOverlay = !_showPerformanceOverlay);
+            },
+          ),
+
           const Spacer(),
 
           // Active overlay indicators
-          if (_showSafeZones)
+          if (_showSafeZones || _showPerformanceOverlay)
             Container(
-              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+              padding: const EdgeInsets.symmetric(
+                  horizontal: StudioSpace.x2, vertical: 3),
               decoration: BoxDecoration(
-                color: AppTheme.primary.withValues(alpha: 0.15),
-                borderRadius: BorderRadius.circular(AppTheme.radiusFull),
+                color: StudioColors.blueSoft,
+                borderRadius: BorderRadius.circular(StudioRadius.capsule),
+                border: Border.all(color: StudioColors.blueBorder, width: 1),
               ),
               child: Text(
                 [
                   if (_showSafeZones) 'SAFE',
+                  if (_showPerformanceOverlay) 'PERF',
                 ].join(' + '),
                 style: const TextStyle(
-                  color: AppTheme.primaryLight,
+                  color: StudioColors.blue,
                   fontSize: 9,
-                  fontWeight: FontWeight.w600,
-                  letterSpacing: 0.5,
+                  fontWeight: FontWeight.w700,
+                  letterSpacing: 0.6,
                 ),
               ),
             ),
@@ -629,10 +715,14 @@ class _PreviewViewportState extends ConsumerState<PreviewViewport> {
         return StatefulBuilder(
           builder: (context, setDialogState) {
             return AlertDialog(
-              backgroundColor: AppTheme.surface,
+              backgroundColor: StudioColors.surface,
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(StudioRadius.card),
+              ),
               title: const Text(
                 'Safe Zone Types',
-                style: TextStyle(color: AppTheme.textPrimary, fontSize: 16),
+                style:
+                    TextStyle(color: StudioColors.textPrimary, fontSize: 16),
               ),
               content: Column(
                 mainAxisSize: MainAxisSize.min,
@@ -643,18 +733,18 @@ class _PreviewViewportState extends ConsumerState<PreviewViewport> {
                     title: Text(
                       _safeZoneTypeName(type),
                       style: const TextStyle(
-                        color: AppTheme.textPrimary,
+                        color: StudioColors.textPrimary,
                         fontSize: 13,
                       ),
                     ),
                     subtitle: Text(
                       _safeZoneTypeDescription(type),
                       style: const TextStyle(
-                        color: AppTheme.textDisabled,
+                        color: StudioColors.textTertiary,
                         fontSize: 10,
                       ),
                     ),
-                    activeColor: AppTheme.primary,
+                    activeColor: StudioColors.blue,
                     contentPadding: EdgeInsets.zero,
                     controlAffinity: ListTileControlAffinity.leading,
                     onChanged: (checked) {
@@ -737,7 +827,7 @@ class _PreviewViewportState extends ConsumerState<PreviewViewport> {
 
   Widget _buildPlaceholder(BuildContext context, EditorState state) {
     return Container(
-      color: AppTheme.background,
+      color: StudioColors.videoCanvas,
       child: Center(
         child: FittedBox(
           fit: BoxFit.scaleDown,
@@ -747,30 +837,38 @@ class _PreviewViewportState extends ConsumerState<PreviewViewport> {
               const Icon(
                 Icons.movie_creation_outlined,
                 size: 64,
-                color: AppTheme.textDisabled,
+                color: StudioColors.textTertiary,
               ),
-              const SizedBox(height: 16),
+              const SizedBox(height: StudioSpace.x4),
               Text(
                 'Preview',
                 style: context.textTheme.titleMedium?.copyWith(
-                  color: AppTheme.textDisabled,
+                  color: StudioColors.textSecondary,
+                  fontWeight: FontWeight.w600,
                 ),
               ),
-              const SizedBox(height: 8),
+              const SizedBox(height: StudioSpace.x2),
               Text(
                 Duration(milliseconds: state.currentTimeMs).formatted,
-                style: context.textTheme.bodySmall?.copyWith(
-                  fontFamily: 'monospace',
-                  color: AppTheme.textSecondary,
-                ),
+                style: StudioText.timecode
+                    .copyWith(color: StudioColors.textSecondary),
               ),
               if (_lastFrameError != null) ...[
-                const SizedBox(height: 8),
-                Text(
-                  'Frame unavailable',
-                  style: context.textTheme.bodySmall?.copyWith(
-                    color: AppTheme.textSecondary,
-                  ),
+                const SizedBox(height: StudioSpace.x2),
+                const Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(Icons.warning_amber_rounded,
+                        size: 14, color: StudioColors.warning),
+                    SizedBox(width: StudioSpace.x1),
+                    Text(
+                      'Frame unavailable',
+                      style: TextStyle(
+                        color: StudioColors.warning,
+                        fontSize: 12,
+                      ),
+                    ),
+                  ],
                 ),
               ],
             ],
@@ -912,20 +1010,18 @@ class _PreviewViewportState extends ConsumerState<PreviewViewport> {
     return Container(
       height: 32,
       decoration: const BoxDecoration(
-        color: AppTheme.surface,
-        border: Border(top: BorderSide(color: AppTheme.border)),
+        color: StudioColors.surface,
+        border: Border(top: BorderSide(color: StudioColors.hairline)),
       ),
       child: Row(
         children: [
           // Current time
           Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 12),
+            padding: const EdgeInsets.symmetric(horizontal: StudioSpace.x3),
             child: Text(
               Duration(milliseconds: state.currentTimeMs).formatted,
-              style: context.textTheme.labelSmall?.copyWith(
-                fontFamily: 'monospace',
-                color: AppTheme.textSecondary,
-              ),
+              style: StudioText.timecode
+                  .copyWith(color: StudioColors.textSecondary),
             ),
           ),
 
@@ -933,11 +1029,12 @@ class _PreviewViewportState extends ConsumerState<PreviewViewport> {
           Expanded(
             child: SliderTheme(
               data: const SliderThemeData(
-                activeTrackColor: AppTheme.primary,
+                activeTrackColor: StudioColors.blue,
                 thumbColor: Colors.white,
-                inactiveTrackColor: AppTheme.borderLight,
+                inactiveTrackColor: StudioColors.elevatedHigh,
                 trackHeight: 2,
                 thumbShape: RoundSliderThumbShape(enabledThumbRadius: 5),
+                overlayShape: RoundSliderOverlayShape(overlayRadius: 12),
               ),
               child: Slider(
                 value: state.durationMs > 0
@@ -953,13 +1050,11 @@ class _PreviewViewportState extends ConsumerState<PreviewViewport> {
 
           // Duration
           Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 12),
+            padding: const EdgeInsets.symmetric(horizontal: StudioSpace.x3),
             child: Text(
               Duration(milliseconds: state.durationMs).formatted,
-              style: context.textTheme.labelSmall?.copyWith(
-                fontFamily: 'monospace',
-                color: AppTheme.textSecondary,
-              ),
+              style: StudioText.timecode
+                  .copyWith(color: StudioColors.textSecondary),
             ),
           ),
         ],
@@ -1141,35 +1236,37 @@ class _OverlayToggleButton extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return GestureDetector(
+    final foreground =
+        isActive ? StudioColors.blue : StudioColors.textSecondary;
+    return StudioPressable(
+      scale: 0.97,
+      haptic: false,
       onTap: onTap,
       onLongPress: onLongPress,
-      child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
+      child: AnimatedContainer(
+        duration: StudioMotion.fast,
+        curve: StudioMotion.snappy,
+        padding: const EdgeInsets.symmetric(
+            horizontal: StudioSpace.x2, vertical: StudioSpace.x1),
         decoration: BoxDecoration(
-          color: isActive ? AppTheme.surfaceVariant : Colors.transparent,
-          borderRadius: BorderRadius.circular(AppTheme.radiusSmall),
+          color: isActive ? StudioColors.blueSoft : Colors.transparent,
+          borderRadius: BorderRadius.circular(StudioRadius.capsule),
           border: Border.all(
-            color: isActive ? AppTheme.primary : Colors.transparent,
+            color: isActive ? StudioColors.blueBorder : Colors.transparent,
             width: 1,
           ),
         ),
         child: Row(
           mainAxisSize: MainAxisSize.min,
           children: [
-            Icon(
-              icon,
-              size: 14,
-              color: isActive ? AppTheme.primaryLight : AppTheme.textSecondary,
-            ),
+            Icon(icon, size: 14, color: foreground),
             const SizedBox(width: 3),
             Text(
               label,
               style: TextStyle(
-                color:
-                    isActive ? AppTheme.primaryLight : AppTheme.textSecondary,
+                color: foreground,
                 fontSize: 10,
-                fontWeight: isActive ? FontWeight.w600 : FontWeight.w400,
+                fontWeight: isActive ? FontWeight.w700 : FontWeight.w500,
               ),
             ),
           ],

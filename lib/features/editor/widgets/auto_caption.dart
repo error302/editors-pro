@@ -1,68 +1,51 @@
+import 'dart:convert' show utf8;
+import 'dart:io';
+
+import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../core/extensions/context_extensions.dart';
 import '../../../core/theme/app_theme.dart';
-import '../../settings/providers/settings_provider.dart';
+import '../../../data/models/project_model.dart';
+import '../../projects/providers/project_provider.dart';
 import '../providers/transcription_provider.dart';
 
-/// Available language options for transcription
-const _languageOptions = [
-  {'code': 'auto', 'name': 'Auto-detect'},
-  {'code': 'en', 'name': 'English'},
-  {'code': 'es', 'name': 'Spanish'},
-  {'code': 'fr', 'name': 'French'},
-  {'code': 'de', 'name': 'German'},
-  {'code': 'it', 'name': 'Italian'},
-  {'code': 'pt', 'name': 'Portuguese'},
-  {'code': 'zh', 'name': 'Chinese'},
-  {'code': 'ja', 'name': 'Japanese'},
-  {'code': 'ko', 'name': 'Korean'},
-  {'code': 'ar', 'name': 'Arabic'},
-  {'code': 'hi', 'name': 'Hindi'},
-  {'code': 'ru', 'name': 'Russian'},
-];
-
-/// Available model size options
-const _modelOptions = [
-  {'code': 'tiny', 'name': 'Tiny', 'desc': 'Fastest, least accurate (~39 MB)'},
-  {'code': 'base', 'name': 'Base', 'desc': 'Good balance for mobile (~74 MB)'},
-  {'code': 'small', 'name': 'Small', 'desc': 'Higher accuracy (~244 MB)'},
-];
-
-/// Auto Caption widget — provides transcription UI for creating subtitles
+/// Captions panel: import SRT/VTT, edit cues, add them to the timeline.
 ///
-/// Displays:
-/// - Language selector dropdown
-/// - Model size selector dropdown
-/// - Transcription progress indicator with status labels
-/// - Preview of transcribed segments with editing
-/// - Confidence color coding on segments
-/// - Select All / Deselect All toggle
-/// - Export SRT / Export VTT buttons
-/// - "Add to Timeline" button
+/// This used to offer microphone "auto transcription". The engine's
+/// transcription is a simulation that returns canned phrases, so that
+/// button was removed rather than dressed up as a real feature: nothing
+/// here claims to recognize speech. Everything below works offline on
+/// caption files the user supplies:
+///
+/// * pick an `.srt`/`.vtt` file (or paste its text),
+/// * review/edit/select the imported cues,
+/// * add selected cues as text clips on the project's text track
+///   (real engine text clips — they preview, export and persist), and
+/// * copy the cues back out as SRT or VTT text.
 class AutoCaption extends ConsumerStatefulWidget {
-  const AutoCaption({
-    required this.assetId,
-    required this.trackId,
-    super.key,
-  });
+  const AutoCaption({super.key, this.trackId});
 
-  /// The asset ID of the video/audio to transcribe
-  final String assetId;
-
-  /// The text track ID where subtitle clips will be added
-  final String trackId;
+  /// Text track to add captions to. When null, the project's first text
+  /// track is used; when the project has none, adding fails with a
+  /// message instead of pretending to succeed.
+  final String? trackId;
 
   @override
   ConsumerState<AutoCaption> createState() => _AutoCaptionState();
 }
 
+/// Preferred name for the panel; [AutoCaption] is the historical name.
+typedef CaptionsPanel = AutoCaption;
+
 class _AutoCaptionState extends ConsumerState<AutoCaption> {
-  /// Segment ID currently being edited (null = none)
   String? _editingSegmentId;
   late TextEditingController _editController;
   late FocusNode _editFocusNode;
+  final TextEditingController _pasteController = TextEditingController();
+  bool _busy = false;
 
   @override
   void initState() {
@@ -75,24 +58,163 @@ class _AutoCaptionState extends ConsumerState<AutoCaption> {
   void dispose() {
     _editController.dispose();
     _editFocusNode.dispose();
+    _pasteController.dispose();
     super.dispose();
+  }
+
+  bool _looksLikeVtt(String content) {
+    final trimmed = content.trimLeft();
+    return trimmed.startsWith('WEBVTT') ||
+        trimmed.contains('-->') && trimmed.contains('.000');
+  }
+
+  Future<void> _importFromFile() async {
+    setState(() => _busy = true);
+    try {
+      // FileType.any (not custom extensions): file_picker's Android side
+      // throws "Unsupported filter" for extension lists with no MIME
+      // mapping (device-verified for .cube LUTs). The .srt/.vtt name
+      // check below enforces the format instead.
+      final result = await FilePicker.platform.pickFiles(
+        type: FileType.any,
+        withReadStream: true,
+      );
+      if (result == null || result.files.isEmpty) return;
+      final file = result.files.single;
+      final lowerName = file.name.toLowerCase();
+      final isVtt = lowerName.endsWith('.vtt');
+      if (!isVtt && !lowerName.endsWith('.srt')) {
+        throw const FormatException(
+            'Please choose an SRT (.srt) or WebVTT (.vtt) caption file.');
+      }
+      final String content;
+      if (file.readStream != null) {
+        final bytes = await file.readStream!
+            .fold<List<int>>(<int>[], (a, b) => a..addAll(b));
+        content = utf8.decode(bytes);
+      } else if (file.path != null) {
+        content = await File(file.path!).readAsString();
+      } else {
+        throw const FormatException('The selected caption file could not be read.');
+      }
+      if (!mounted) return;
+      ref.read(transcriptionProvider.notifier).importCaptions(
+            content,
+            isVtt: isVtt,
+            sourceName: file.name,
+          );
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Caption import failed: $e')),
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  void _importPasted() {
+    final content = _pasteController.text.trim();
+    if (content.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Paste SRT or VTT text first.')),
+      );
+      return;
+    }
+    ref.read(transcriptionProvider.notifier).importCaptions(
+          content,
+          isVtt: _looksLikeVtt(content),
+          sourceName: 'Pasted captions',
+        );
+    final error = ref.read(transcriptionProvider).errorMessage;
+    if (error != null && mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(error)),
+      );
+    }
+  }
+
+  Future<void> _addToTimeline() async {
+    final state = ref.read(transcriptionProvider);
+    if (state.selectedCount == 0) return;
+    final trackId = widget.trackId ??
+        ref
+            .read(currentProjectProvider)
+            ?.tracks
+            .where((t) => t.trackType == TrackType.text)
+            .firstOrNull
+            ?.id;
+    if (trackId == null) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text(
+              'No text track on this timeline, so captions were not added.'),
+        ),
+      );
+      return;
+    }
+    setState(() => _busy = true);
+    final total = state.selectedCount;
+    final added =
+        await ref.read(transcriptionProvider.notifier).addSelectedToTimeline(
+              trackId: trackId,
+            );
+    if (!mounted) return;
+    setState(() => _busy = false);
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(
+          added > 0
+              ? 'Added $added of $total captions to the timeline'
+              : 'No captions were added (the editing engine may not be ready).',
+        ),
+      ),
+    );
+  }
+
+  Future<void> _showGeneratedCaptions({
+    required String title,
+    required String content,
+  }) async {
+    await showDialog<void>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: Text(title),
+        content: SizedBox(
+          width: double.maxFinite,
+          child: SingleChildScrollView(
+            child: SelectableText(
+              content,
+              style: const TextStyle(fontFamily: 'monospace', fontSize: 12),
+            ),
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext),
+            child: const Text('Close'),
+          ),
+          FilledButton(
+            onPressed: () async {
+              await Clipboard.setData(ClipboardData(text: content));
+              if (!dialogContext.mounted) return;
+              Navigator.pop(dialogContext);
+              if (!mounted) return;
+              ScaffoldMessenger.of(context).showSnackBar(
+                SnackBar(content: Text('$title copied to clipboard')),
+              );
+            },
+            child: const Text('Copy'),
+          ),
+        ],
+      ),
+    );
   }
 
   @override
   Widget build(BuildContext context) {
-    // Phase B.7: hide the Auto Caption UI entirely unless the user has
-    // opted in via Settings > Experimental > Auto Captions. The Rust
-    // transcription engine is a simulation that produces placeholder
-    // segments; exposing the UI without real Whisper integration would
-    // mislead users. See AUDIT_REPORT.md §1.4.
-    final autoCaptionsEnabled = ref.watch(
-      settingsProvider.select((s) => s.experimentalAutoCaptions),
-    );
-    if (!autoCaptionsEnabled) {
-      return const SizedBox.shrink();
-    }
-
-    final transcriptionState = ref.watch(transcriptionProvider);
+    final state = ref.watch(transcriptionProvider);
 
     return Container(
       padding: const EdgeInsets.all(AppTheme.spacing12),
@@ -108,279 +230,106 @@ class _AutoCaptionState extends ConsumerState<AutoCaption> {
         crossAxisAlignment: CrossAxisAlignment.start,
         mainAxisSize: MainAxisSize.min,
         children: [
-          // Header
-          _buildHeader(transcriptionState),
-          const SizedBox(height: AppTheme.spacing12),
-
-          // Language selector
-          _buildLanguageSelector(transcriptionState),
-          const SizedBox(height: AppTheme.spacing8),
-
-          // Model size selector
-          _buildModelSelector(transcriptionState),
-          const SizedBox(height: AppTheme.spacing12),
-
-          // Transcription button or progress
-          if (transcriptionState.isTranscribing)
-            _buildProgressIndicator(transcriptionState)
-          else
-            _buildTranscribeButton(transcriptionState),
-
-          // Error message
-          if (transcriptionState.errorMessage != null) ...[
-            const SizedBox(height: AppTheme.spacing8),
-            _buildErrorMessage(transcriptionState),
-          ],
-
-          // Segments preview
-          if (transcriptionState.hasSegments) ...[
-            const SizedBox(height: AppTheme.spacing16),
-            _buildSegmentControls(transcriptionState),
-            const SizedBox(height: AppTheme.spacing8),
-            _buildSegmentsPreview(transcriptionState),
-            const SizedBox(height: AppTheme.spacing12),
-            _buildExportButtons(transcriptionState),
-            const SizedBox(height: AppTheme.spacing8),
-            _buildAddToTimelineButton(transcriptionState),
-          ],
-        ],
-      ),
-    );
-  }
-
-  Widget _buildHeader(TranscriptionState state) {
-    return Row(
-      children: [
-        const Icon(
-          Icons.mic_outlined,
-          size: 20,
-          color: AppTheme.secondary,
-        ),
-        const SizedBox(width: 8),
-        Text(
-          'Auto Caption',
-          style: context.textTheme.titleSmall?.copyWith(
-            color: AppTheme.textPrimary,
+          Row(
+            children: [
+              const Icon(
+                Icons.closed_caption_outlined,
+                size: 20,
+                color: AppTheme.secondary,
+              ),
+              const SizedBox(width: 8),
+              Text(
+                'Captions',
+                style: context.textTheme.titleSmall?.copyWith(
+                  color: AppTheme.textPrimary,
+                ),
+              ),
+              const Spacer(),
+              if (state.hasSegments)
+                Text(
+                  '${state.selectedCount}/${state.segments.length} cues',
+                  style: context.textTheme.bodySmall?.copyWith(
+                    color: AppTheme.textSecondary,
+                  ),
+                ),
+            ],
           ),
-        ),
-        const Spacer(),
-        if (state.hasSegments)
+          const SizedBox(height: AppTheme.spacing8),
           Text(
-            '${state.selectedCount}/${state.segments.length} segments',
+            'Import an SRT or VTT file to add its cues as text clips. '
+            'Automatic speech recognition is not built into this app, so '
+            'no transcription button is offered.',
             style: context.textTheme.bodySmall?.copyWith(
               color: AppTheme.textSecondary,
             ),
           ),
-        if (state.status == TranscriptionStatus.complete) ...[
-          const SizedBox(width: 8),
-          Container(
-            width: 8,
-            height: 8,
-            decoration: const BoxDecoration(
-              color: AppTheme.success,
-              shape: BoxShape.circle,
-            ),
-          ),
-        ],
-      ],
-    );
-  }
-
-  Widget _buildLanguageSelector(TranscriptionState state) {
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Text(
-          'LANGUAGE',
-          style: context.textTheme.labelMedium?.copyWith(
-            color: AppTheme.textDisabled,
-            letterSpacing: 1,
-            fontSize: 10,
-          ),
-        ),
-        const SizedBox(height: 4),
-        Container(
-          padding: const EdgeInsets.symmetric(horizontal: 12),
-          decoration: BoxDecoration(
-            color: AppTheme.surfaceVariant,
-            borderRadius: BorderRadius.circular(AppTheme.radiusSmall),
-          ),
-          child: DropdownButtonHideUnderline(
-            child: DropdownButton<String>(
-              value: state.selectedLanguage,
-              isExpanded: true,
-              icon: const Icon(
-                Icons.language,
-                size: 18,
-                color: AppTheme.textSecondary,
-              ),
-              style: context.textTheme.bodyMedium,
-              dropdownColor: AppTheme.surfaceVariant,
-              items: _languageOptions.map((lang) {
-                return DropdownMenuItem<String>(
-                  value: lang['code'],
-                  child: Text(
-                    lang['name']!,
-                    style: const TextStyle(
-                      color: AppTheme.textPrimary,
-                      fontSize: 13,
-                    ),
-                  ),
-                );
-              }).toList(),
-              onChanged: state.isTranscribing
-                  ? null
-                  : (value) {
-                      if (value != null) {
-                        ref
-                            .read(transcriptionProvider.notifier)
-                            .setLanguage(value);
-                      }
-                    },
-            ),
-          ),
-        ),
-      ],
-    );
-  }
-
-  Widget _buildModelSelector(TranscriptionState state) {
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Text(
-          'MODEL SIZE',
-          style: context.textTheme.labelMedium?.copyWith(
-            color: AppTheme.textDisabled,
-            letterSpacing: 1,
-            fontSize: 10,
-          ),
-        ),
-        const SizedBox(height: 4),
-        Container(
-          padding: const EdgeInsets.symmetric(horizontal: 12),
-          decoration: BoxDecoration(
-            color: AppTheme.surfaceVariant,
-            borderRadius: BorderRadius.circular(AppTheme.radiusSmall),
-          ),
-          child: DropdownButtonHideUnderline(
-            child: DropdownButton<String>(
-              value: state.selectedModel,
-              isExpanded: true,
-              icon: const Icon(
-                Icons.memory,
-                size: 18,
-                color: AppTheme.textSecondary,
-              ),
-              style: context.textTheme.bodyMedium,
-              dropdownColor: AppTheme.surfaceVariant,
-              items: _modelOptions.map((model) {
-                return DropdownMenuItem<String>(
-                  value: model['code'],
-                  child: Row(
-                    children: [
-                      Text(
-                        model['name']!,
-                        style: const TextStyle(
-                          color: AppTheme.textPrimary,
-                          fontSize: 13,
-                          fontWeight: FontWeight.w600,
-                        ),
-                      ),
-                      const SizedBox(width: 8),
-                      Expanded(
-                        child: Text(
-                          model['desc']!,
-                          style: const TextStyle(
-                            color: AppTheme.textSecondary,
-                            fontSize: 10,
-                          ),
-                          overflow: TextOverflow.ellipsis,
-                        ),
-                      ),
-                    ],
-                  ),
-                );
-              }).toList(),
-              onChanged: state.isTranscribing
-                  ? null
-                  : (value) {
-                      if (value != null) {
-                        ref
-                            .read(transcriptionProvider.notifier)
-                            .setModel(value);
-                      }
-                    },
-            ),
-          ),
-        ),
-      ],
-    );
-  }
-
-  Widget _buildTranscribeButton(TranscriptionState state) {
-    final hadPreviousResult = state.hasSegments;
-    return SizedBox(
-      width: double.infinity,
-      height: 40,
-      child: OutlinedButton.icon(
-        onPressed: () {
-          ref
-              .read(transcriptionProvider.notifier)
-              .startTranscription(widget.assetId);
-        },
-        icon: const Icon(Icons.auto_awesome, size: 16),
-        label: Text(
-          hadPreviousResult ? 'Re-transcribe Audio' : 'Transcribe Audio',
-        ),
-        style: OutlinedButton.styleFrom(
-          foregroundColor: AppTheme.secondary,
-          side: const BorderSide(color: AppTheme.secondary, width: 1.5),
-          shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(AppTheme.radiusSmall),
-          ),
-        ),
-      ),
-    );
-  }
-
-  Widget _buildProgressIndicator(TranscriptionState state) {
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Row(
-          children: [
-            Expanded(
-              child: ClipRRect(
-                borderRadius: BorderRadius.circular(4),
-                child: LinearProgressIndicator(
-                  value: state.progress,
-                  backgroundColor: AppTheme.surfaceVariant,
-                  valueColor: const AlwaysStoppedAnimation<Color>(
-                    AppTheme.secondary,
-                  ),
-                  minHeight: 6,
+          const SizedBox(height: AppTheme.spacing12),
+          SizedBox(
+            width: double.infinity,
+            height: 40,
+            child: OutlinedButton.icon(
+              onPressed: _busy ? null : _importFromFile,
+              icon: _busy
+                  ? const SizedBox.square(
+                      dimension: 16,
+                      child: CircularProgressIndicator(strokeWidth: 2),
+                    )
+                  : const Icon(Icons.file_upload_outlined, size: 16),
+              label: const Text('Import SRT/VTT file'),
+              style: OutlinedButton.styleFrom(
+                foregroundColor: AppTheme.secondary,
+                side: const BorderSide(color: AppTheme.secondary, width: 1.5),
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(AppTheme.radiusSmall),
                 ),
               ),
             ),
-            const SizedBox(width: 12),
-            Text(
-              '${(state.progress * 100).round()}%',
-              style: context.textTheme.bodySmall?.copyWith(
-                color: AppTheme.secondary,
-                fontWeight: FontWeight.w600,
-              ),
-            ),
-          ],
-        ),
-        const SizedBox(height: 6),
-        Text(
-          state.status.label,
-          style: context.textTheme.bodySmall?.copyWith(
-            color: AppTheme.textSecondary,
           ),
-        ),
-      ],
+          const SizedBox(height: AppTheme.spacing8),
+          TextField(
+            key: const ValueKey('caption-paste-input'),
+            controller: _pasteController,
+            minLines: 2,
+            maxLines: 4,
+            style: context.textTheme.bodySmall,
+            decoration: InputDecoration(
+              hintText: '…or paste SRT/VTT text here',
+              hintStyle: const TextStyle(color: AppTheme.textDisabled),
+              filled: true,
+              fillColor: AppTheme.surfaceVariant,
+              border: OutlineInputBorder(
+                borderRadius: BorderRadius.circular(AppTheme.radiusSmall),
+                borderSide: BorderSide.none,
+              ),
+              contentPadding: const EdgeInsets.all(12),
+            ),
+          ),
+          const SizedBox(height: AppTheme.spacing8),
+          Align(
+            alignment: Alignment.centerLeft,
+            child: TextButton.icon(
+              key: const ValueKey('caption-import-pasted'),
+              onPressed: _busy ? null : _importPasted,
+              icon: const Icon(Icons.content_paste, size: 16),
+              label: const Text('Import pasted captions'),
+            ),
+          ),
+          if (state.errorMessage != null) ...[
+            const SizedBox(height: AppTheme.spacing8),
+            _buildErrorMessage(state),
+          ],
+          if (state.hasSegments) ...[
+            const SizedBox(height: AppTheme.spacing16),
+            _buildSegmentControls(state),
+            const SizedBox(height: AppTheme.spacing8),
+            _buildSegmentsPreview(state),
+            const SizedBox(height: AppTheme.spacing12),
+            _buildExportButtons(state),
+            const SizedBox(height: AppTheme.spacing8),
+            _buildAddToTimelineButton(state),
+          ],
+        ],
+      ),
     );
   }
 
@@ -408,9 +357,8 @@ class _AutoCaptionState extends ConsumerState<AutoCaption> {
             ),
           ),
           InkWell(
-            onTap: () {
-              ref.read(transcriptionProvider.notifier).clearTranscription();
-            },
+            onTap: () =>
+                ref.read(transcriptionProvider.notifier).clearErrorMessage(),
             child: const Icon(Icons.close, size: 14, color: AppTheme.error),
           ),
         ],
@@ -419,64 +367,61 @@ class _AutoCaptionState extends ConsumerState<AutoCaption> {
   }
 
   Widget _buildSegmentControls(TranscriptionState state) {
+    final allSelected = state.allSelected;
     return Row(
       children: [
         Text(
-          'TRANSCRIBED SEGMENTS',
+          'CAPTION CUES${state.sourceName != null ? ' · ${state.sourceName}' : ''}',
           style: context.textTheme.labelMedium?.copyWith(
             color: AppTheme.textDisabled,
             letterSpacing: 1,
           ),
         ),
         const Spacer(),
-        // Select All / Deselect All toggle
-        _buildToggleAllButton(state),
-      ],
-    );
-  }
-
-  Widget _buildToggleAllButton(TranscriptionState state) {
-    final allSelected = state.allSelected;
-    return InkWell(
-      onTap: () {
-        ref.read(transcriptionProvider.notifier).toggleSelectAll();
-      },
-      borderRadius: BorderRadius.circular(AppTheme.radiusSmall),
-      child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-        decoration: BoxDecoration(
-          color: allSelected
-              ? AppTheme.secondary.withValues(alpha: 0.1)
-              : AppTheme.surfaceVariant,
+        InkWell(
+          onTap: () =>
+              ref.read(transcriptionProvider.notifier).toggleSelectAll(),
           borderRadius: BorderRadius.circular(AppTheme.radiusSmall),
-          border: Border.all(
-            color: allSelected
-                ? AppTheme.secondary.withValues(alpha: 0.3)
-                : Colors.transparent,
-            width: 1,
-          ),
-        ),
-        child: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Icon(
-              allSelected ? Icons.deselect : Icons.select_all,
-              size: 14,
-              color: allSelected ? AppTheme.secondary : AppTheme.textSecondary,
-            ),
-            const SizedBox(width: 4),
-            Text(
-              allSelected ? 'Deselect All' : 'Select All',
-              style: context.textTheme.bodySmall?.copyWith(
-                color:
-                    allSelected ? AppTheme.secondary : AppTheme.textSecondary,
-                fontSize: 11,
-                fontWeight: FontWeight.w600,
+          child: Container(
+            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+            decoration: BoxDecoration(
+              color: allSelected
+                  ? AppTheme.secondary.withValues(alpha: 0.1)
+                  : AppTheme.surfaceVariant,
+              borderRadius: BorderRadius.circular(AppTheme.radiusSmall),
+              border: Border.all(
+                color: allSelected
+                    ? AppTheme.secondary.withValues(alpha: 0.3)
+                    : Colors.transparent,
+                width: 1,
               ),
             ),
-          ],
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Icon(
+                  allSelected ? Icons.deselect : Icons.select_all,
+                  size: 14,
+                  color: allSelected
+                      ? AppTheme.secondary
+                      : AppTheme.textSecondary,
+                ),
+                const SizedBox(width: 4),
+                Text(
+                  allSelected ? 'Deselect All' : 'Select All',
+                  style: context.textTheme.bodySmall?.copyWith(
+                    color: allSelected
+                        ? AppTheme.secondary
+                        : AppTheme.textSecondary,
+                    fontSize: 11,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ],
+            ),
+          ),
         ),
-      ),
+      ],
     );
   }
 
@@ -525,7 +470,6 @@ class _AutoCaptionState extends ConsumerState<AutoCaption> {
       _editingSegmentId = segment.id;
       _editController.text = segment.text;
     });
-    // Focus the edit field after the frame rebuilds
     WidgetsBinding.instance.addPostFrameCallback((_) {
       _editFocusNode.requestFocus();
     });
@@ -539,23 +483,15 @@ class _AutoCaptionState extends ConsumerState<AutoCaption> {
           child: SizedBox(
             height: 32,
             child: OutlinedButton.icon(
+              key: const ValueKey('caption-copy-srt'),
               onPressed: hasSelected
-                  ? () {
-                      ref
-                          .read(transcriptionProvider.notifier)
-                          .exportSrt('subtitles.srt');
-                      if (mounted) {
-                        ScaffoldMessenger.of(context).showSnackBar(
-                          const SnackBar(
-                            content: Text('SRT file exported'),
-                            duration: Duration(seconds: 2),
-                          ),
-                        );
-                      }
-                    }
+                  ? () => _showGeneratedCaptions(
+                        title: 'SRT captions',
+                        content: state.toSrt(),
+                      )
                   : null,
               icon: const Icon(Icons.subtitles, size: 14),
-              label: const Text('Export SRT', style: TextStyle(fontSize: 11)),
+              label: const Text('Copy SRT', style: TextStyle(fontSize: 11)),
               style: OutlinedButton.styleFrom(
                 foregroundColor: AppTheme.secondary,
                 side: BorderSide(
@@ -575,23 +511,15 @@ class _AutoCaptionState extends ConsumerState<AutoCaption> {
           child: SizedBox(
             height: 32,
             child: OutlinedButton.icon(
+              key: const ValueKey('caption-copy-vtt'),
               onPressed: hasSelected
-                  ? () {
-                      ref
-                          .read(transcriptionProvider.notifier)
-                          .exportVtt('subtitles.vtt');
-                      if (mounted) {
-                        ScaffoldMessenger.of(context).showSnackBar(
-                          const SnackBar(
-                            content: Text('VTT file exported'),
-                            duration: Duration(seconds: 2),
-                          ),
-                        );
-                      }
-                    }
+                  ? () => _showGeneratedCaptions(
+                        title: 'VTT captions',
+                        content: state.toVtt(),
+                      )
                   : null,
               icon: const Icon(Icons.closed_caption, size: 14),
-              label: const Text('Export VTT', style: TextStyle(fontSize: 11)),
+              label: const Text('Copy VTT', style: TextStyle(fontSize: 11)),
               style: OutlinedButton.styleFrom(
                 foregroundColor: AppTheme.secondary,
                 side: BorderSide(
@@ -616,10 +544,11 @@ class _AutoCaptionState extends ConsumerState<AutoCaption> {
       width: double.infinity,
       height: 40,
       child: ElevatedButton.icon(
-        onPressed: selectedCount > 0 ? _addToTimeline : null,
+        key: const ValueKey('caption-add-to-timeline'),
+        onPressed: selectedCount > 0 && !_busy ? _addToTimeline : null,
         icon: const Icon(Icons.subtitles, size: 16),
         label: Text(
-          'Add $selectedCount Subtitle${selectedCount == 1 ? '' : 's'} to Timeline',
+          'Add $selectedCount Caption${selectedCount == 1 ? '' : 's'} to Timeline',
         ),
         style: ElevatedButton.styleFrom(
           backgroundColor: AppTheme.secondary,
@@ -633,27 +562,9 @@ class _AutoCaptionState extends ConsumerState<AutoCaption> {
       ),
     );
   }
-
-  Future<void> _addToTimeline() async {
-    final clipIds = await ref
-        .read(transcriptionProvider.notifier)
-        .addSubtitlesToTimeline(widget.assetId, widget.trackId);
-
-    if (!mounted) return;
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(
-        content: Text(
-          clipIds.isNotEmpty
-              ? 'Added ${clipIds.length} subtitle clips to timeline'
-              : 'Subtitles prepared for timeline',
-        ),
-        duration: const Duration(seconds: 2),
-      ),
-    );
-  }
 }
 
-/// Individual segment preview item with editing and selection support
+/// Individual cue preview item with editing and selection support.
 class _SegmentPreviewItem extends StatelessWidget {
   const _SegmentPreviewItem({
     required this.segment,
@@ -674,24 +585,6 @@ class _SegmentPreviewItem extends StatelessWidget {
   final ValueChanged<String> onEditSubmit;
   final VoidCallback onEditCancel;
 
-  /// Get the confidence color based on the score
-  Color get _confidenceColor {
-    if (segment.confidence > 0.8) return AppTheme.success;
-    if (segment.confidence > 0.5) return AppTheme.warning;
-    return AppTheme.error;
-  }
-
-  /// Get the background tint based on confidence
-  Color get _confidenceBgColor {
-    if (segment.confidence > 0.8) {
-      return AppTheme.success.withValues(alpha: 0.05);
-    }
-    if (segment.confidence > 0.5) {
-      return AppTheme.warning.withValues(alpha: 0.05);
-    }
-    return AppTheme.error.withValues(alpha: 0.05);
-  }
-
   @override
   Widget build(BuildContext context) {
     final dimmed = !segment.selected && !isEditing;
@@ -703,7 +596,7 @@ class _SegmentPreviewItem extends StatelessWidget {
             ? AppTheme.cardColor.withValues(alpha: 0.5)
             : isEditing
                 ? AppTheme.secondary.withValues(alpha: 0.08)
-                : _confidenceBgColor,
+                : AppTheme.success.withValues(alpha: 0.05),
         borderRadius: BorderRadius.circular(4),
         border: isEditing
             ? Border.all(
@@ -715,7 +608,6 @@ class _SegmentPreviewItem extends StatelessWidget {
       child: Row(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          // Selection checkbox
           GestureDetector(
             onTap: onSelectionToggle,
             child: Padding(
@@ -731,8 +623,6 @@ class _SegmentPreviewItem extends StatelessWidget {
               ),
             ),
           ),
-
-          // Timestamp
           Container(
             padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 2),
             decoration: BoxDecoration(
@@ -750,8 +640,6 @@ class _SegmentPreviewItem extends StatelessWidget {
             ),
           ),
           const SizedBox(width: 8),
-
-          // Text (editable or display)
           Expanded(
             child: isEditing
                 ? TextField(
@@ -783,23 +671,6 @@ class _SegmentPreviewItem extends StatelessWidget {
                     ),
                   ),
           ),
-
-          // Confidence indicator
-          if (segment.confidence > 0 && !isEditing)
-            Tooltip(
-              message: '${(segment.confidence * 100).round()}% confidence',
-              child: Container(
-                width: 8,
-                height: 8,
-                margin: const EdgeInsets.only(top: 4, left: 4),
-                decoration: BoxDecoration(
-                  color: _confidenceColor,
-                  shape: BoxShape.circle,
-                ),
-              ),
-            ),
-
-          // Edit/Done icon when editing
           if (isEditing)
             GestureDetector(
               onTap: () => onEditSubmit(editController.text),

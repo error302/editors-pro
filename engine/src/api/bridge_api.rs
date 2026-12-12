@@ -802,6 +802,20 @@ impl EditorsProEngineApi {
 
     // ─── Audio Operations ─────────────────────────────────────────────
 
+    /// Set the mixer master fader gain (0.0–1.0).
+    ///
+    /// Persisted in the project settings, so it is restored on reopen and
+    /// applied by the engine when mixing for preview and export.
+    pub fn set_master_volume(&self, volume: f32) -> Result<(), String> {
+        self.with_engine_recovery(|engine| engine.set_master_volume(volume))
+    }
+
+    /// Current mixer master fader gain (0.0–1.0); 1.0 when no project is open.
+    pub fn get_master_volume(&self) -> f32 {
+        self.with_engine_recovery(|engine| Ok(engine.get_master_volume()))
+            .unwrap_or(1.0)
+    }
+
     /// Set the volume level for a track.
     ///
     /// Volume is clamped to 0.0–2.0 (0.0 = mute, 1.0 = normal, 2.0 = double).
@@ -1479,7 +1493,16 @@ impl EditorsProEngineApi {
     ///
     /// `template_id` identifies which built-in template to use.
     /// `assignments` is a map of slot ID → media file path.
-    /// Slots without assignments are filled with placeholder (black) clips.
+    /// Slots without assignments are left as gaps in the timeline: the
+    /// builder's `__placeholder_` clips reference no asset, so installing
+    /// them would make preview/export fail at those timestamps.
+    ///
+    /// The instantiated timeline is installed as the new project's timeline
+    /// (not discarded for a blank one) and every assigned file is imported
+    /// into the project, remapping builder-derived clip asset IDs to the
+    /// imported asset IDs so filled clips resolve. If importing any
+    /// assigned file fails, the previously open project is restored and an
+    /// error is returned instead of an empty project.
     ///
     /// Returns a `ProjectInfo` DTO for the newly created project.
     pub fn instantiate_template(
@@ -1493,22 +1516,170 @@ impl EditorsProEngineApi {
             .ok_or_else(|| format!("Template {} not found", template_id))?
             .clone();
 
-        let result = crate::template::builder::instantiate_template(&template, &assignments)?;
+        if assignments.is_empty() {
+            return Err(
+                "Assign at least one media file to a template slot before creating a project"
+                    .to_string(),
+            );
+        }
 
-        // Create a new project from the instantiated timeline
+        let mut result = crate::template::builder::instantiate_template(&template, &assignments)?;
+
+        // Assigned (slot_id, path) pairs in template slot order, so import
+        // order (and error reporting) is deterministic.
+        let assigned: Vec<(String, String)> = template
+            .placeholder_slots
+            .iter()
+            .filter_map(|slot| {
+                assignments
+                    .get(&slot.id)
+                    .map(|path| (slot.id.clone(), path.clone()))
+            })
+            .collect();
+        if assigned.is_empty() {
+            return Err(format!(
+                "None of the assigned slot IDs match template '{}' slots",
+                template_id
+            ));
+        }
+
+        // Canvas comes from the instantiated timeline, which carries the
+        // template's configured width/height/fps.
+        let timeline_settings = &result.timeline.settings;
         let settings = crate::project::ProjectSettings {
-            width: template.aspect_ratio.0.max(1) * (1920 / template.aspect_ratio.1.max(1)),
-            height: 1920,
-            fps: 30.0,
+            width: if timeline_settings.width > 0 {
+                timeline_settings.width
+            } else {
+                1920
+            },
+            height: if timeline_settings.height > 0 {
+                timeline_settings.height
+            } else {
+                1080
+            },
+            fps: if timeline_settings.fps.is_finite() && timeline_settings.fps > 0.0 {
+                timeline_settings.fps
+            } else {
+                30.0
+            },
             ..Default::default()
         };
 
         self.with_engine_recovery(|engine| {
-            let project_info = engine
-                .create_project(&format!("{} Project", template.name), Some(settings))
-                .map_err(|e| format!("{}", e))?;
-            Ok(project_info)
+            // Restore the previously open project if instantiation fails
+            // part-way, so a bad import never strands an empty project.
+            let previous_project = engine.project.clone();
+            let outcome = (|| -> Result<ProjectInfo, String> {
+                engine
+                    .create_project(&format!("{} Project", template.name), Some(settings))
+                    .map_err(|e| format!("{}", e))?;
+
+                // Import each distinct assigned file once and map the
+                // builder-derived asset ID stamped on its clips to the
+                // imported asset's ID.
+                let mut remap: std::collections::HashMap<String, String> =
+                    std::collections::HashMap::new();
+                for (slot_id, path) in &assigned {
+                    let builder_asset_id =
+                        crate::template::builder::derive_asset_id(path);
+                    if remap.contains_key(&builder_asset_id) {
+                        continue;
+                    }
+                    let imported = engine.import_media(path).map_err(|e| {
+                        format!(
+                            "Could not import media for slot '{}' ({}): {}",
+                            slot_id, path, e
+                        )
+                    })?;
+                    remap.insert(builder_asset_id, imported.id);
+                }
+                if remap.is_empty() {
+                    return Err("Template instantiation imported no media".to_string());
+                }
+
+                for track in &mut result.timeline.tracks {
+                    for clip in &mut track.clips {
+                        if let Some(imported_id) = remap.get(&clip.asset_id) {
+                            clip.asset_id = imported_id.clone();
+                        }
+                    }
+                }
+
+                // Drop placeholder clips for unassigned slots: they have no
+                // asset, and the preview/export path resolves every clip's
+                // asset before decoding, so keeping them would fail the
+                // whole frame at their timestamps. Empty timeline space
+                // remains where those slots were.
+                for track in &mut result.timeline.tracks {
+                    track
+                        .clips
+                        .retain(|clip| !clip.asset_id.starts_with("__placeholder_"));
+                }
+                result.timeline.recalculate_duration();
+
+                // Install the instantiated timeline (replacing the default
+                // tracks from `create_project`).
+                {
+                    let project = engine.project.as_mut().ok_or("No project open")?;
+                    project.timeline = result.timeline.clone();
+                    project.touch();
+                }
+
+                // Every installed clip must resolve to an imported asset.
+                let project = engine.project.as_ref().ok_or("No project open")?;
+                for track in &project.timeline.tracks {
+                    for clip in &track.clips {
+                        if project.find_media_asset(&clip.asset_id).is_none() {
+                            return Err(format!(
+                                "Template clip {} references missing asset {}",
+                                clip.id, clip.asset_id
+                            ));
+                        }
+                    }
+                }
+
+                engine
+                    .get_project_info()
+                    .ok_or_else(|| "Template project was not created".to_string())
+            })();
+
+            match outcome {
+                Ok(info) => Ok(info),
+                Err(error) => {
+                    match previous_project {
+                        Some(previous) => {
+                            engine.activate_project_runtime(previous);
+                        }
+                        None => {
+                            engine.project = None;
+                        }
+                    }
+                    Err(error)
+                }
+            }
         })
+    }
+
+    /// List the media assets registered in the currently open project.
+    ///
+    /// Used after template instantiation so Flutter can persist the
+    /// engine-imported assets (with their stable IDs) alongside the
+    /// project. Returns an empty list when no project is open.
+    pub fn get_media_assets(&self) -> Vec<MediaAssetInfo> {
+        self.with_engine_recovery(|engine| {
+            Ok(engine
+                .project
+                .as_ref()
+                .map(|project| {
+                    project
+                        .media_assets
+                        .iter()
+                        .map(MediaAssetInfo::from_asset)
+                        .collect()
+                })
+                .unwrap_or_default())
+        })
+        .unwrap_or_default()
     }
 
     // ─── Transcription Operations (Phase 10) ──────────────────────

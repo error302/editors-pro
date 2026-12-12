@@ -1,13 +1,25 @@
+import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 
-import '../../../core/theme/app_theme.dart';
+import '../../../core/theme/studio_tokens.dart';
 import '../data/photo_recipe.dart';
 
-/// Interactive tone-curve graph. Tap near a point to select it, tap
-/// empty space to add a point there, and drag points to move them.
-/// Endpoints keep their input position. Precise editing is available
-/// through the Input/Output sliders in the hosting panel, so this
-/// never has to be gesture-only.
+/// Interactive tone-curve graph. Touch near a point to select and
+/// drag it; tap anywhere else on the graph to add a point there
+/// (then drag it, or use the sliders). Endpoints keep their input
+/// position. Precise editing is available through the Input/Output
+/// sliders in the hosting panel, so this never has to be
+/// gesture-only.
+///
+/// The graph lives inside the hosting panel's vertical [ListView], so
+/// the drag recognizer must win the gesture arena decisively for
+/// grabs: [_CurvePanGestureRecognizer] accepts the pointer
+/// immediately on touch-down when the down lands within [_grabRadius]
+/// of a point, and rejects it otherwise so the panel can still scroll
+/// from the rest of the graph. A plain [GestureDetector] pan loses or
+/// wins unpredictably against the scroll recognizer depending on
+/// drag direction — vertical point drags (the natural way to move a
+/// point) were swallowed by the panel scroll on device.
 ///
 /// Callbacks mirror the panel slider pattern: [onDragStart] before a
 /// drag begins, [onChanged] with `remember: false` edits during the
@@ -41,10 +53,16 @@ class PhotoCurveEditor extends StatefulWidget {
 
 class _PhotoCurveEditorState extends State<PhotoCurveEditor> {
   static const _height = 168.0;
+  static const _grabRadius = 24.0;
 
   /// Point being dragged, tracked locally so mid-gesture rebuilds
   /// cannot retarget the drag to a stale index.
   int? _dragIndex;
+
+  /// Whether a claimed pan is actually in flight. The recognizer
+  /// also reports cancel for touches it rejected on the way down;
+  /// those must not emit a drag-end without a matching drag-start.
+  bool _dragActive = false;
 
   Offset _toLocal(Offset position, Size size) => Offset(
         (position.dx / size.width).clamp(0, 1).toDouble(),
@@ -56,7 +74,7 @@ class _PhotoCurveEditorState extends State<PhotoCurveEditor> {
     final point = points[index];
     final dx = (point.x - local.dx) * size.width;
     final dy = (point.y - local.dy) * size.height;
-    return dx * dx + dy * dy <= 24 * 24;
+    return dx * dx + dy * dy <= _grabRadius * _grabRadius;
   }
 
   int _nearestPoint(Offset local, Size size) {
@@ -75,6 +93,19 @@ class _PhotoCurveEditorState extends State<PhotoCurveEditor> {
     return best;
   }
 
+  /// A touch-down claims the arena immediately only when it grabs a
+  /// point; touches elsewhere (including on the line between points)
+  /// reject so the hosting panel keeps its vertical scroll. Tap
+  /// anywhere on the graph to insert a new point there, then drag it.
+  bool _shouldClaim(Offset local) {
+    if (!widget.enabled) return false;
+    final size = context.size;
+    if (size == null || size.isEmpty) return false;
+    final normalized = _toLocal(local, size);
+    final nearest = _nearestPoint(normalized, size);
+    return _withinGrabRadius(normalized, size, widget.points, nearest);
+  }
+
   List<PhotoCurvePoint> _movedPoint(int index, Offset local) {
     final points = widget.points;
     double lowerX() => index == 0 ? 0 : points[index - 1].x + 0.02;
@@ -87,6 +118,14 @@ class _PhotoCurveEditorState extends State<PhotoCurveEditor> {
       local.dy,
     );
     return [...points]..[index] = moved;
+  }
+
+  static bool _samePoints(List<PhotoCurvePoint> a, List<PhotoCurvePoint> b) {
+    if (a.length != b.length) return false;
+    for (var i = 0; i < a.length; i++) {
+      if (a[i] != b[i]) return false;
+    }
+    return true;
   }
 
   int _insertPoint(Offset local) {
@@ -111,32 +150,32 @@ class _PhotoCurveEditorState extends State<PhotoCurveEditor> {
     return index;
   }
 
-  /// Touch-down position captured by [onPanDown]. `onPanStart` only
-  /// fires after the touch slop is exceeded, so its position can be
-  /// tens of pixels away from where the finger actually landed —
-  /// anchoring grab detection to the down position keeps fast drags
-  /// from missing (or duplicating) the grabbed point.
-  Offset? _downLocal;
-
   void _panStart(DragStartDetails details) {
+    if (!widget.enabled) return;
     widget.onDragStart();
+    _dragActive = true;
     final size = context.size;
     if (size == null) return;
+    // The recognizer accepts on touch-down, so the start position is
+    // exactly where the finger landed — no slop overshoot to undo.
     final now = _toLocal(details.localPosition, size);
-    final anchor = _downLocal ?? now;
-    final nearest = _nearestPoint(anchor, size);
-    if (_withinGrabRadius(anchor, size, widget.points, nearest)) {
+    final nearest = _nearestPoint(now, size);
+    if (_withinGrabRadius(now, size, widget.points, nearest)) {
       _dragIndex = nearest;
       widget.onPointSelected(nearest);
-      widget.onChanged(_movedPoint(nearest, now));
+      final moved = _movedPoint(nearest, now);
+      // A plain touch on the point must not emit a no-op edit (it
+      // would still cost an undo entry in the hosting panel).
+      if (!_samePoints(moved, widget.points)) widget.onChanged(moved);
     } else if (widget.points.length < PhotoCurves.maxPoints) {
-      _dragIndex = _insertPoint(anchor);
+      _dragIndex = _insertPoint(now);
     } else {
       _dragIndex = null;
     }
   }
 
   void _panUpdate(DragUpdateDetails details) {
+    if (!widget.enabled) return;
     final index = _dragIndex;
     final size = context.size;
     if (index == null || size == null || index >= widget.points.length) return;
@@ -144,8 +183,25 @@ class _PhotoCurveEditorState extends State<PhotoCurveEditor> {
   }
 
   void _panEnd() {
+    if (!_dragActive) return;
+    _dragActive = false;
     _dragIndex = null;
-    _downLocal = null;
+    widget.onDragEnd();
+  }
+
+  /// Tap (no drag) on empty space inserts a point there. Taps near a
+  /// point never reach here — the pan recognizer already claimed
+  /// those touches on the way down and selected the point.
+  void _tapUp(TapUpDetails details) {
+    if (!widget.enabled) return;
+    final size = context.size;
+    if (size == null) return;
+    final local = _toLocal(details.localPosition, size);
+    final nearest = _nearestPoint(local, size);
+    if (_withinGrabRadius(local, size, widget.points, nearest)) return;
+    if (widget.points.length >= PhotoCurves.maxPoints) return;
+    widget.onDragStart();
+    _insertPoint(local);
     widget.onDragEnd();
   }
 
@@ -153,43 +209,60 @@ class _PhotoCurveEditorState extends State<PhotoCurveEditor> {
   Widget build(BuildContext context) {
     final points = widget.points;
     final selected = widget.selectedIndex.clamp(0, points.length - 1);
-    return GestureDetector(
+    final curveColor =
+        widget.enabled ? widget.curveColor : StudioColors.textSecondary;
+    // Handles need a contrasting ring: dark on a pale curve, white on
+    // a saturated one.
+    final ringColor = curveColor.computeLuminance() > 0.55
+        ? StudioColors.canvas
+        : Colors.white;
+    return RawGestureDetector(
       behavior: HitTestBehavior.opaque,
-      onTapDown: widget.enabled
-          ? (details) {
-              final size = context.size;
-              if (size == null) return;
-              final local = _toLocal(details.localPosition, size);
-              final nearest = _nearestPoint(local, size);
-              if (_withinGrabRadius(local, size, points, nearest)) {
-                widget.onPointSelected(nearest);
-              }
+      gestures: widget.enabled
+          ? {
+              _CurvePanGestureRecognizer: GestureRecognizerFactoryWithHandlers<
+                  _CurvePanGestureRecognizer>(
+                () => _CurvePanGestureRecognizer(shouldClaim: _shouldClaim),
+                (recognizer) {
+                  recognizer
+                    ..onStart = _panStart
+                    ..onUpdate = _panUpdate
+                    ..onEnd = (_) {
+                      _panEnd();
+                    }
+                    ..onCancel = _panEnd;
+                },
+              ),
+              TapGestureRecognizer:
+                  GestureRecognizerFactoryWithHandlers<TapGestureRecognizer>(
+                () => TapGestureRecognizer(),
+                (recognizer) => recognizer.onTapUp = _tapUp,
+              ),
             }
-          : null,
-      onPanDown: widget.enabled
-          ? (details) {
-              final size = context.size;
-              if (size != null) {
-                _downLocal = _toLocal(details.localPosition, size);
-              }
-            }
-          : null,
-      onPanStart: widget.enabled ? _panStart : null,
-      onPanUpdate: widget.enabled ? _panUpdate : null,
-      onPanEnd: widget.enabled ? (_) => _panEnd() : null,
-      onPanCancel: widget.enabled ? _panEnd : null,
+          : const {},
       child: Semantics(
         label: 'Tone curve graph. '
             'Selected point ${selected + 1} of ${points.length}.',
-        child: CustomPaint(
-          size: const Size(double.infinity, _height),
-          painter: _CurvePainter(
-            points: points,
-            curveColor:
-                widget.enabled ? widget.curveColor : AppTheme.textSecondary,
-            handleColor: AppTheme.textPrimary,
-            gridColor: AppTheme.textSecondary.withValues(alpha: 0.18),
-            selectedIndex: selected,
+        child: Container(
+          decoration: BoxDecoration(
+            color: StudioColors.canvas,
+            borderRadius: BorderRadius.circular(StudioRadius.control),
+            border: Border.all(color: StudioColors.hairline),
+          ),
+          child: ClipRRect(
+            borderRadius: BorderRadius.circular(StudioRadius.control - 1),
+            child: CustomPaint(
+              size: const Size(double.infinity, _height),
+              painter: _CurvePainter(
+                points: points,
+                curveColor: curveColor,
+                ringColor: ringColor,
+                gridColor: StudioColors.textSecondary.withValues(alpha: 0.16),
+                identityColor:
+                    StudioColors.textSecondary.withValues(alpha: 0.4),
+                selectedIndex: selected,
+              ),
+            ),
           ),
         ),
       ),
@@ -197,19 +270,39 @@ class _PhotoCurveEditorState extends State<PhotoCurveEditor> {
   }
 }
 
+/// Pan recognizer that decides the arena on touch-down: grabs near
+/// a point are accepted immediately (before the hosting scroll view
+/// can claim the gesture), everything else is rejected so panel
+/// scrolling from the rest of the graph still works.
+class _CurvePanGestureRecognizer extends PanGestureRecognizer {
+  _CurvePanGestureRecognizer({required this.shouldClaim});
+
+  final bool Function(Offset localPosition) shouldClaim;
+
+  @override
+  void addPointer(PointerDownEvent event) {
+    super.addPointer(event);
+    resolve(shouldClaim(event.localPosition)
+        ? GestureDisposition.accepted
+        : GestureDisposition.rejected);
+  }
+}
+
 class _CurvePainter extends CustomPainter {
   _CurvePainter({
     required this.points,
     required this.curveColor,
-    required this.handleColor,
+    required this.ringColor,
     required this.gridColor,
+    required this.identityColor,
     required this.selectedIndex,
   });
 
   final List<PhotoCurvePoint> points;
   final Color curveColor;
-  final Color handleColor;
+  final Color ringColor;
   final Color gridColor;
+  final Color identityColor;
   final int selectedIndex;
 
   Offset _map(PhotoCurvePoint point, Size size) =>
@@ -220,18 +313,37 @@ class _CurvePainter extends CustomPainter {
     final gridPaint = Paint()
       ..color = gridColor
       ..strokeWidth = 1;
+    final centerPaint = Paint()
+      ..color = gridColor.withValues(alpha: gridColor.a * 1.8)
+      ..strokeWidth = 1;
     for (var step = 1; step < 4; step++) {
+      final paint = step == 2 ? centerPaint : gridPaint;
       final at = size.width * step / 4;
-      canvas.drawLine(Offset(at, 0), Offset(at, size.height), gridPaint);
+      canvas.drawLine(Offset(at, 0), Offset(at, size.height), paint);
       final horizontal = size.height * step / 4;
       canvas.drawLine(
-          Offset(0, horizontal), Offset(size.width, horizontal), gridPaint);
+          Offset(0, horizontal), Offset(size.width, horizontal), paint);
     }
-    final border = Paint()
-      ..color = gridColor
-      ..style = PaintingStyle.stroke
-      ..strokeWidth = 1;
-    canvas.drawRect(Offset.zero & size, border);
+
+    // Dashed identity diagonal the curve bends away from.
+    final identity = Path()
+      ..moveTo(0, size.height)
+      ..lineTo(size.width, 0);
+    final dashed = Path()..addPath(identity, Offset.zero);
+    for (final metric in dashed.computeMetrics()) {
+      var distance = 0.0;
+      while (distance < metric.length) {
+        final segment = metric.extractPath(distance, distance + 7);
+        canvas.drawPath(
+          segment,
+          Paint()
+            ..color = identityColor
+            ..style = PaintingStyle.stroke
+            ..strokeWidth = 1,
+        );
+        distance += 13;
+      }
+    }
 
     final curve = Path();
     const samples = 64;
@@ -245,6 +357,26 @@ class _CurvePainter extends CustomPainter {
         curve.lineTo(offset.dx, offset.dy);
       }
     }
+
+    // Filled tint under the curve, then a soft glow under the stroke.
+    final fill = Path.from(curve)
+      ..lineTo(size.width, size.height)
+      ..lineTo(0, size.height)
+      ..close();
+    canvas.drawPath(
+      fill,
+      Paint()
+        ..color = curveColor.withValues(alpha: 0.13)
+        ..style = PaintingStyle.fill,
+    );
+    canvas.drawPath(
+      curve,
+      Paint()
+        ..color = curveColor.withValues(alpha: 0.16)
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 7
+        ..strokeCap = StrokeCap.round,
+    );
     canvas.drawPath(
       curve,
       Paint()
@@ -257,21 +389,36 @@ class _CurvePainter extends CustomPainter {
     for (var i = 0; i < points.length; i++) {
       final centre = _map(points[i], size);
       final selected = i == selectedIndex;
-      canvas.drawCircle(
-        centre,
-        selected ? 10 : 7,
-        Paint()..color = curveColor,
-      );
-      canvas.drawCircle(
-        centre,
-        selected ? 10 : 7,
-        Paint()
-          ..color = handleColor
-          ..style = PaintingStyle.stroke
-          ..strokeWidth = selected ? 2.5 : 1.5,
-      );
+      final endpoint = i == 0 || i == points.length - 1;
       if (selected) {
-        canvas.drawCircle(centre, 2.5, Paint()..color = handleColor);
+        canvas.drawCircle(
+          centre,
+          endpoint ? 17 : 15,
+          Paint()..color = curveColor.withValues(alpha: 0.22),
+        );
+      }
+      final ringPaint = Paint()
+        ..color = ringColor
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = selected ? 2.5 : 1.5;
+      if (endpoint) {
+        // Endpoints are rounded squares so the fixed-input handles
+        // read differently from draggable interior points.
+        final rect = Rect.fromCenter(
+          center: centre,
+          width: selected ? 15 : 13,
+          height: selected ? 15 : 13,
+        );
+        final rrect = RRect.fromRectAndRadius(rect, const Radius.circular(4));
+        canvas.drawRRect(rrect, Paint()..color = curveColor);
+        canvas.drawRRect(rrect, ringPaint);
+      } else {
+        final radius = selected ? 8.5 : 7.0;
+        canvas.drawCircle(centre, radius, Paint()..color = curveColor);
+        canvas.drawCircle(centre, radius, ringPaint);
+      }
+      if (selected) {
+        canvas.drawCircle(centre, 2.8, Paint()..color = ringColor);
       }
     }
   }
@@ -280,5 +427,8 @@ class _CurvePainter extends CustomPainter {
   bool shouldRepaint(_CurvePainter oldDelegate) =>
       oldDelegate.points != points ||
       oldDelegate.selectedIndex != selectedIndex ||
-      oldDelegate.curveColor != curveColor;
+      oldDelegate.curveColor != curveColor ||
+      oldDelegate.ringColor != ringColor ||
+      oldDelegate.gridColor != gridColor ||
+      oldDelegate.identityColor != identityColor;
 }

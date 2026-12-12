@@ -196,6 +196,7 @@ enum LeftPanelTab {
   markers,
   luts,
   eq,
+  multicam,
 }
 
 /// Editor state notifier — mediates between the UI and the Rust engine.
@@ -301,7 +302,7 @@ class EditorNotifier extends StateNotifier<EditorState> {
       final adjustedElapsed = (elapsed * state.playbackSpeed).round();
 
       final newTime = state.currentTimeMs + adjustedElapsed;
-      if (newTime >= state.durationMs) {
+      if (newTime >= _effectiveDurationMs) {
         // Loop back to start when reaching the end
         seekTo(0);
       } else {
@@ -310,22 +311,55 @@ class EditorNotifier extends StateNotifier<EditorState> {
     });
   }
 
-  /// Seek to a specific time position
+  /// Seek to a specific time position. The clamp derives from the
+  /// synced project clips when available, so a retime's new timeline
+  /// end is reachable even before [durationMs] is re-synced.
   void seekTo(int timeMs) {
     state = state.copyWith(
-      currentTimeMs:
-          timeMs.clamp(0, state.durationMs > 0 ? state.durationMs : 300000),
+      currentTimeMs: timeMs.clamp(0, _effectiveDurationMs),
     );
+  }
+
+  /// End of the last clip in the synced project, or 0 when no project
+  /// clips are loaded. The engine recomputes this same value on
+  /// retime/ripple, so it tracks speed changes immediately.
+  int get _clipsEndMs {
+    try {
+      final project = _ref.read(currentProjectProvider);
+      var end = 0;
+      for (final track in project?.tracks ?? const <TrackModel>[]) {
+        for (final clip in track.clips) {
+          final clipEnd = clip.startMs + clip.durationMs;
+          if (clipEnd > end) end = clipEnd;
+        }
+      }
+      return end;
+    } catch (_) {
+      // Provider not mounted (plain unit tests) — no clips-derived end.
+      return 0;
+    }
+  }
+
+  /// Duration used for seek/playback clamping: synced clips win over
+  /// the engine-reported [EditorState.durationMs] so clamp, ruler
+  /// length and the visible clips always agree.
+  int get _effectiveDurationMs {
+    final clipsEnd = _clipsEndMs;
+    if (clipsEnd > 0) return clipsEnd;
+    return state.durationMs > 0 ? state.durationMs : 300000;
+  }
+
+  /// Re-derive [EditorState.durationMs] from the synced project clips.
+  void _syncDurationFromProjectClips() {
+    final end = _clipsEndMs;
+    if (end > 0 && end != state.durationMs) {
+      state = state.copyWith(durationMs: end);
+    }
   }
 
   /// Set the timeline duration
   void setDuration(int durationMs) {
     state = state.copyWith(durationMs: durationMs);
-  }
-
-  /// Set playback speed (0.25x to 4.0x)
-  void setPlaybackSpeed(double speed) {
-    state = state.copyWith(playbackSpeed: speed.clamp(0.25, 4.0));
   }
 
   // ─── Zoom ────────────────────────────────────────────────────────
@@ -422,12 +456,29 @@ class EditorNotifier extends StateNotifier<EditorState> {
     state = state.copyWith(showAudioMeterBridge: !state.showAudioMeterBridge);
   }
 
-  /// Set master volume for audio playback
+  /// Set the mixer master fader gain (0.0–1.0).
+  ///
+  /// The engine is the source of truth: the gain is persisted in the
+  /// project settings and applied once in the shared timeline mix, so
+  /// preview and export hear the same fader. The Dart preview player
+  /// therefore stays at unity gain — applying it here as well would
+  /// square the gain in preview. The engine push is fire-and-forget
+  /// because the fader fires continuously while dragging; failures are
+  /// logged and the next sync from the engine re-reads the stored value.
   void setMasterVolume(double volume) {
-    state = state.copyWith(masterVolume: volume.clamp(0.0, 1.0));
-    // Update AV sync volume if engine is available
+    final clamped = volume.clamp(0.0, 1.0);
+    state = state.copyWith(masterVolume: clamped);
     if (_engineReady) {
-      _ref.read(avSyncCoordinatorProvider).setVolume(volume.clamp(0.0, 1.0));
+      unawaited(_pushMasterVolumeToEngine(clamped));
+    }
+  }
+
+  Future<void> _pushMasterVolumeToEngine(double volume) async {
+    try {
+      await _api.setMasterVolume(volume: volume);
+    } catch (e) {
+      developer.log('setMasterVolume engine sync failed: $e',
+          name: 'EditorNotifier');
     }
   }
 
@@ -1053,6 +1104,82 @@ class EditorNotifier extends StateNotifier<EditorState> {
     }
   }
 
+  bool _switchingMulticamAngle = false;
+
+  /// Make [trackId] the active multicam angle for the whole timeline.
+  ///
+  /// Multicam switching here is composed from the existing per-track
+  /// bridge flags, which are persisted with the project: the target video
+  /// track is made visible and unmuted, every other video track with clips
+  /// is hidden and muted. Separate audio tracks are left alone, so a
+  /// board-feed recording on its own audio track keeps playing.
+  ///
+  /// There is no per-clip visibility flag in the engine, so this cannot
+  /// record time-based live cuts (angle B only from the playhead). The
+  /// switch applies to the whole timeline; users build time-based cuts by
+  /// splitting clips and toggling tracks manually. Returns false (with
+  /// [EditorState.lastError] set) when the engine is not ready, the track
+  /// is gone, or any bridge call fails — the project is still re-synced so
+  /// the UI never shows a state the engine did not reach.
+  Future<bool> switchMulticamAngle(String trackId) async {
+    if (_switchingMulticamAngle) return false;
+    if (!_engineReady) {
+      state = state.copyWith(
+          lastError: 'The editing engine is not ready. Reopen the project.');
+      return false;
+    }
+    final project = _ref.read(currentProjectProvider);
+    final videoTracks = [
+      for (final track in project?.tracks ?? const <TrackModel>[])
+        if (track.trackType == TrackType.video && track.clips.isNotEmpty)
+          track,
+    ];
+    if (!videoTracks.any((track) => track.id == trackId)) {
+      state = state.copyWith(
+          lastError: 'That video track is no longer on the timeline.');
+      return false;
+    }
+    _switchingMulticamAngle = true;
+    Object? failure;
+    try {
+      final api = _api;
+      for (final track in videoTracks) {
+        final isTarget = track.id == trackId;
+        try {
+          // Visibility has only a toggle in the bridge, so toggle only
+          // when the engine-side flag (mirrored in the project model)
+          // differs from the desired angle state.
+          if (track.visible != isTarget) {
+            await api.toggleTrackVisibility(trackId: track.id);
+          }
+          if (track.muted == isTarget) {
+            await api.setTrackMuted(trackId: track.id, muted: !isTarget);
+          }
+        } catch (e) {
+          failure ??= e;
+          developer.log('switchMulticamAngle(${track.id}) failed: $e',
+              name: 'EditorNotifier');
+        }
+      }
+      await _ref.read(projectProvider.notifier).syncFromEngine();
+      _refreshEngineState();
+      notifyRenderChanged();
+      if (failure != null) {
+        state = state.copyWith(
+            lastError: 'Could not switch angle completely: $failure');
+        return false;
+      }
+      state = state.copyWith(
+        clearError: true,
+        selectedClipId: state.selectedClipId,
+        selectedTrackId: state.selectedTrackId,
+      );
+      return true;
+    } finally {
+      _switchingMulticamAngle = false;
+    }
+  }
+
   /// Get waveform peak data for an audio asset.
   Future<List<double>> getWaveform(String assetId, {int numBins = 200}) async {
     if (!_engineReady) return [];
@@ -1133,6 +1260,12 @@ class EditorNotifier extends StateNotifier<EditorState> {
     notifyRenderChanged();
     _refreshEngineState();
     await _ref.read(projectProvider.notifier).syncFromEngine();
+    // Speed retime changes the timeline end (and ripples later clips):
+    // refresh the editor duration too, or the duration label, ruler
+    // length and seek clamp stay at the pre-retime end while the clips
+    // already show their new positions.
+    await _syncDurationFromEngine();
+    _syncDurationFromProjectClips();
   }
 
   Future<String?> addEffect(String filterTypeName) async {
@@ -1697,6 +1830,10 @@ class EditorNotifier extends StateNotifier<EditorState> {
   // ─── Internal helpers ────────────────────────────────────────────
 
   /// Read the timeline duration from the engine and update state.
+  ///
+  /// Also re-reads the persisted master fader gain: this runs on editor
+  /// init (after the state reset) and after project create/load, which is
+  /// what restores the fader position when a project is reopened.
   Future<void> _syncDurationFromEngine() async {
     if (!_engineReady) return;
     try {
@@ -1705,6 +1842,23 @@ class EditorNotifier extends StateNotifier<EditorState> {
       state = state.copyWith(durationMs: duration.toInt());
     } catch (e) {
       developer.log('syncDuration failed: $e', name: 'EditorNotifier');
+    }
+    await _syncMasterVolumeFromEngine();
+  }
+
+  /// Read the persisted master fader gain from the engine project and
+  /// update state. Leaves the current value untouched when no project is
+  /// open in the engine.
+  Future<void> _syncMasterVolumeFromEngine() async {
+    if (!_engineReady) return;
+    try {
+      final info = await _api.getProjectInfo();
+      if (info != null) {
+        state = state.copyWith(
+            masterVolume: info.masterVolume.clamp(0.0, 1.0));
+      }
+    } catch (e) {
+      developer.log('syncMasterVolume failed: $e', name: 'EditorNotifier');
     }
   }
 

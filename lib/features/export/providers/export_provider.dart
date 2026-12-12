@@ -403,16 +403,17 @@ class ExportNotifier extends StateNotifier<ExportState> {
     int? customHeight,
     int? customBitrate,
   }) {
-    // Get the preset values
-    final presetMap = {
-      '720p': (1280, 720, 5000),
-      '1080p': (1920, 1080, 10000),
-      '4K': (3840, 2160, 40000),
-      'Social Vertical': (1080, 1920, 8000),
-      'Social Square': (1080, 1080, 6000),
-    };
+    // Get the preset values. ExportPreset.all is the single source of
+    // truth so the picker, the batch queue and this resolver cannot
+    // drift apart; unknown names (e.g. the synthetic 'Project' preset,
+    // which passes custom dimensions) fall back to 1080p as before.
+    final resolved = ExportPreset.all.firstWhere(
+      (candidate) => candidate.name == preset,
+      orElse: () => ExportPreset.all[1],
+    );
 
-    final (width, height, bitrate) = presetMap[preset] ?? (1920, 1080, 10000);
+    final (width, height, bitrate) =
+        (resolved.width, resolved.height, resolved.bitrateKbps);
 
     return BridgeExportSettings(
       width: customWidth ?? width,
@@ -514,6 +515,13 @@ class ExportPreset {
       height: 1080,
       bitrateKbps: 6000,
       description: '1:1 — Instagram posts',
+    ),
+    ExportPreset(
+      name: 'Social Portrait',
+      width: 1080,
+      height: 1350,
+      bitrateKbps: 7000,
+      description: '4:5 — Instagram portrait',
     ),
   ];
 }

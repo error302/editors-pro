@@ -133,7 +133,10 @@ pub fn validate_assignments(
 ///
 /// This is a simple implementation that uses the file path as the asset ID.
 /// In production, this would be resolved by the engine's media asset system.
-fn derive_asset_id(file_path: &str) -> String {
+///
+/// `pub(crate)` so the bridge layer can compute the same ID the builder
+/// stamped onto filled clips and remap it to the imported asset's ID.
+pub(crate) fn derive_asset_id(file_path: &str) -> String {
     // Use a hash of the path for a consistent ID
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();

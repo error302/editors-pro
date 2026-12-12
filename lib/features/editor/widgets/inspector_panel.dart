@@ -11,7 +11,10 @@ import '../../../src/rust/api/bridge_api.dart' show KeyframeInfo;
 import '../../projects/providers/project_provider.dart';
 import '../providers/editor_provider.dart';
 import 'chroma_key_controls.dart';
+import 'film_grain_picker.dart';
 import 'keyframe_graph_editor.dart';
+import 'lens_correction_panel.dart';
+import 'noise_reduction_panel.dart';
 import 'transition_picker.dart';
 
 /// Inspector panel - Shows properties of the selected clip or track
@@ -1187,6 +1190,22 @@ class _AppliedEffectCard extends StatelessWidget {
     final isChromaKey = effectType == 'chroma_key' ||
         effectType == 'ChromaKey' ||
         name == 'Chroma Key';
+    // Dedicated panels for effects with engine-backed controls beyond the
+    // generic parameter sliders (same pattern as ChromaKeyControls).
+    final isFilmGrain = name == 'Film Grain';
+    final isLensCorrection = effectType == 'lens_correction' ||
+        effectType == 'LensCorrection' ||
+        name == 'Lens Correction';
+    final isNoiseReduction = effectType == 'noise_reduction' ||
+        effectType == 'NoiseReduction' ||
+        name == 'Noise Reduction';
+    final savedParameters = <String, double>{
+      for (final param in parameters)
+        if (param is Map &&
+            param['name'] is String &&
+            param['value'] is num)
+          param['name'] as String: (param['value'] as num).toDouble(),
+    };
 
     return Card(
       key: ValueKey('effect-$effectId'),
@@ -1245,10 +1264,43 @@ class _AppliedEffectCard extends StatelessWidget {
               ],
             ),
 
-            // Parameter sliders (or ChromaKey controls)
+            // Parameter sliders (or a dedicated controls panel)
             if (enabled && parameters.isNotEmpty) ...[
               const SizedBox(height: 4),
-              if (isChromaKey) ...[
+              if (isFilmGrain) ...[
+                FilmGrainPicker(
+                  key: ValueKey('film-grain-controls-$effectId'),
+                  initialValues:
+                      FilmGrainValues.fromParameters(savedParameters),
+                  onChanged: (values) {
+                    for (final entry in values.toParameters().entries) {
+                      onParameterChanged(entry.key, entry.value);
+                    }
+                  },
+                ),
+              ] else if (isLensCorrection) ...[
+                LensCorrectionPanel(
+                  key: ValueKey('lens-correction-controls-$effectId'),
+                  initialValues:
+                      LensCorrectionValues.fromParameters(savedParameters),
+                  onChanged: (values) {
+                    for (final entry in values.toParameters().entries) {
+                      onParameterChanged(entry.key, entry.value);
+                    }
+                  },
+                ),
+              ] else if (isNoiseReduction) ...[
+                NoiseReductionPanel(
+                  key: ValueKey('noise-reduction-controls-$effectId'),
+                  initialValues:
+                      NoiseReductionValues.fromParameters(savedParameters),
+                  onChanged: (values) {
+                    for (final entry in values.toParameters().entries) {
+                      onParameterChanged(entry.key, entry.value);
+                    }
+                  },
+                ),
+              ] else if (isChromaKey) ...[
                 // Use dedicated ChromaKey controls widget
                 Consumer(
                   builder: (context, ref, _) {

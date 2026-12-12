@@ -57,6 +57,7 @@ import '../widgets/lut_browser.dart';
 import '../widgets/markers_panel.dart';
 import '../widgets/media_asset_grid.dart';
 import '../widgets/mobile_clip_tools.dart';
+import '../widgets/multicam_switcher.dart';
 import '../widgets/overlay_layout_panel.dart';
 import '../widgets/preview_viewport.dart';
 import '../widgets/safe_zones_overlay.dart';
@@ -119,6 +120,15 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
 
   /// Latest computed scopes, shown inline in the Scopes panel.
   ScopesData? _scopesData;
+
+  /// Scopes refresh bookkeeping: the (playhead, renderRevision) key
+  /// the displayed scopes were measured at, the key a refresh is
+  /// already scheduled/running for, an in-flight guard, and the
+  /// debounce timer. See [_refreshScopes].
+  String? _scopesAppliedKey;
+  String? _scopesRequestedKey;
+  bool _scopesRefreshInFlight = false;
+  Timer? _scopesDebounceTimer;
 
   /// Phase F.5: LUT application intensity (0.0 = no LUT, 1.0 = full LUT).
   double _lutIntensity = 1.0;
@@ -241,6 +251,7 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
   void dispose() {
     _autoSaveTimer?.cancel();
     _mixerReloadTimer?.cancel();
+    _scopesDebounceTimer?.cancel();
     _thumbnailJobs.clear();
     WidgetsBinding.instance.removeObserver(this);
     super.dispose();
@@ -551,37 +562,45 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
     return Container(
       height: 48,
       decoration: const BoxDecoration(
-        color: AppTheme.surface,
-        border: Border(bottom: BorderSide(color: AppTheme.border)),
+        color: StudioColors.surface,
+        border: Border(bottom: BorderSide(color: StudioColors.hairline)),
       ),
       child: Row(
         children: [
-          const SizedBox(width: 16),
+          const SizedBox(width: StudioSpace.x4),
           const Icon(
             Icons.crop_landscape,
             size: 16,
-            color: AppTheme.textSecondary,
+            color: StudioColors.textSecondary,
           ),
-          const SizedBox(width: 8),
+          const SizedBox(width: StudioSpace.x2),
           const Expanded(
             child: Text(
               'Viewer',
-              style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
+              style: TextStyle(
+                fontSize: 12,
+                fontWeight: FontWeight.w600,
+                color: StudioColors.textPrimary,
+              ),
             ),
           ),
           if (!compact) ...[
             const GpuStatusBadge(),
-            const SizedBox(width: 8),
+            const SizedBox(width: StudioSpace.x2),
             IconButton(
               tooltip: 'SmartEdit',
+              color: StudioColors.textSecondary,
               onPressed: () => _openDock(_MobileEditorDock.smartEdit),
               icon: const Icon(Icons.auto_awesome_outlined),
             ),
-            const SizedBox(width: 8),
+            const SizedBox(width: StudioSpace.x2),
           ],
           IconButton(
             tooltip: 'Safe zones: ${state.safeZoneMode.name}',
             isSelected: state.showSafeZones,
+            color: state.showSafeZones
+                ? StudioColors.blue
+                : StudioColors.textSecondary,
             onPressed: () =>
                 ref.read(editorProvider.notifier).cycleSafeZoneMode(),
             icon: const Icon(Icons.crop_free, size: 19),
@@ -589,11 +608,14 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
           IconButton(
             tooltip: 'Audio meters',
             isSelected: state.showAudioMeterBridge,
+            color: state.showAudioMeterBridge
+                ? StudioColors.blue
+                : StudioColors.textSecondary,
             onPressed: () =>
                 ref.read(editorProvider.notifier).toggleAudioMeterBridge(),
             icon: const Icon(Icons.graphic_eq, size: 19),
           ),
-          const SizedBox(width: 4),
+          const SizedBox(width: StudioSpace.x1),
         ],
       ),
     );
@@ -656,31 +678,55 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
     bool showClose = true,
   }) {
     return Material(
-      color: AppTheme.surface,
+      color: StudioColors.surface,
       child: Column(
         children: [
           SizedBox(
             height: 48,
             child: Row(
               children: [
-                const SizedBox(width: 12),
+                const SizedBox(width: StudioSpace.x3),
                 Expanded(
                     child: Text(title, style: context.textTheme.titleSmall)),
                 if (showClose)
                   IconButton(
                     tooltip: 'Close ${title.toLowerCase()}',
+                    color: StudioColors.textSecondary,
                     onPressed: _closeDock,
                     icon: const Icon(Icons.close, size: 20),
                   ),
               ],
             ),
           ),
-          const Divider(height: 1),
+          const Divider(height: 1, color: StudioColors.hairline),
           Expanded(child: child),
         ],
       ),
     );
   }
+
+  /// Trailing-edge fade for the horizontally scrolling bottom strips:
+  /// advertises more actions off-screen without intercepting taps.
+  Widget _stripTrailingFade() => Positioned(
+        right: 0,
+        top: 0,
+        bottom: 0,
+        width: 28,
+        child: IgnorePointer(
+          child: DecoratedBox(
+            decoration: BoxDecoration(
+              gradient: LinearGradient(
+                begin: Alignment.centerLeft,
+                end: Alignment.centerRight,
+                colors: [
+                  StudioColors.surface.withValues(alpha: 0),
+                  StudioColors.surface,
+                ],
+              ),
+            ),
+          ),
+        ),
+      );
 
   Widget _buildMobileImportBar() {
     final hasVideo = ref.watch(currentProjectProvider)?.tracks.any(
@@ -697,16 +743,19 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
     return Container(
       height: 54,
       decoration: const BoxDecoration(
-        color: AppTheme.surface,
-        border: Border(top: BorderSide(color: AppTheme.borderLight)),
+        color: StudioColors.surface,
+        border: Border(top: BorderSide(color: StudioColors.hairline)),
       ),
-      child: SingleChildScrollView(
-        scrollDirection: Axis.horizontal,
-        child: Row(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            action(MobileEditAction(
-              icon: Icons.add_photo_alternate_outlined,
+      child: Stack(
+        fit: StackFit.expand,
+        children: [
+          SingleChildScrollView(
+            scrollDirection: Axis.horizontal,
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                action(MobileEditAction(
+                  icon: Icons.add_photo_alternate_outlined,
               label: 'Add media',
               onPressed: importing ? null : _importMedia,
               primary: true,
@@ -752,15 +801,18 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
               tooltip: 'Add text',
               onPressed: () => _openTools(LeftPanelTab.text),
             )),
-            action(MobileEditAction(
-              icon: Icons.view_agenda_outlined,
-              label: 'Tools',
-              tooltip: 'All editor tools',
-              onPressed: _openAllTools,
-            )),
-            const SizedBox(width: 8),
-          ],
-        ),
+                action(MobileEditAction(
+                  icon: Icons.view_agenda_outlined,
+                  label: 'Tools',
+                  tooltip: 'All editor tools',
+                  onPressed: _openAllTools,
+                )),
+                const SizedBox(width: StudioSpace.x2),
+              ],
+            ),
+          ),
+          _stripTrailingFade(),
+        ],
       ),
     );
   }
@@ -786,20 +838,23 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
     return Container(
       height: 54,
       decoration: const BoxDecoration(
-        color: AppTheme.surface,
-        border: Border(top: BorderSide(color: AppTheme.borderLight)),
+        color: StudioColors.surface,
+        border: Border(top: BorderSide(color: StudioColors.hairline)),
       ),
       // Fresh scroll position per context so Back is always visible
       // immediately instead of inheriting the main strip's offset.
-      child: SingleChildScrollView(
-        key: ValueKey(
-            'context-strip-${_mobileDock}-${isToolsDock ? state.leftPanelTab : 'dock'}'),
-        scrollDirection: Axis.horizontal,
-        child: Row(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            item(Icons.arrow_back, 'Back', _closeDock,
-                primary: true, tooltip: 'Back to tools'),
+      child: Stack(
+        fit: StackFit.expand,
+        children: [
+          SingleChildScrollView(
+            key: ValueKey(
+                'context-strip-${_mobileDock}-${isToolsDock ? state.leftPanelTab : 'dock'}'),
+            scrollDirection: Axis.horizontal,
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                item(Icons.arrow_back, 'Back', _closeDock,
+                    primary: true, tooltip: 'Back to tools'),
             if (isToolsDock) ...[
               item(Icons.auto_fix_high_outlined, 'Effects',
                   () => _openTools(LeftPanelTab.effects),
@@ -818,12 +873,15 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
               item(Icons.photo_library_outlined, 'Media',
                   () => _openTools(LeftPanelTab.media),
                   primary: state.leftPanelTab == LeftPanelTab.media),
-            ] else
-              item(Icons.save_outlined, 'Save', _saveFromTools,
-                  tooltip: 'Save project'),
-            const SizedBox(width: 8),
-          ],
-        ),
+                ] else
+                  item(Icons.save_outlined, 'Save', _saveFromTools,
+                      tooltip: 'Save project'),
+                const SizedBox(width: StudioSpace.x2),
+              ],
+            ),
+          ),
+          _stripTrailingFade(),
+        ],
       ),
     );
   }
@@ -997,6 +1055,8 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
         return 'LUTs';
       case LeftPanelTab.eq:
         return 'Audio EQ';
+      case LeftPanelTab.multicam:
+        return 'Multicam';
     }
   }
 
@@ -1031,6 +1091,8 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
         return _buildLutPanel(context, state);
       case LeftPanelTab.eq:
         return _buildEqPanel(context, state);
+      case LeftPanelTab.multicam:
+        return const MulticamPanel();
     }
   }
 
@@ -1223,27 +1285,61 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
 
   /// Color scopes — waveform, vectorscope, RGB parade, histogram.
   ///
-  /// Phase F.3: fetches the current frame from the engine via `getFrame()`,
-  /// base64-encodes it, and calls `computeScopes()` to get the four scope
-  /// data structures. The result is parsed into the `ScopesData` DTO the
-  /// widget expects.
+  /// The displayed scopes are keyed to the (playhead, renderRevision)
+  /// they were measured at. While paused, a key change (seek, effect /
+  /// LUT / transition edit) schedules a debounced re-measure; during
+  /// playback the panel shows the last measurement labelled STALE
+  /// instead of hammering the engine per frame, and re-measures once
+  /// when playback pauses. Manual Refresh always measures immediately.
   Widget _buildScopesPanel(BuildContext context, EditorState state) {
+    final key = _scopesKeyFor(state);
+    if (!state.isPlaying &&
+        _scopesAppliedKey != key &&
+        _scopesRequestedKey != key) {
+      _scheduleScopesRefresh();
+    }
     return ColorScopesPanel(
       scopes: _scopesData,
       autoRefresh: true,
+      isStale: _scopesData != null && _scopesAppliedKey != key,
       onRequestRefresh: () => _refreshScopes(context, state),
     );
   }
 
-  /// Phase F.3: fetch the current frame and compute scopes.
+  String _scopesKeyFor(EditorState state) =>
+      '${state.currentTimeMs}:${state.renderRevision}';
+
+  /// Debounced auto-refresh: scrubbing and slider drags bump the key
+  /// continuously, so measure once 350 ms after things settle.
+  void _scheduleScopesRefresh() {
+    _scopesRequestedKey = _scopesKeyFor(ref.read(editorProvider));
+    _scopesDebounceTimer?.cancel();
+    _scopesDebounceTimer = Timer(const Duration(milliseconds: 350), () {
+      if (!mounted) return;
+      final current = ref.read(editorProvider);
+      if (current.isPlaying) return;
+      if (_scopesAppliedKey == _scopesKeyFor(current)) return;
+      unawaited(_refreshScopes(context, current));
+    });
+  }
+
+  /// Fetch the composed frame at the *current* playhead and compute
+  /// scopes from it.
   ///
-  /// The engine's `get_frame` method returns raw RGBA8 bytes; we base64-
-  /// encode them and pass to `computeScopes`. The result is parsed into
-  /// the `ScopesData` DTO and shown via a stateful overlay.
+  /// `getFrame` returns the engine's composed canvas as lossless PNG
+  /// (per-clip effects → transitions → text → active LUT, in
+  /// `engine.get_frame`), so the measurement matches the displayed
+  /// frame and the export composition — only the on-screen preview
+  /// differs, being a downscaled JPEG of the same composition.
+  /// `compute_scopes` decodes the PNG internally (width/height 0)
+  /// and stride-samples anything wider than 640 px.
   ///
-  /// video: scopes are recomputed on each refresh tap, not real-time —
-  /// upgrade to per-frame scope update via StreamSink when codegen runs.
+  /// A result whose playhead/revision moved on during the fetch is
+  /// discarded (and re-measured, paused) rather than presented as
+  /// current. Failures leave the previous scopes labelled STALE and
+  /// never mark them applied.
   Future<void> _refreshScopes(BuildContext context, EditorState state) async {
+    if (_scopesRefreshInFlight) return;
     if (!EngineService.instance.isInitialized) {
       if (!context.mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
@@ -1254,10 +1350,15 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
       );
       return;
     }
+    // Snapshot the live state now, not the state captured when the
+    // refresh closure was built.
+    final snapshot = ref.read(editorProvider);
+    final snapshotKey = _scopesKeyFor(snapshot);
+    _scopesRequestedKey = snapshotKey;
+    _scopesRefreshInFlight = true;
     try {
-      // Fetch the current frame as RGBA8 bytes
       final frameBytes = await EngineService.instance.api.getFrame(
-        timeMs: BigInt.from(state.currentTimeMs),
+        timeMs: BigInt.from(snapshot.currentTimeMs),
       );
       if (frameBytes.isEmpty) {
         if (!context.mounted) return;
@@ -1270,17 +1371,27 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
         return;
       }
 
-      // Phase F.5: pass PNG bytes directly. compute_scopes decodes PNG
-      // internally when width/height are 0 (the default).
       final frameB64 = base64Encode(frameBytes);
       final result = await computeScopes(
         frameBase64: frameB64,
       );
 
+      if (!context.mounted || !mounted) return;
+      final current = ref.read(editorProvider);
+      if (_scopesKeyFor(current) != snapshotKey) {
+        // The frame on screen changed while measuring: discard this
+        // result instead of presenting it as current.
+        if (!current.isPlaying) _scheduleScopesRefresh();
+        return;
+      }
+
       // Parse into the ScopesData DTO and show it inline in the panel.
       final scopes = _parseScopesResult(result);
       if (!context.mounted || !mounted) return;
-      setState(() => _scopesData = scopes);
+      setState(() {
+        _scopesData = scopes;
+        _scopesAppliedKey = snapshotKey;
+      });
     } catch (e) {
       developer.log('_refreshScopes failed: $e', name: 'ScopesPanel');
       if (!context.mounted) return;
@@ -1290,6 +1401,8 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
           duration: const Duration(seconds: 3),
         ),
       );
+    } finally {
+      _scopesRefreshInFlight = false;
     }
   }
 

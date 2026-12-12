@@ -655,6 +655,11 @@ fn dispatch_method(
         }
 
         // ─── Audio ────────────────────────────────────────────────────────
+        "set_master_volume" => {
+            let volume = parse_f32(args, "volume");
+            to_json_string::<()>(api.set_master_volume(volume))
+        }
+        "get_master_volume" => to_json_ok(&api.get_master_volume()),
         "set_track_volume" => {
             let track_id = match args.get("track_id").and_then(|v| v.as_str()) {
                 Some(t) => t.to_string(),
@@ -1078,6 +1083,7 @@ fn dispatch_method(
                 .unwrap_or_default();
             to_json_string(api.instantiate_template(template_id, assignments))
         }
+        "get_media_assets" => to_json_ok(&api.get_media_assets()),
 
         // ─── Transcription ───────────────────────────────────────────────
         "transcribe_audio" | "add_subtitles_from_transcription" =>
@@ -1203,13 +1209,25 @@ fn dispatch_method(
             let height = args.get("height").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
             match base64_decode_bytes(frame_b64) {
                 Some(pixels) => {
+                    // Bound the analysis width: the payload is
+                    // width×256×4 integers of JSON, so a 4K canvas
+                    // would stall a manual refresh. Stride sampling
+                    // (see downsample_for_scopes) keeps flat areas
+                    // exact and approximates fine detail.
+                    let sampled = |rgba: &[u8], w: usize, h: usize| {
+                        let (data, sw, sh) = crate::analysis::scopes::downsample_for_scopes(
+                            rgba,
+                            w,
+                            h,
+                            crate::analysis::scopes::SCOPES_MAX_WIDTH,
+                        );
+                        to_json_ok(&crate::analysis::scopes::compute_scopes(&data, sw, sh))
+                    };
                     if width > 0 && height > 0 && pixels.len() == width * height * 4 {
-                        to_json_ok(&crate::analysis::scopes::compute_scopes(&pixels, width, height))
+                        sampled(&pixels, width, height)
                     } else {
                         match crate::api::bridge_api::decode_png_to_rgba(&pixels) {
-                            Ok((rgba, w, h)) => {
-                                to_json_ok(&crate::analysis::scopes::compute_scopes(&rgba, w as usize, h as usize))
-                            }
+                            Ok((rgba, w, h)) => sampled(&rgba, w as usize, h as usize),
                             Err(e) => to_json_err(format!("PNG decode failed: {}", e)),
                         }
                     }

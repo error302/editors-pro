@@ -3,6 +3,7 @@
 //! Methods: Bilateral filter, Wiener filter, Non-Local Means (NLM), Temporal denoise.
 //! Supports luma-only, chroma-only, or combined processing.
 
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 /// Noise reduction method.
@@ -118,39 +119,48 @@ pub fn estimate_noise(frame: &[u8], width: u32, height: u32) -> NoiseEstimate {
     NoiseEstimate { luma_sigma, chroma_sigma, estimated_noise_db: noise_db, snr_db }
 }
 
-/// Bilateral filter — edge-preserving smoothing.
+/// Bilateral filter — edge-preserving smoothing. Rows run in parallel;
+/// every output pixel reads only the input snapshot, so the result is
+/// identical to the sequential version.
 fn bilateral_filter(data: &mut [f32], width: u32, height: u32, spatial_sigma: f32, range_sigma: f32) {
+    if width == 0 || height == 0 || data.len() != (width * height) as usize {
+        return;
+    }
     let radius = (spatial_sigma * 2.0).ceil() as i32;
     let mut output = data.to_vec();
     let spatial_sigma2 = 2.0 * spatial_sigma * spatial_sigma;
     let range_sigma2 = 2.0 * range_sigma * range_sigma;
 
-    for y in 0..height {
-        for x in 0..width {
-            let idx = (y * width + x) as usize;
-            let center = data[idx];
-            let mut weight_sum = 0.0;
-            let mut value_sum = 0.0;
+    output
+        .par_chunks_mut(width as usize)
+        .enumerate()
+        .for_each(|(y, row)| {
+            for x in 0..width {
+                let idx = (y as u32 * width + x) as usize;
+                let center = data[idx];
+                let mut weight_sum = 0.0;
+                let mut value_sum = 0.0;
 
-            for dy in -radius..=radius {
-                for dx in -radius..=radius {
-                    let nx = (x as i32 + dx).clamp(0, width as i32 - 1) as u32;
-                    let ny = (y as i32 + dy).clamp(0, height as i32 - 1) as u32;
-                    let nidx = (ny * width + nx) as usize;
-                    let neighbor = data[nidx];
+                for dy in -radius..=radius {
+                    for dx in -radius..=radius {
+                        let nx = (x as i32 + dx).clamp(0, width as i32 - 1) as u32;
+                        let ny = (y as i32 + dy).clamp(0, height as i32 - 1) as u32;
+                        let nidx = (ny * width + nx) as usize;
+                        let neighbor = data[nidx];
 
-                    let dist_spatial = (dx * dx + dy * dy) as f32;
-                    let dist_range = (center - neighbor) * (center - neighbor);
-                    let weight = (-dist_spatial / spatial_sigma2).exp() * (-dist_range / range_sigma2).exp();
+                        let dist_spatial = (dx * dx + dy * dy) as f32;
+                        let dist_range = (center - neighbor) * (center - neighbor);
+                        let weight = (-dist_spatial / spatial_sigma2).exp()
+                            * (-dist_range / range_sigma2).exp();
 
-                    weight_sum += weight;
-                    value_sum += neighbor * weight;
+                        weight_sum += weight;
+                        value_sum += neighbor * weight;
+                    }
                 }
-            }
 
-            if weight_sum > 0.0 { output[idx] = value_sum / weight_sum; }
-        }
-    }
+                if weight_sum > 0.0 { row[x as usize] = value_sum / weight_sum; }
+            }
+        });
     data.copy_from_slice(&output);
 }
 
@@ -189,50 +199,57 @@ fn wiener_filter(data: &mut [f32], width: u32, height: u32, noise_variance: f32)
     data.copy_from_slice(&output);
 }
 
-/// Non-Local Means denoising.
+/// Non-Local Means denoising. Rows run in parallel over the input
+/// snapshot, so results match the sequential version exactly.
 fn nlm_denoise(data: &mut [f32], width: u32, height: u32, patch_size: u32, search_radius: u32, h: f32) {
+    if width == 0 || height == 0 || data.len() != (width * height) as usize {
+        return;
+    }
     let mut output = data.to_vec();
     let half_patch = patch_size as i32 / 2;
     let h2 = h * h;
 
-    for y in 0..height {
-        for x in 0..width {
-            let idx = (y * width + x) as usize;
-            let mut weight_sum = 0.0;
-            let mut value_sum = 0.0;
+    output
+        .par_chunks_mut(width as usize)
+        .enumerate()
+        .for_each(|(y, row)| {
+            for x in 0..width {
+                let idx = (y as u32 * width + x) as usize;
+                let mut weight_sum = 0.0;
+                let mut value_sum = 0.0;
 
-            for dy in -(search_radius as i32)..=(search_radius as i32) {
-                for dx in -(search_radius as i32)..=(search_radius as i32) {
-                    let nx = (x as i32 + dx).clamp(0, width as i32 - 1) as u32;
-                    let ny = (y as i32 + dy).clamp(0, height as i32 - 1) as u32;
-                    let nidx = (ny * width + nx) as usize;
+                for dy in -(search_radius as i32)..=(search_radius as i32) {
+                    for dx in -(search_radius as i32)..=(search_radius as i32) {
+                        let nx = (x as i32 + dx).clamp(0, width as i32 - 1) as u32;
+                        let ny = (y as i32 + dy).clamp(0, height as i32 - 1) as u32;
+                        let nidx = (ny * width + nx) as usize;
 
-                    // Compute patch distance
-                    let mut dist = 0.0;
-                    let mut patch_count = 0;
-                    for py in -half_patch..=half_patch {
-                        for px in -half_patch..=half_patch {
-                            let p1x = (x as i32 + px).clamp(0, width as i32 - 1) as u32;
-                            let p1y = (y as i32 + py).clamp(0, height as i32 - 1) as u32;
-                            let p2x = (nx as i32 + px).clamp(0, width as i32 - 1) as u32;
-                            let p2y = (ny as i32 + py).clamp(0, height as i32 - 1) as u32;
-                            let v1 = data[(p1y * width + p1x) as usize];
-                            let v2 = data[(p2y * width + p2x) as usize];
-                            dist += (v1 - v2) * (v1 - v2);
-                            patch_count += 1;
+                        // Compute patch distance
+                        let mut dist = 0.0;
+                        let mut patch_count = 0;
+                        for py in -half_patch..=half_patch {
+                            for px in -half_patch..=half_patch {
+                                let p1x = (x as i32 + px).clamp(0, width as i32 - 1) as u32;
+                                let p1y = (y as i32 + py).clamp(0, height as i32 - 1) as u32;
+                                let p2x = (nx as i32 + px).clamp(0, width as i32 - 1) as u32;
+                                let p2y = (ny as i32 + py).clamp(0, height as i32 - 1) as u32;
+                                let v1 = data[(p1y * width + p1x) as usize];
+                                let v2 = data[(p2y * width + p2x) as usize];
+                                dist += (v1 - v2) * (v1 - v2);
+                                patch_count += 1;
+                            }
                         }
+                        dist /= patch_count as f32;
+
+                        let weight = (-dist / h2).exp();
+                        weight_sum += weight;
+                        value_sum += data[nidx] * weight;
                     }
-                    dist /= patch_count as f32;
-
-                    let weight = (-dist / h2).exp();
-                    weight_sum += weight;
-                    value_sum += data[nidx] * weight;
                 }
-            }
 
-            if weight_sum > 0.0 { output[idx] = value_sum / weight_sum; }
-        }
-    }
+                if weight_sum > 0.0 { row[x as usize] = value_sum / weight_sum; }
+            }
+        });
     data.copy_from_slice(&output);
 }
 
@@ -246,63 +263,200 @@ fn temporal_denoise(current: &mut [f32], reference: &[&[f32]], strength: f32) {
     }
 }
 
+/// Run one single-channel denoiser over a plane, dispatching on the
+/// selected method. Temporal needs reference frames the single-frame
+/// pipeline does not have, so it falls back to bilateral (as before).
+fn denoise_plane(plane: &mut [f32], width: u32, height: u32, params: &NRParams) {
+    let h = params.spatial_sigma * 0.1;
+    match params.method {
+        NRMethod::Bilateral | NRMethod::Temporal => {
+            bilateral_filter(plane, width, height, params.spatial_sigma, params.range_sigma)
+        }
+        NRMethod::Wiener => wiener_filter(plane, width, height, params.wiener_variance),
+        NRMethod::NonLocalMeans => {
+            nlm_denoise(plane, width, height, params.patch_size, params.search_radius, h)
+        }
+    }
+}
+
 /// Apply noise reduction to an RGBA frame.
+///
+/// Luma processing adds the filtered-minus-original luma delta to every
+/// RGB channel (preserving hue and gray balance); chroma processing
+/// filters the Cb/Cr planes and reconstructs RGB around the original
+/// luma. `strength == 0` is an exact identity.
 pub fn apply_noise_reduction(frame: &mut [u8], width: u32, height: u32, params: &NRParams) {
     let pixel_count = (width * height) as usize;
+    if pixel_count == 0 || frame.len() < pixel_count * 4 || params.strength <= 0.0 {
+        return;
+    }
+    let strength = params.strength.clamp(0.0, 1.0);
 
-    match params.channel_mode {
-        NRChannelMode::LumaOnly | NRChannelMode::LumaAndChroma => {
-            // Extract and process luminance
-            let mut luma = vec![0.0f32; pixel_count];
-            for i in 0..pixel_count {
-                let idx = i * 4;
-                luma[i] = (frame[idx] as f32 * 0.299 + frame[idx+1] as f32 * 0.587 + frame[idx+2] as f32 * 0.114) / 255.0;
-            }
-
-            let h = params.spatial_sigma * 0.1;
-            match params.method {
-                NRMethod::Bilateral => bilateral_filter(&mut luma, width, height, params.spatial_sigma, params.range_sigma),
-                NRMethod::Wiener => wiener_filter(&mut luma, width, height, params.wiener_variance),
-                NRMethod::NonLocalMeans => nlm_denoise(&mut luma, width, height, params.patch_size, params.search_radius, h),
-                NRMethod::Temporal => { /* Requires reference frames, simplified as bilateral */ bilateral_filter(&mut luma, width, height, params.spatial_sigma, params.range_sigma) }
-            }
-
-            // Blend back
-            let alpha = params.strength;
-            for i in 0..pixel_count {
-                let idx = i * 4;
-                let orig = frame[idx] as f32 / 255.0;
-                let denoised = luma[i];
-                let blended = orig * (1.0 - alpha) + denoised * alpha;
-                frame[idx] = (blended.clamp(0.0, 1.0) * 255.0) as u8;
-            }
+    if params.channel_mode != NRChannelMode::ChromaOnly {
+        let mut luma = vec![0.0f32; pixel_count];
+        for i in 0..pixel_count {
+            let idx = i * 4;
+            luma[i] = (frame[idx] as f32 * 0.299 + frame[idx + 1] as f32 * 0.587 + frame[idx + 2] as f32 * 0.114) / 255.0;
         }
-        NRChannelMode::ChromaOnly => {
-            // Process chroma channels (Cb, Cr) similarly
-            let mut chroma = vec![0.0f32; pixel_count * 2];
-            for i in 0..pixel_count {
-                let idx = i * 4;
-                let r = frame[idx] as f32 / 255.0;
-                let g = frame[idx+1] as f32 / 255.0;
-                let b = frame[idx+2] as f32 / 255.0;
-                chroma[i * 2] = -0.169 * r - 0.331 * g + 0.5 * b + 0.5;
-                chroma[i * 2 + 1] = 0.5 * r - 0.419 * g - 0.081 * b + 0.5;
-            }
+        let original_luma = luma.clone();
+        denoise_plane(&mut luma, width, height, params);
 
-            let h = params.spatial_sigma * 0.15;
-            bilateral_filter(&mut chroma, width * 2, height / 2, params.spatial_sigma * 1.5, params.range_sigma * 2.0);
-
-            let alpha = params.strength;
-            for i in 0..pixel_count {
-                let idx = i * 4;
-                let cb = chroma[i * 2];
-                let cr = chroma[i * 2 + 1];
-                frame[idx] = (frame[idx] as f32 * (1.0 - alpha * 0.3)) as u8;
-                frame[idx+1] = (frame[idx+1] as f32 * (1.0 - alpha * 0.3)) as u8;
-                frame[idx+2] = (frame[idx+2] as f32 * (1.0 - alpha * 0.3)) as u8;
+        for i in 0..pixel_count {
+            let idx = i * 4;
+            let delta = (luma[i] - original_luma[i]) * strength * 255.0;
+            for channel in 0..3 {
+                frame[idx + channel] = (frame[idx + channel] as f32 + delta).clamp(0.0, 255.0) as u8;
             }
         }
     }
+
+    if params.channel_mode != NRChannelMode::LumaOnly {
+        // Filter Cb/Cr planes independently, then rebuild RGB from the
+        // (possibly luma-filtered) frame's own luma so gray stays gray.
+        let mut cb = vec![0.0f32; pixel_count];
+        let mut cr = vec![0.0f32; pixel_count];
+        for i in 0..pixel_count {
+            let idx = i * 4;
+            let r = frame[idx] as f32 / 255.0;
+            let g = frame[idx + 1] as f32 / 255.0;
+            let b = frame[idx + 2] as f32 / 255.0;
+            cb[i] = -0.169 * r - 0.331 * g + 0.5 * b + 0.5;
+            cr[i] = 0.5 * r - 0.419 * g - 0.081 * b + 0.5;
+        }
+        let original_cb = cb.clone();
+        let original_cr = cr.clone();
+        let chroma_params = NRParams {
+            spatial_sigma: params.spatial_sigma * 1.5,
+            range_sigma: params.range_sigma * 2.0,
+            ..params.clone()
+        };
+        denoise_plane(&mut cb, width, height, &chroma_params);
+        denoise_plane(&mut cr, width, height, &chroma_params);
+
+        for i in 0..pixel_count {
+            let idx = i * 4;
+            let r = frame[idx] as f32;
+            let g = frame[idx + 1] as f32;
+            let b = frame[idx + 2] as f32;
+            let y = 0.299 * r + 0.587 * g + 0.114 * b;
+            let cb255 = (original_cb[i] + (cb[i] - original_cb[i]) * strength - 0.5) * 255.0;
+            let cr255 = (original_cr[i] + (cr[i] - original_cr[i]) * strength - 0.5) * 255.0;
+            frame[idx] = (y + 1.402 * cr255).clamp(0.0, 255.0) as u8;
+            frame[idx + 1] = (y - 0.344136 * cb255 - 0.714136 * cr255).clamp(0.0, 255.0) as u8;
+            frame[idx + 2] = (y + 1.772 * cb255).clamp(0.0, 255.0) as u8;
+        }
+    }
+}
+
+/// Deterministic per-pixel hash noise in [-1, 1], used for grain-back.
+/// Static across frames because the single-frame pipeline has no frame
+/// counter (the same limitation as the film-grain filter).
+fn grain_noise(x: u32, y: u32) -> f32 {
+    let mut h = x.wrapping_mul(374_761_393).wrapping_add(y.wrapping_mul(668_265_263));
+    h = (h ^ (h >> 13)).wrapping_mul(1_274_126_177);
+    h ^= h >> 16;
+    (h as f32 / u32::MAX as f32) * 2.0 - 1.0
+}
+
+/// Add subtle deterministic grain back after denoising (anti-plasticity).
+/// `intensity` is a 0..1 amount scaled to at most ~12/255 per pixel.
+pub fn add_grain_back(frame: &mut [u8], width: u32, height: u32, intensity: f32) {
+    let intensity = intensity.clamp(0.0, 1.0);
+    if intensity <= 0.0 {
+        return;
+    }
+    let strength = intensity * 12.0;
+    for y in 0..height {
+        for x in 0..width {
+            let idx = ((y * width + x) * 4) as usize;
+            if idx + 2 >= frame.len() {
+                return;
+            }
+            let delta = grain_noise(x, y) * strength;
+            for channel in 0..3 {
+                frame[idx + channel] = (frame[idx + channel] as f32 + delta).clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+}
+
+impl NRParams {
+    /// Construct params from effect parameters (used by EffectsPipeline),
+    /// mirroring `ChromaKeyConfig::from_parameters`. Missing parameters
+    /// fall back to the interactive defaults below.
+    pub fn from_parameters(params: &[super::EffectParameter]) -> Self {
+        fn param_value(params: &[super::EffectParameter], name: &str, default: f32) -> f32 {
+            params
+                .iter()
+                .find(|p| p.name == name)
+                .map(|p| p.value)
+                .unwrap_or(default)
+        }
+        let defaults = interactive_defaults();
+        Self {
+            method: match param_value(params, "nr_method", 0.0).round() as i32 {
+                1 => NRMethod::Wiener,
+                2 => NRMethod::NonLocalMeans,
+                3 => NRMethod::Temporal,
+                _ => NRMethod::Bilateral,
+            },
+            channel_mode: match param_value(params, "nr_channel_mode", 2.0).round() as i32 {
+                0 => NRChannelMode::LumaOnly,
+                1 => NRChannelMode::ChromaOnly,
+                _ => NRChannelMode::LumaAndChroma,
+            },
+            strength: param_value(params, "nr_strength", defaults.strength),
+            spatial_sigma: param_value(params, "spatial_sigma", defaults.spatial_sigma),
+            range_sigma: param_value(params, "range_sigma", defaults.range_sigma),
+            patch_size: param_value(params, "patch_size", defaults.patch_size as f32).round().max(1.0) as u32,
+            search_radius: param_value(params, "search_radius", defaults.search_radius as f32).round().max(0.0) as u32,
+            wiener_variance: param_value(params, "wiener_variance", defaults.wiener_variance),
+            temporal_frames: defaults.temporal_frames,
+            preserve_edges: defaults.preserve_edges,
+        }
+    }
+}
+
+/// Interactive pipeline defaults. The patch/search windows are smaller
+/// than `NRParams::default` because the pipeline denoises every frame at
+/// canvas resolution (preview and export share this path).
+pub fn interactive_defaults() -> NRParams {
+    NRParams {
+        strength: 0.3,
+        patch_size: 5,
+        search_radius: 5,
+        ..NRParams::default()
+    }
+}
+
+/// Create a `NoiseReduction` effect, mirroring `create_chroma_key_effect`.
+pub fn create_noise_reduction_effect(params: &NRParams) -> super::Effect {
+    let method = match params.method {
+        NRMethod::Bilateral => 0.0,
+        NRMethod::Wiener => 1.0,
+        NRMethod::NonLocalMeans => 2.0,
+        NRMethod::Temporal => 3.0,
+    };
+    let channel_mode = match params.channel_mode {
+        NRChannelMode::LumaOnly => 0.0,
+        NRChannelMode::ChromaOnly => 1.0,
+        NRChannelMode::LumaAndChroma => 2.0,
+    };
+    super::Effect::new(
+        "Noise Reduction",
+        super::EffectType::NoiseReduction,
+        vec![
+            super::EffectParameter::new("nr_method", "Method", method, 0.0, 2.0, 1.0),
+            super::EffectParameter::new("nr_strength", "Strength", params.strength, 0.0, 1.0, 0.01),
+            super::EffectParameter::new("nr_channel_mode", "Channels", channel_mode, 0.0, 2.0, 1.0),
+            super::EffectParameter::new("nr_grain_back", "Grain Back", 0.0, 0.0, 0.3, 0.01),
+            super::EffectParameter::new("spatial_sigma", "Spatial Sigma", params.spatial_sigma, 0.5, 6.0, 0.1),
+            super::EffectParameter::new("range_sigma", "Range Sigma", params.range_sigma, 0.01, 1.0, 0.01),
+            super::EffectParameter::new("patch_size", "Patch Size", params.patch_size as f32, 3.0, 9.0, 2.0),
+            super::EffectParameter::new("search_radius", "Search Radius", params.search_radius as f32, 1.0, 10.0, 1.0),
+            super::EffectParameter::new("wiener_variance", "Wiener Variance", params.wiener_variance, 0.001, 1.0, 0.01),
+        ],
+    )
 }
 
 #[cfg(test)]
@@ -441,6 +595,111 @@ mod tests {
         wiener_filter(&mut data, 8, 8, 0.01);
         assert!(data[10] < 1.0);
         assert!(data[20] > 0.0);
+    }
+
+    fn noisy_gray_frame(width: usize, height: usize) -> Vec<u8> {
+        let mut frame = vec![255u8; width * height * 4];
+        let mut state = 42u32;
+        for pixel in frame.chunks_exact_mut(4) {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let level = 108 + ((state >> 24) % 41) as u8; // 108..=148
+            pixel[..3].fill(level);
+        }
+        frame
+    }
+
+    fn mean_abs_deviation_from(frame: &[u8], target: f32) -> f32 {
+        let values: Vec<f32> = frame
+            .chunks_exact(4)
+            .map(|p| (p[0] as f32 + p[1] as f32 + p[2] as f32) / 3.0)
+            .collect();
+        values.iter().map(|v| (v - target).abs()).sum::<f32>() / values.len() as f32
+    }
+
+    #[test]
+    fn test_luma_nr_reduces_noise_and_keeps_gray_balanced() {
+        let mut frame = noisy_gray_frame(16, 16);
+        let before = mean_abs_deviation_from(&frame, 128.0);
+        let params = NRParams {
+            method: NRMethod::Bilateral,
+            channel_mode: NRChannelMode::LumaOnly,
+            strength: 1.0,
+            ..Default::default()
+        };
+        apply_noise_reduction(&mut frame, 16, 16, &params);
+        let after = mean_abs_deviation_from(&frame, 128.0);
+        assert!(after < before, "luma NR must reduce noise: {before} -> {after}");
+        // Gray input must stay gray: the luma delta goes to all channels.
+        assert!(frame.chunks_exact(4).all(|p| p[0] == p[1] && p[1] == p[2]));
+    }
+
+    #[test]
+    fn test_chroma_nr_keeps_gray_gray() {
+        let mut frame = noisy_gray_frame(12, 12);
+        let params = NRParams {
+            method: NRMethod::Bilateral,
+            channel_mode: NRChannelMode::ChromaOnly,
+            strength: 1.0,
+            ..Default::default()
+        };
+        apply_noise_reduction(&mut frame, 12, 12, &params);
+        assert!(frame.chunks_exact(4).all(|p| p[0] == p[1] && p[1] == p[2]));
+    }
+
+    #[test]
+    fn test_chroma_nr_reduces_color_noise() {
+        // Saturated red/blue checker; chroma filtering must pull extreme
+        // channel spreads toward their neighbourhood mean.
+        let mut frame = vec![255u8; 12 * 12 * 4];
+        for (i, pixel) in frame.chunks_exact_mut(4).enumerate() {
+            if i % 2 == 0 { pixel[..3].copy_from_slice(&[200, 40, 40]); }
+            else { pixel[..3].copy_from_slice(&[40, 40, 200]); }
+        }
+        let spread = |f: &[u8]| -> f32 {
+            f.chunks_exact(4).map(|p| (p[0] as i32 - p[2] as i32).abs() as f32).sum::<f32>()
+                / f.chunks_exact(4).count() as f32
+        };
+        let before = spread(&frame);
+        let params = NRParams {
+            method: NRMethod::Wiener,
+            channel_mode: NRChannelMode::ChromaOnly,
+            strength: 1.0,
+            ..Default::default()
+        };
+        apply_noise_reduction(&mut frame, 12, 12, &params);
+        assert!(spread(&frame) < before, "chroma NR must reduce channel spread");
+    }
+
+    #[test]
+    fn test_grain_back_adds_deterministic_texture() {
+        let mut frame = vec![128u8; 10 * 10 * 4];
+        let original = frame.clone();
+        add_grain_back(&mut frame, 10, 10, 0.2);
+        assert_ne!(frame, original);
+        let mut again = original.clone();
+        add_grain_back(&mut again, 10, 10, 0.2);
+        assert_eq!(frame, again, "grain-back must be deterministic");
+        let mut untouched = original.clone();
+        add_grain_back(&mut untouched, 10, 10, 0.0);
+        assert_eq!(untouched, original);
+    }
+
+    #[test]
+    fn test_params_from_parameters_and_create_effect() {
+        let effect = create_noise_reduction_effect(&interactive_defaults());
+        assert_eq!(effect.effect_type, crate::effects::EffectType::NoiseReduction);
+        assert_eq!(effect.name, "Noise Reduction");
+        let mut effect = effect;
+        effect.set_parameter("nr_method", 2.0).unwrap();
+        effect.set_parameter("nr_channel_mode", 0.0).unwrap();
+        effect.set_parameter("nr_strength", 0.7).unwrap();
+        let params = NRParams::from_parameters(&effect.parameters);
+        assert_eq!(params.method, NRMethod::NonLocalMeans);
+        assert_eq!(params.channel_mode, NRChannelMode::LumaOnly);
+        assert!((params.strength - 0.7).abs() < 1e-6);
+        // Interactive window defaults, not the offline 7/10.
+        assert_eq!(params.patch_size, 5);
+        assert_eq!(params.search_radius, 5);
     }
 
     #[test]

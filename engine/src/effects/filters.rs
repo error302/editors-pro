@@ -35,6 +35,8 @@ pub enum FilterType {
     TiltShift,
     Glitch,
     Posterize,
+    Solarize,
+    Pixelate,
 }
 
 impl FilterType {
@@ -62,6 +64,8 @@ impl FilterType {
             FilterType::TiltShift => "Tilt Shift",
             FilterType::Glitch => "Glitch",
             FilterType::Posterize => "Posterize",
+            FilterType::Solarize => "Solarize",
+            FilterType::Pixelate => "Pixelate",
         }
     }
 
@@ -78,6 +82,8 @@ impl FilterType {
             | FilterType::Sepia
             | FilterType::Invert
             | FilterType::Vignette
+            | FilterType::Solarize
+            | FilterType::Pixelate
             | FilterType::Posterize => "Stylize",
             FilterType::Blur | FilterType::Sharpen => "Detail",
             FilterType::Halation | FilterType::ChromaticAberration | FilterType::TiltShift => "Optics",
@@ -112,6 +118,8 @@ impl FilterType {
             FilterType::TiltShift => "Miniature-fake banded focus blur.",
             FilterType::Glitch => "Banded displacement and RGB split.",
             FilterType::Posterize => "Quantize color into flat levels.",
+            FilterType::Solarize => "Invert tones brighter than the threshold.",
+            FilterType::Pixelate => "Reduce the frame to coarse color blocks.",
         }
     }
 
@@ -139,6 +147,8 @@ impl FilterType {
             FilterType::TiltShift => "tilt_shift",
             FilterType::Glitch => "glitch",
             FilterType::Posterize => "posterize",
+            FilterType::Solarize => "solarize",
+            FilterType::Pixelate => "pixelate",
         }
     }
 
@@ -226,6 +236,12 @@ impl FilterType {
             FilterType::Posterize => vec![
                 EffectParameter::new("posterize_levels", "Levels", 6.0, 2.0, 16.0, 1.0),
             ],
+            FilterType::Solarize => vec![
+                EffectParameter::new("solarize_threshold", "Threshold", 0.5, 0.0, 1.0, 0.01),
+            ],
+            FilterType::Pixelate => vec![
+                EffectParameter::new("pixel_size", "Block Size", 8.0, 2.0, 32.0, 1.0),
+            ],
         }
     }
 
@@ -253,6 +269,8 @@ impl FilterType {
             FilterType::TiltShift,
             FilterType::Glitch,
             FilterType::Posterize,
+            FilterType::Solarize,
+            FilterType::Pixelate,
         ]
     }
 
@@ -355,6 +373,14 @@ impl FilterType {
             FilterType::Posterize => {
                 let levels = param_value(params, "posterize_levels", 6.0);
                 apply_posterize(data, levels);
+            }
+            FilterType::Solarize => {
+                let threshold = param_value(params, "solarize_threshold", 0.5);
+                apply_solarize(data, threshold);
+            }
+            FilterType::Pixelate => {
+                let size = param_value(params, "pixel_size", 8.0);
+                apply_pixelate(data, width, height, size);
             }
         }
     }
@@ -626,6 +652,44 @@ fn apply_posterize(data: &mut [u8], levels: f32) {
             pixel[channel] =
                 ((pixel[channel] as f32 / step).round() * step).clamp(0.0, 255.0) as u8;
         }
+    });
+}
+
+/// Invert every channel of pixels whose luminance exceeds the threshold,
+/// the darkroom Sabattier/solarization look. Darker tones pass through.
+fn apply_solarize(data: &mut [u8], threshold: f32) {
+    let limit = threshold.clamp(0.0, 1.0) * 255.0;
+    data.par_chunks_exact_mut(4).for_each(|pixel| {
+        let lum = 0.2126 * pixel[0] as f32
+            + 0.7152 * pixel[1] as f32
+            + 0.0722 * pixel[2] as f32;
+        if lum > limit {
+            for channel in 0..3 {
+                pixel[channel] = 255 - pixel[channel];
+            }
+        }
+    });
+}
+
+/// Replace each block of pixels with the color at its top-left pixel.
+/// Sampling (rather than averaging) keeps this a single cheap pass while
+/// preserving the coarse mosaic read. Alpha stays per-pixel.
+fn apply_pixelate(data: &mut [u8], width: u32, height: u32, size: f32) {
+    if width == 0 || height == 0 || data.is_empty() {
+        return;
+    }
+    let block = (size.round() as usize).max(1);
+    let w = width as usize;
+    let source = data.to_vec();
+    data.par_chunks_exact_mut(4).enumerate().for_each(|(i, pixel)| {
+        let x = i % w;
+        let y = i / w;
+        let sx = (x / block * block).min(w - 1);
+        let sy = (y / block * block).min(height as usize - 1);
+        let src_idx = (sy * w + sx) * 4;
+        pixel[0] = source[src_idx];
+        pixel[1] = source[src_idx + 1];
+        pixel[2] = source[src_idx + 2];
     });
 }
 
@@ -1017,6 +1081,32 @@ impl FilterPreset {
                 vec![("glitch", 0.55), ("aberration", 0.6)]),
             recipe("film_stock", "Film Stock", "Halation, grain and a soft vignette", vec![Halation, FilmGrain, Vignette],
                 vec![("halation_intensity", 0.4), ("grain", 0.3), ("vignette", 0.2)]),
+            recipe("golden_hour", "Golden Hour", "Warm sunset light with a soft corner leak", vec![Temperature, Saturation, Contrast, LightLeak],
+                vec![("temperature", 0.32), ("saturation", 1.12), ("contrast", 0.06), ("leak", 0.25)]),
+            recipe("arctic", "Arctic", "Cool blue cast, gentle contrast, bright and crisp", vec![Temperature, Saturation, Contrast, Brightness],
+                vec![("temperature", -0.34), ("saturation", 0.92), ("contrast", 0.10), ("brightness", 0.02)]),
+            recipe("faded_film", "Faded Film", "Lifted blacks and washed-out vintage color", vec![Contrast, Brightness, Saturation, Sepia],
+                vec![("contrast", -0.18), ("brightness", 0.06), ("saturation", 0.78), ("sepia", 0.12)]),
+            recipe("punchy_social", "Punchy Social", "Vivid color, snap contrast and micro-sharpening", vec![Saturation, Contrast, Sharpen, Brightness],
+                vec![("saturation", 1.28), ("contrast", 0.16), ("sharpen", 0.45), ("brightness", 0.01)]),
+            recipe("soft_glow", "Soft Glow", "Bloom around highlights softened into a haze", vec![Brightness, Saturation, Halation, Blur],
+                vec![("brightness", 0.02), ("saturation", 0.95), ("halation_intensity", 0.55), ("blur", 0.6)]),
+            recipe("retro_8mm", "Retro 8mm", "Sepia home-movie tone, heavy grain and dark edges", vec![Sepia, FilmGrain, Vignette, Contrast, Saturation],
+                vec![("sepia", 0.55), ("grain", 0.5), ("vignette", 0.32), ("vignette_radius", 0.55), ("contrast", -0.10), ("saturation", 0.85)]),
+            recipe("cyber_neon", "Cyber Neon", "Teal duotone pushed through glitch and RGB split", vec![Duotone, Glitch, ChromaticAberration, Contrast],
+                vec![("duotone", 0.82), ("duotone_hue", 0.30), ("glitch", 0.5), ("aberration", 0.7), ("contrast", 0.12)]),
+            recipe("mono_chrome", "Mono Chrome", "Hard black and white with sharpened contrast", vec![Grayscale, Contrast, Sharpen, Vignette],
+                vec![("grayscale", 1.0), ("contrast", 0.28), ("sharpen", 0.5), ("vignette", 0.22), ("vignette_radius", 0.6)]),
+            recipe("pastel", "Pastel", "Desaturated, bright and gently warm", vec![Saturation, Brightness, Temperature, Contrast],
+                vec![("saturation", 0.62), ("brightness", 0.07), ("temperature", 0.08), ("contrast", -0.10)]),
+            recipe("sunset_teaser", "Sunset Teaser", "Deep warm dusk with a light leak and soft edges", vec![Temperature, Saturation, Contrast, Vignette, LightLeak],
+                vec![("temperature", 0.38), ("saturation", 1.18), ("contrast", 0.10), ("vignette", 0.18), ("vignette_radius", 0.7), ("leak", 0.30)]),
+            recipe("forest", "Forest", "Rich greens with a cool, grounded grade", vec![Saturation, Temperature, Contrast, Hue],
+                vec![("saturation", 1.15), ("temperature", -0.12), ("contrast", 0.12), ("hue", 12.0)]),
+            recipe("midnight", "Midnight", "Cool, contrasty night grade with dark edges", vec![Contrast, Temperature, Brightness, Vignette, Saturation],
+                vec![("contrast", 0.24), ("temperature", -0.28), ("brightness", -0.03), ("vignette", 0.38), ("vignette_radius", 0.55), ("saturation", 0.88)]),
+            recipe("solar_pop", "Solar Pop", "Solarized highlights with boosted color and contrast", vec![Solarize, Saturation, Contrast],
+                vec![("solarize_threshold", 0.45), ("saturation", 1.20), ("contrast", 0.12)]),
         ]
     }
 
@@ -1193,7 +1283,7 @@ mod tests {
 
     #[test]
     fn test_filter_type_all_filters_count() {
-        assert_eq!(FilterType::all_filters().len(), 21);
+        assert_eq!(FilterType::all_filters().len(), 23);
     }
 
     #[test]
@@ -1211,6 +1301,8 @@ mod tests {
             FilterType::TiltShift,
             FilterType::Glitch,
             FilterType::Posterize,
+            FilterType::Solarize,
+            FilterType::Pixelate,
         ] {
             let mut frame = make_test_frame(w, h);
             let before = frame.clone();
@@ -1233,6 +1325,78 @@ mod tests {
         let mut data = vec![0u8, 100, 200, 255];
         apply_posterize(&mut data, 2.0);
         assert_eq!(data, vec![0u8, 0, 255, 255]);
+    }
+
+    #[test]
+    fn test_solarize_inverts_only_bright_pixels() {
+        let mut data = vec![200u8, 200, 200, 255, 10, 10, 10, 255];
+        apply_solarize(&mut data, 0.5);
+        assert_eq!(data, vec![55u8, 55, 55, 255, 10, 10, 10, 255]);
+    }
+
+    #[test]
+    fn test_pixelate_samples_block_origins_and_keeps_alpha() {
+        let (w, h) = (4u32, 4u32);
+        let mut data = Vec::new();
+        for y in 0..h {
+            for x in 0..w {
+                data.extend_from_slice(&[(x * 60) as u8, (y * 60) as u8, 7, 255]);
+            }
+        }
+        apply_pixelate(&mut data, w, h, 2.0);
+        let pixel = |x: usize, y: usize| &data[(y * 4 + x) * 4..(y * 4 + x) * 4 + 4];
+        assert_eq!(pixel(1, 1), &[0, 0, 7, 255]);
+        assert_eq!(pixel(2, 1), &[120, 0, 7, 255]);
+        assert_eq!(pixel(3, 3), &[120, 120, 7, 255]);
+    }
+
+    #[test]
+    fn every_builtin_preset_override_is_real_in_range_and_applies() {
+        let presets = FilterPreset::built_in_presets();
+        assert_eq!(presets.len(), 28);
+        let mut ids = std::collections::HashSet::new();
+        for preset in &presets {
+            assert!(ids.insert(preset.id.as_str()), "duplicate preset id {}", preset.id);
+            // Every override key must name a real parameter of one of the
+            // preset's own filters and lie inside that parameter's range;
+            // to_effects_with_intensity silently skips unknown keys.
+            for (name, target) in &preset.parameter_overrides {
+                let matched = preset.filters.iter()
+                    .flat_map(|filter| filter.default_parameters())
+                    .find(|parameter| parameter.name == *name)
+                    .unwrap_or_else(|| panic!(
+                        "preset {} override '{name}' matches no parameter of its filters {:?}",
+                        preset.id, preset.filters));
+                assert!(*target >= matched.min_value && *target <= matched.max_value,
+                    "preset {} override {name}={target} outside {}..={}",
+                    preset.id, matched.min_value, matched.max_value);
+            }
+            // Converts at every intensity, and at full strength each
+            // override landed exactly on its effect parameter.
+            for intensity in [0.0, 0.5, 1.0] {
+                let effects = preset.to_effects_with_intensity(intensity, true).unwrap();
+                assert_eq!(effects.len(), preset.filters.len(), "preset {}", preset.id);
+                if intensity == 1.0 {
+                    for (name, target) in &preset.parameter_overrides {
+                        let landed = effects.iter()
+                            .flat_map(|effect| effect.parameters.iter())
+                            .find(|parameter| parameter.name == *name)
+                            .map(|parameter| parameter.value);
+                        assert_eq!(landed, Some(*target),
+                            "preset {} override {name} did not land at full strength", preset.id);
+                    }
+                }
+            }
+            // The full chain applies without disturbing alpha.
+            let mut frame = make_test_frame(16, 12);
+            let effects = preset.to_effects();
+            for (filter, effect) in preset.filters.iter().zip(&effects) {
+                filter.apply_to_frame(&mut frame, 16, 12, &effect.parameters);
+            }
+            for pixel in frame.chunks_exact(4) {
+                assert_eq!(pixel[3], 255, "preset {} altered alpha", preset.id);
+            }
+        }
     }
 
     #[test]

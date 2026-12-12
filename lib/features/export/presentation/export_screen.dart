@@ -14,6 +14,8 @@ import '../../../core/services/storage_service.dart';
 import '../../../core/theme/app_theme.dart';
 import '../../../core/widgets/app_icon.dart';
 import '../../../data/models/project_model.dart';
+import '../../editor/providers/batch_export_provider.dart';
+import '../../editor/widgets/batch_export_queue.dart';
 import '../../projects/providers/project_provider.dart';
 import '../../settings/providers/settings_provider.dart';
 import '../providers/export_provider.dart';
@@ -125,6 +127,7 @@ class _ExportScreenState extends ConsumerState<ExportScreen>
   Widget build(BuildContext context) {
     final project = ref.watch(currentProjectProvider);
     final exportState = ref.watch(exportProvider);
+    final batchState = ref.watch(batchExportProvider);
     final isAndroid = ref.watch(isAndroidPlatformProvider);
     final presets = ref.watch(exportPresetsProvider);
 
@@ -254,7 +257,17 @@ class _ExportScreenState extends ConsumerState<ExportScreen>
             else if (exportState.hasError)
               _buildExportError(context, exportState)
             else
-              _buildExportButton(context),
+              _buildExportButton(context, batchState.isRunning),
+
+            const SizedBox(height: 32),
+
+            // ── Batch queue: more exports of this open project ─────
+            _buildSectionHeading(context, 'Batch queue'),
+            const SizedBox(height: 12),
+            BatchExportPanel(
+              expanded: false,
+              onAddCurrentJob: _addBatchJob,
+            ),
 
             const SizedBox(height: 32),
           ],
@@ -578,8 +591,10 @@ class _ExportScreenState extends ConsumerState<ExportScreen>
 
   // ── Export Button (initial state) ───────────────────────────────
 
-  Widget _buildExportButton(BuildContext context) {
-    final enabled = _defaultsLoaded;
+  Widget _buildExportButton(BuildContext context, bool batchRunning) {
+    // A batch job uses the same exporter, so the single-export button
+    // stays off while the queue is running.
+    final enabled = _defaultsLoaded && !batchRunning;
     final button = SizedBox(
       width: double.infinity,
       height: 56,
@@ -1174,6 +1189,25 @@ class _ExportScreenState extends ConsumerState<ExportScreen>
         );
   }
 
+  /// Queue the currently selected settings as another export of the open
+  /// project. Jobs run sequentially through the same exporter when the
+  /// user presses Run queue in the batch panel.
+  void _addBatchJob() {
+    final job = ref.read(batchExportProvider.notifier).enqueue(
+          BatchExportSpec(
+            preset: _selectedPreset,
+            codec: _selectedCodec,
+            format: _selectedFormat,
+            fps: _selectedFps,
+            customWidth: _outputSettings.$1,
+            customHeight: _outputSettings.$2,
+          ),
+        );
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text('Queued ${job.name} export of this project')),
+    );
+  }
+
   Future<void> _saveToGallery(String filePath) async {
     final mimeType = StorageService.videoMimeTypeForPath(filePath);
     if (mimeType == null || _isSavingToGallery || _savedToGallery) return;
@@ -1252,7 +1286,13 @@ class _ExportScreenState extends ConsumerState<ExportScreen>
     );
 
     if (confirm == true) {
-      unawaited(ref.read(exportProvider.notifier).cancelExport());
+      if (ref.read(batchExportProvider).isRunning) {
+        // Stop the whole queue, not just the job currently encoding;
+        // otherwise the next queued job would start right after.
+        ref.read(batchExportProvider.notifier).cancelQueue();
+      } else {
+        unawaited(ref.read(exportProvider.notifier).cancelExport());
+      }
     }
   }
 }

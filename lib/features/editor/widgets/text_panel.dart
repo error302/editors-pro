@@ -6,6 +6,7 @@ import '../../../core/theme/app_theme.dart';
 import '../../../data/models/project_model.dart';
 import '../../projects/providers/project_provider.dart';
 import '../providers/editor_provider.dart';
+import 'auto_caption.dart';
 
 /// Text panel — displays text presets, input, style controls, and animation
 /// options for adding text overlays to the timeline.
@@ -346,6 +347,12 @@ class _TextPanelState extends ConsumerState<TextPanel> {
               ),
             ),
           ),
+          const SizedBox(height: 8),
+
+          // ─── Captions (SRT/VTT import) ───────────────────────
+          _buildSectionLabel('CAPTIONS (SRT / VTT)'),
+          const SizedBox(height: 6),
+          const AutoCaption(),
           const SizedBox(height: 8),
         ],
       ),

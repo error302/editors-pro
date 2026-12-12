@@ -1,47 +1,94 @@
 import 'package:flutter/material.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../core/theme/app_theme.dart';
+import '../../export/providers/export_provider.dart';
+import '../providers/batch_export_provider.dart';
 
-/// Phase F: Batch Export Queue panel.
+export '../providers/batch_export_provider.dart'
+    show BatchJob, BatchJobStatus;
+
+/// Batch export queue panel.
 ///
-/// Renders the state of the batch export queue (engine/src/export_engine/batch.rs).
-/// Users can add jobs (with preset + output path), see progress, cancel,
-/// and clear finished jobs.
-///
-/// The amateur move is to export one version, then another, manually,
-/// for hours. The pro move is to queue master + platform encodes, start
-/// the queue, walk away. See persona/skills/batch-export/SKILL.md.
-class BatchExportQueue extends StatefulWidget {
+/// Presentation only: jobs and callbacks come from
+/// `BatchExportNotifier` (see batch_export_provider.dart), which runs
+/// each job through the real single-export pipeline. Nothing here starts
+/// an export by itself, so every button reflects actual queue state.
+class BatchExportQueue extends StatelessWidget {
   const BatchExportQueue({
     required this.jobs,
     required this.onAddJob,
     required this.onCancelJob,
     required this.onClearFinished,
+    this.onRunQueue,
+    this.isRunning = false,
+    this.expanded = true,
     super.key,
   });
+
   final List<BatchJob> jobs;
-  final VoidCallback onAddJob;
+
+  /// Null disables the Add button (e.g. while the exporter is busy).
+  final VoidCallback? onAddJob;
   final void Function(String jobId) onCancelJob;
   final VoidCallback onClearFinished;
 
-  @override
-  State<BatchExportQueue> createState() => _BatchExportQueueState();
-}
+  /// Null (or [isRunning]) disables the Run button.
+  final VoidCallback? onRunQueue;
+  final bool isRunning;
 
-class _BatchExportQueueState extends State<BatchExportQueue> {
+  /// True when the panel has a bounded height and the job list should
+  /// fill it. Embed in a scrolling parent (e.g. the export screen list)
+  /// with `expanded: false`.
+  final bool expanded;
+
   @override
   Widget build(BuildContext context) {
     final queued =
-        widget.jobs.where((j) => j.status == BatchJobStatus.queued).length;
+        jobs.where((j) => j.status == BatchJobStatus.queued).length;
     final running =
-        widget.jobs.where((j) => j.status == BatchJobStatus.running).length;
+        jobs.where((j) => j.status == BatchJobStatus.running).length;
     final completed =
-        widget.jobs.where((j) => j.status == BatchJobStatus.completed).length;
+        jobs.where((j) => j.status == BatchJobStatus.completed).length;
     final failed =
-        widget.jobs.where((j) => j.status == BatchJobStatus.failed).length;
+        jobs.where((j) => j.status == BatchJobStatus.failed).length;
+    final hasFinished = jobs.any((j) =>
+        j.status == BatchJobStatus.completed ||
+        j.status == BatchJobStatus.failed ||
+        j.status == BatchJobStatus.cancelled);
+    final canRun = onRunQueue != null && !isRunning && queued > 0;
+
+    final jobList = jobs.isEmpty
+        ? const Center(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Icon(
+                  Icons.queue_music_outlined,
+                  size: 48,
+                  color: AppTheme.textSecondary,
+                ),
+                SizedBox(height: AppTheme.spacing8),
+                Text(
+                  'No jobs queued. Add one to start.',
+                  style: TextStyle(color: AppTheme.textSecondary),
+                ),
+              ],
+            ),
+          )
+        : ListView.builder(
+            shrinkWrap: !expanded,
+            physics: expanded ? null : const NeverScrollableScrollPhysics(),
+            itemCount: jobs.length,
+            itemBuilder: (context, i) => _JobTile(
+              job: jobs[i],
+              onCancel: () => onCancelJob(jobs[i].id),
+            ),
+          );
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
+      mainAxisSize: expanded ? MainAxisSize.max : MainAxisSize.min,
       children: [
         Row(
           children: [
@@ -53,18 +100,17 @@ class _BatchExportQueueState extends State<BatchExportQueue> {
             IconButton(
               icon: const Icon(Icons.cleaning_services_outlined),
               tooltip: 'Clear finished',
-              onPressed: widget.onClearFinished,
+              onPressed: hasFinished ? onClearFinished : null,
             ),
             const SizedBox(width: AppTheme.spacing4),
             ElevatedButton.icon(
-              onPressed: widget.onAddJob,
+              onPressed: onAddJob,
               icon: const Icon(Icons.add),
               label: const Text('Add job'),
             ),
           ],
         ),
         const SizedBox(height: AppTheme.spacing8),
-        // Summary
         Row(
           children: [
             _StatusChip('Queued', queued, Colors.grey),
@@ -76,34 +122,69 @@ class _BatchExportQueueState extends State<BatchExportQueue> {
             _StatusChip('Failed', failed, Colors.red),
           ],
         ),
+        const SizedBox(height: AppTheme.spacing8),
+        Align(
+          alignment: Alignment.centerLeft,
+          child: ElevatedButton.icon(
+            key: const ValueKey('batch-run-queue'),
+            onPressed: canRun ? onRunQueue : null,
+            icon: const Icon(Icons.play_arrow),
+            label: Text(isRunning ? 'Running…' : 'Run queue'),
+          ),
+        ),
         const SizedBox(height: AppTheme.spacing16),
-        // Job list
-        Expanded(
-          child: widget.jobs.isEmpty
-              ? const Center(
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Icon(
-                        Icons.queue_music_outlined,
-                        size: 48,
-                        color: AppTheme.textSecondary,
-                      ),
-                      SizedBox(height: AppTheme.spacing8),
-                      Text(
-                        'No jobs queued. Add one to start.',
-                        style: TextStyle(color: AppTheme.textSecondary),
-                      ),
-                    ],
-                  ),
-                )
-              : ListView.builder(
-                  itemCount: widget.jobs.length,
-                  itemBuilder: (context, i) => _JobTile(
-                    job: widget.jobs[i],
-                    onCancel: () => widget.onCancelJob(widget.jobs[i].id),
-                  ),
-                ),
+        if (expanded) Expanded(child: jobList) else jobList,
+      ],
+    );
+  }
+}
+
+/// Consumer panel bound to [batchExportProvider].
+///
+/// [onAddCurrentJob] is supplied by the host screen (the export screen
+/// enqueues its currently selected preset/codec/format). Adding and
+/// running are disabled while a single export (or the queue itself) is
+/// using the shared exporter.
+class BatchExportPanel extends ConsumerWidget {
+  const BatchExportPanel({
+    required this.onAddCurrentJob,
+    this.expanded = true,
+    super.key,
+  });
+
+  final VoidCallback onAddCurrentJob;
+  final bool expanded;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final batchState = ref.watch(batchExportProvider);
+    final singleExporting =
+        ref.watch(exportProvider.select((s) => s.isExporting));
+    final exporterBusy = batchState.isRunning || singleExporting;
+    final notifier = ref.read(batchExportProvider.notifier);
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Text(
+          'Exports of the open project run one at a time with the same '
+          'exporter as Export Video. Queue several presets, then run '
+          'the queue.',
+          style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                color: AppTheme.textSecondary,
+              ),
+        ),
+        const SizedBox(height: AppTheme.spacing12),
+        BatchExportQueue(
+          jobs: batchState.jobs,
+          expanded: expanded,
+          isRunning: batchState.isRunning,
+          onAddJob: exporterBusy ? null : onAddCurrentJob,
+          onRunQueue: exporterBusy
+              ? null
+              : () => notifier.runQueue(),
+          onCancelJob: notifier.cancelJob,
+          onClearFinished: notifier.clearFinished,
         ),
       ],
     );
@@ -151,6 +232,9 @@ class _JobTile extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final status = _statusInfo(job.status);
+    final fpsText = job.fps % 1 == 0
+        ? job.fps.toStringAsFixed(0)
+        : job.fps.toStringAsFixed(2);
     return Card(
       child: ListTile(
         leading: Icon(status.icon, color: status.color),
@@ -159,14 +243,28 @@ class _JobTile extends StatelessWidget {
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             Text(
-              '${job.preset} • ${job.outputPath}',
+              '${job.preset} • ${job.codec} • ${job.format} • $fpsText fps',
               style: const TextStyle(fontSize: 11),
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
             ),
+            Text(
+              job.outputPath == null
+                  ? 'Output file is created when this job runs'
+                  : job.outputPath!,
+              style: const TextStyle(fontSize: 11),
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+            ),
+            Text(
+              status.label,
+              style: TextStyle(fontSize: 11, color: status.color),
+            ),
             if (job.status == BatchJobStatus.running) ...[
               const SizedBox(height: 4),
-              LinearProgressIndicator(value: job.progress),
+              LinearProgressIndicator(
+                value: job.progress > 0 ? job.progress : null,
+              ),
               const SizedBox(height: 2),
               Text(
                 '${(job.progress * 100).round()}%',
@@ -202,7 +300,8 @@ class _JobTile extends StatelessWidget {
       case BatchJobStatus.running:
         return const _StatusInfo(Icons.play_arrow, Colors.blue, 'Running');
       case BatchJobStatus.completed:
-        return const _StatusInfo(Icons.check_circle, Colors.green, 'Completed');
+        return const _StatusInfo(
+            Icons.check_circle, Colors.green, 'Completed');
       case BatchJobStatus.failed:
         return const _StatusInfo(Icons.error, Colors.red, 'Failed');
       case BatchJobStatus.cancelled:
@@ -217,27 +316,3 @@ class _StatusInfo {
   final Color color;
   final String label;
 }
-
-/// Mirrors the Rust `ExportJob` / `JobStatus` from batch.rs.
-class BatchJob {
-  BatchJob({
-    required this.id,
-    required this.name,
-    required this.projectPath,
-    required this.outputPath,
-    required this.preset,
-    required this.status,
-    required this.progress,
-    this.error,
-  });
-  final String id;
-  final String name;
-  final String projectPath;
-  final String outputPath;
-  final String preset;
-  final BatchJobStatus status;
-  final double progress;
-  final String? error;
-}
-
-enum BatchJobStatus { queued, running, completed, failed, cancelled }

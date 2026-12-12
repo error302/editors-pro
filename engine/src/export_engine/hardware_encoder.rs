@@ -648,7 +648,7 @@ struct MediaCodecOutputBuffer {
 ///
 /// ## Usage (drop-in replacement for VideoEncoder)
 ///
-/// ```rust
+/// ```ignore
 /// let mut encoder = HardwareEncoder::new(&settings)?;
 /// encoder.open(output_path)?;
 ///

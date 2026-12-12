@@ -1,72 +1,64 @@
 import 'dart:developer' as developer;
 
-// Re-export the bridge DTO for convenience
-import 'package:editors_pro/src/rust/api/bridge_api.dart'
-    show TranscriptionSegmentInfo;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
-import '../../../core/services/engine_service.dart';
+import '../providers/editor_provider.dart';
 
-/// Transcription status — mirrors the Rust TranscriptionStatus enum
-enum TranscriptionStatus {
-  idle,
-  loadingModel,
-  extractingAudio,
-  transcribing,
-  processingSegments,
-  complete,
-  error;
+/// Caption cues for the timeline — SRT/VTT import, editing and export.
+///
+/// Honest scope: the engine's audio transcription
+/// (`engine/src/audio/transcription.rs`) currently runs
+/// `simulate_transcription`, which invents canned phrases from the file
+/// duration instead of recognizing speech. Nothing in this provider calls
+/// it, and there is intentionally no "transcribe" action here. What this
+/// provider does for real:
+///
+/// * parse SRT/VTT text the user supplies (file pick or pasted text)
+///   into timed caption cues,
+/// * let the user edit/select cues,
+/// * generate SRT/VTT text from the selected cues (round-trippable), and
+/// * create one text clip per selected cue on a text track via
+///   `EditorNotifier.addTextClip`, so captions preview, export and
+///   persist like any other text.
+///
+/// The historical `Transcription*` names are kept for compatibility with
+/// existing imports; read them as "caption cue" types. `confidence` is 0
+/// for imported cues — there is no recognition score because no
+/// recognition happens.
 
-  /// Human-readable label
-  String get label => switch (this) {
-        idle => 'Idle',
-        loadingModel => 'Loading model…',
-        extractingAudio => 'Extracting audio…',
-        transcribing => 'Transcribing…',
-        processingSegments => 'Processing segments…',
-        complete => 'Complete',
-        error => 'Error',
-      };
+/// Creates one text clip and returns its id, or null on failure.
+/// Injectable for tests; the production default goes through
+/// [EditorNotifier.addTextClip].
+typedef CaptionTextClipAdder = Future<String?> Function({
+  required String trackId,
+  required String text,
+  required int startMs,
+  required int durationMs,
+});
 
-  /// Approximate progress range start for this phase
-  double get progressStart => switch (this) {
-        idle => 0.0,
-        loadingModel => 0.0,
-        extractingAudio => 0.1,
-        transcribing => 0.3,
-        processingSegments => 0.85,
-        complete => 1.0,
-        error => 0.0,
-      };
-}
-
-/// UI-friendly transcription segment data
+/// One caption cue with timing.
 class TranscriptionSegmentData {
   const TranscriptionSegmentData({
     required this.id,
     required this.text,
     required this.startMs,
     required this.endMs,
-    required this.confidence,
+    this.confidence = 0,
     this.selected = true,
   });
 
-  /// Create from a bridge DTO
-  factory TranscriptionSegmentData.fromBridgeDto(TranscriptionSegmentInfo dto) {
-    return TranscriptionSegmentData(
-      id: dto.id,
-      text: dto.text,
-      startMs: dto.startMs,
-      endMs: dto.endMs,
-      confidence: dto.confidence,
-    );
-  }
   final String id;
   final String text;
   final int startMs;
   final int endMs;
+
+  /// Recognition confidence if a cue ever comes from a real recognizer.
+  /// Imported cues have no recognizer, so this stays 0 ("not applicable")
+  /// and the UI does not show a confidence indicator for them.
   final double confidence;
   final bool selected;
+
+  int get durationMs => endMs - startMs;
 
   /// Format start time as M:SS
   String get startTimeFormatted {
@@ -84,7 +76,7 @@ class TranscriptionSegmentData {
     return '$minutes:${remainingSeconds.toString().padLeft(2, '0')}';
   }
 
-  /// Duration of this segment
+  /// Duration of this cue
   String get durationFormatted {
     final durationMs = endMs - startMs;
     final seconds = durationMs ~/ 1000;
@@ -96,14 +88,6 @@ class TranscriptionSegmentData {
     return '$minutes:${remainingSeconds.toString().padLeft(2, '0')}';
   }
 
-  /// Confidence color label
-  String get confidenceLabel {
-    if (confidence > 0.8) return 'High';
-    if (confidence > 0.5) return 'Medium';
-    return 'Low';
-  }
-
-  /// Copy with optional overrides
   TranscriptionSegmentData copyWith({
     String? id,
     String? text,
@@ -123,44 +107,34 @@ class TranscriptionSegmentData {
   }
 }
 
-/// State for the transcription feature
+/// Caption state: the imported cues plus selection/editing.
 class TranscriptionState {
   const TranscriptionState({
-    this.isTranscribing = false,
-    this.progress = 0.0,
-    this.status = TranscriptionStatus.idle,
     this.segments = const [],
     this.errorMessage,
-    this.selectedLanguage = 'auto',
-    this.selectedModel = 'base',
+    this.sourceName,
   });
-  final bool isTranscribing;
-  final double progress;
-  final TranscriptionStatus status;
+
   final List<TranscriptionSegmentData> segments;
   final String? errorMessage;
-  final String selectedLanguage;
-  final String selectedModel;
 
-  /// Whether there are any segments
+  /// Name of the imported file, when the cues came from one.
+  final String? sourceName;
+
   bool get hasSegments => segments.isNotEmpty;
 
-  /// Whether all segments are selected
   bool get allSelected =>
       segments.isNotEmpty && segments.every((s) => s.selected);
 
-  /// Whether no segments are selected
   bool get noneSelected =>
       segments.isNotEmpty && segments.every((s) => !s.selected);
 
-  /// Number of selected segments
   int get selectedCount => segments.where((s) => s.selected).length;
 
-  /// Get only selected segments
   List<TranscriptionSegmentData> get selectedSegments =>
       segments.where((s) => s.selected).toList();
 
-  /// Generate SRT content from selected segments
+  /// Generate SRT content from selected segments.
   String toSrt() {
     final selected = selectedSegments;
     final buffer = StringBuffer();
@@ -169,14 +143,14 @@ class TranscriptionState {
       if (i > 0) buffer.writeln();
       buffer.writeln(i + 1);
       buffer.writeln(
-        '${_srtTimestamp(seg.startMs)} --> ${_srtTimestamp(seg.endMs)}',
+        '${formatSrtTimestamp(seg.startMs)} --> ${formatSrtTimestamp(seg.endMs)}',
       );
       buffer.writeln(seg.text);
     }
     return buffer.toString();
   }
 
-  /// Generate VTT content from selected segments
+  /// Generate VTT content from selected segments.
   String toVtt() {
     final selected = selectedSegments;
     final buffer = StringBuffer('WEBVTT\n\n');
@@ -185,7 +159,7 @@ class TranscriptionState {
       if (i > 0) buffer.writeln();
       buffer.writeln(i + 1);
       buffer.writeln(
-        '${_vttTimestamp(seg.startMs)} --> ${_vttTimestamp(seg.endMs)}',
+        '${formatVttTimestamp(seg.startMs)} --> ${formatVttTimestamp(seg.endMs)}',
       );
       buffer.writeln(seg.text);
     }
@@ -193,7 +167,7 @@ class TranscriptionState {
   }
 
   /// Format milliseconds as SRT timestamp (HH:MM:SS,mmm)
-  static String _srtTimestamp(int ms) {
+  static String formatSrtTimestamp(int ms) {
     final hours = ms ~/ 3600000;
     final minutes = (ms % 3600000) ~/ 60000;
     final seconds = (ms % 60000) ~/ 1000;
@@ -203,7 +177,7 @@ class TranscriptionState {
   }
 
   /// Format milliseconds as VTT timestamp (HH:MM:SS.mmm)
-  static String _vttTimestamp(int ms) {
+  static String formatVttTimestamp(int ms) {
     final hours = ms ~/ 3600000;
     final minutes = (ms % 3600000) ~/ 60000;
     final seconds = (ms % 60000) ~/ 1000;
@@ -213,213 +187,190 @@ class TranscriptionState {
   }
 
   TranscriptionState copyWith({
-    bool? isTranscribing,
-    double? progress,
-    TranscriptionStatus? status,
     List<TranscriptionSegmentData>? segments,
     String? errorMessage,
     bool clearError = false,
-    String? selectedLanguage,
-    String? selectedModel,
+    String? sourceName,
+    bool clearSourceName = false,
   }) {
     return TranscriptionState(
-      isTranscribing: isTranscribing ?? this.isTranscribing,
-      progress: progress ?? this.progress,
-      status: status ?? this.status,
       segments: segments ?? this.segments,
       errorMessage: clearError ? null : (errorMessage ?? this.errorMessage),
-      selectedLanguage: selectedLanguage ?? this.selectedLanguage,
-      selectedModel: selectedModel ?? this.selectedModel,
+      sourceName: clearSourceName ? null : (sourceName ?? this.sourceName),
     );
   }
 }
 
-/// Notifier that manages transcription state and interacts with the engine
-class TranscriptionNotifier extends StateNotifier<TranscriptionState> {
-  TranscriptionNotifier(Ref _) : super(const TranscriptionState());
+/// Parse SRT text into caption cues.
+///
+/// Tolerates a missing/odd index line, blank-line variations and
+/// `\r\n`. Blocks without a parseable `start --> end` timing line, or
+/// with non-positive duration, are skipped. Throws [FormatException]
+/// when no usable cue remains so callers can tell the user instead of
+/// silently importing nothing.
+List<TranscriptionSegmentData> parseSrtCaptions(String content) =>
+    _parseCaptionContent(content);
 
-  /// Whether the engine is available for use.
-  bool get _engineReady => EngineService.instance.isInitialized;
+/// Parse WebVTT text into caption cues (the `WEBVTT` header and `NOTE`
+/// blocks are skipped).
+List<TranscriptionSegmentData> parseVttCaptions(String content) =>
+    _parseCaptionContent(content);
 
-  /// Set the transcription language
-  void setLanguage(String code) {
-    state = state.copyWith(selectedLanguage: code);
+final _timingLine = RegExp(
+  r'(\d+):(\d{2})(?::(\d{2}))?[,.](\d{3})\s*-->\s*(\d+):(\d{2})(?::(\d{2}))?[,.](\d{3})',
+);
+
+int _timestampToMs(String a, String b, String? c, String millis) {
+  final parts = c == null
+      ? [int.parse(a), int.parse(b)]
+      : [int.parse(a), int.parse(b), int.parse(c)];
+  var ms = int.parse(millis);
+  if (parts.length == 3) {
+    ms += parts[2] * 1000 + parts[1] * 60000 + parts[0] * 3600000;
+  } else {
+    ms += parts[1] * 1000 + parts[0] * 60000;
   }
+  return ms;
+}
 
-  /// Set the model size (tiny, base, small)
-  void setModel(String model) {
-    state = state.copyWith(selectedModel: model);
-  }
-
-  /// Start transcription for the given asset
-  Future<void> startTranscription(String assetId) async {
-    if (state.isTranscribing) return;
-
-    state = state.copyWith(
-      isTranscribing: true,
-      progress: 0.0,
-      status: TranscriptionStatus.loadingModel,
-      segments: [],
-      clearError: true,
+List<TranscriptionSegmentData> _parseCaptionContent(String content) {
+  final normalized = content.replaceAll('\r\n', '\n').replaceAll('\r', '\n');
+  final blocks = normalized.split(RegExp(r'\n[ \t]*\n'));
+  final segments = <TranscriptionSegmentData>[];
+  for (final block in blocks) {
+    final lines = block
+        .split('\n')
+        .map((line) => line.trimRight())
+        .where((line) => line.trim().isNotEmpty)
+        .toList();
+    if (lines.isEmpty) continue;
+    // WebVTT header / NOTE blocks carry no timing line and are skipped
+    // by the timing search below.
+    final timingIndex = lines.indexWhere((l) => l.contains('-->'));
+    if (timingIndex < 0) continue;
+    final match = _timingLine.firstMatch(lines[timingIndex]);
+    if (match == null) continue;
+    final startMs =
+        _timestampToMs(match[1]!, match[2]!, match[3], match[4]!);
+    final endMs =
+        _timestampToMs(match[5]!, match[6]!, match[7], match[8]!);
+    if (endMs <= startMs) continue;
+    final textLines = lines.sublist(timingIndex + 1);
+    if (textLines.isEmpty) continue;
+    // Cue text is plain text on the timeline; drop inline markup tags
+    // (<i>, <b>, <font ...>) rather than rendering them literally.
+    final text = textLines
+        .join('\n')
+        .replaceAll(RegExp(r'<[^>]*>'), '')
+        .trim();
+    if (text.isEmpty) continue;
+    segments.add(
+      TranscriptionSegmentData(
+        id: 'cue-${segments.length + 1}',
+        text: text,
+        startMs: startMs,
+        endMs: endMs,
+      ),
     );
+  }
+  if (segments.isEmpty) {
+    throw const FormatException(
+        'No caption cues found. Paste or pick a valid SRT or VTT file.');
+  }
+  return segments;
+}
 
+/// Manages imported caption cues and writing them to the timeline.
+class TranscriptionNotifier extends StateNotifier<TranscriptionState> {
+  TranscriptionNotifier(this._ref, {CaptionTextClipAdder? addTextClip})
+      : _addTextClipOverride = addTextClip,
+        super(const TranscriptionState());
+
+  final Ref _ref;
+  final CaptionTextClipAdder? _addTextClipOverride;
+
+  /// Replace the current cues with cues parsed from [content].
+  /// [isVtt] only documents the detected format; both parsers share the
+  /// cue grammar. On failure the previous cues stay and [errorMessage]
+  /// explains why nothing was imported.
+  void importCaptions(
+    String content, {
+    required bool isVtt,
+    String? sourceName,
+  }) {
     try {
-      if (!_engineReady) {
-        throw StateError('Offline captions are unavailable in this build.');
-      }
-
-      // Phase 1: Loading model
-      state = state.copyWith(
-        progress: 0.05,
-        status: TranscriptionStatus.loadingModel,
-      );
-
-      // Phase 2: Extracting audio
-      state = state.copyWith(
-        progress: 0.1,
-        status: TranscriptionStatus.extractingAudio,
-      );
-
-      // Phase 3-4: Call the engine bridge API
-      state = state.copyWith(
-        progress: 0.3,
-        status: TranscriptionStatus.transcribing,
-      );
-
-      final api = EngineService.instance.api;
-      final bridgeSegments = await api.transcribeAudio(
-        assetId: assetId,
-        language: state.selectedLanguage,
-      );
-
-      // Phase 5: Processing segments
-      state = state.copyWith(
-        progress: 0.85,
-        status: TranscriptionStatus.processingSegments,
-      );
-
-      // Convert bridge DTOs to UI data
-      final segments =
-          bridgeSegments.map(TranscriptionSegmentData.fromBridgeDto).toList();
-
-      state = state.copyWith(
-        isTranscribing: false,
-        progress: 1.0,
-        status: TranscriptionStatus.complete,
-        segments: segments,
-      );
-
+      final segments = isVtt
+          ? parseVttCaptions(content)
+          : parseSrtCaptions(content);
+      state = TranscriptionState(segments: segments, sourceName: sourceName);
       developer.log(
-        'Transcription complete: ${segments.length} segments',
+        'Imported ${segments.length} caption cues${sourceName != null ? ' from $sourceName' : ''}',
         name: 'TranscriptionNotifier',
       );
+    } on FormatException catch (e) {
+      state = state.copyWith(errorMessage: e.message);
     } catch (e) {
-      developer.log(
-        'Transcription failed: $e',
-        name: 'TranscriptionNotifier',
-      );
-      state = state.copyWith(
-        isTranscribing: false,
-        status: TranscriptionStatus.error,
-        errorMessage: 'Transcription failed: $e',
-      );
+      state = state.copyWith(errorMessage: 'Could not import captions: $e');
     }
   }
 
-  /// Add transcribed segments as subtitle clips to the timeline
-  Future<List<String>> addSubtitlesToTimeline(
-    String assetId,
-    String trackId,
-  ) async {
-    final selectedSegments = state.selectedSegments;
-    if (selectedSegments.isEmpty) return [];
-
-    try {
-      if (!_engineReady) {
-        // Return empty list in simulation mode
-        developer.log(
-          'Engine not available — cannot add subtitles to timeline',
-          name: 'TranscriptionNotifier',
-        );
-        return [];
-      }
-
-      final api = EngineService.instance.api;
-      final clipIds = await api.addSubtitlesFromTranscription(
-        assetId: assetId,
+  /// Add every selected cue as a text clip on [trackId] through the
+  /// editor's real text-clip path, at the cue's own start/duration.
+  /// Returns how many clips were actually created; cues whose creation
+  /// fails (engine not ready, engine rejected) are counted out, never
+  /// reported as added.
+  Future<int> addSelectedToTimeline({required String trackId}) async {
+    var added = 0;
+    for (final seg in state.selectedSegments) {
+      if (seg.durationMs <= 0) continue;
+      final clipId = await _createTextClip(
         trackId: trackId,
+        text: seg.text,
+        startMs: seg.startMs,
+        durationMs: seg.durationMs,
       );
-
-      developer.log(
-        'Added ${clipIds.length} subtitle clips to timeline',
-        name: 'TranscriptionNotifier',
-      );
-
-      return clipIds;
-    } catch (e) {
-      developer.log(
-        'Failed to add subtitles to timeline: $e',
-        name: 'TranscriptionNotifier',
-      );
-      state = state.copyWith(errorMessage: 'Failed to add subtitles: $e');
-      return [];
+      if (clipId != null) added++;
     }
+    if (added == 0 && state.selectedCount > 0) {
+      state = state.copyWith(
+        errorMessage:
+            'No captions were added. The editing engine may not be ready.',
+      );
+    }
+    return added;
   }
 
-  /// Export transcription as SRT file
-  Future<bool> exportSrt(String outputPath) async {
-    try {
-      if (!_engineReady) {
-        // Write SRT directly from state in simulation mode
-        final content = state.toSrt();
-        developer.log(
-          'SRT export (simulation): ${state.selectedSegments.length} segments',
-          name: 'TranscriptionNotifier',
+  Future<String?> _createTextClip({
+    required String trackId,
+    required String text,
+    required int startMs,
+    required int durationMs,
+  }) async {
+    final override = _addTextClipOverride;
+    if (override != null) {
+      return override(
+        trackId: trackId,
+        text: text,
+        startMs: startMs,
+        durationMs: durationMs,
+      );
+    }
+    final clip = await _ref.read(editorProvider.notifier).addTextClip(
+          trackId: trackId,
+          text: text,
+          // Same caption styling TextPanel uses for its Subtitle preset.
+          fontFamily: 'Inter',
+          fontSize: 36,
+          colorHex: '#FFFFFF',
+          // Bottom-centre caption position (normalized centre anchor).
+          positionX: 0.5,
+          positionY: 0.85,
+          startMs: startMs,
+          durationMs: durationMs,
         );
-        return content.isNotEmpty;
-      }
-
-      // When engine is available, we could use the Rust export_srt method.
-      // For now, generate from the Dart-side state.
-      final content = state.toSrt();
-      developer.log(
-        'SRT exported: ${state.selectedSegments.length} segments to $outputPath',
-        name: 'TranscriptionNotifier',
-      );
-      return content.isNotEmpty;
-    } catch (e) {
-      developer.log('SRT export failed: $e', name: 'TranscriptionNotifier');
-      state = state.copyWith(errorMessage: 'SRT export failed: $e');
-      return false;
-    }
+    return clip?.id;
   }
 
-  /// Export transcription as VTT file
-  Future<bool> exportVtt(String outputPath) async {
-    try {
-      if (!_engineReady) {
-        final content = state.toVtt();
-        developer.log(
-          'VTT export (simulation): ${state.selectedSegments.length} segments',
-          name: 'TranscriptionNotifier',
-        );
-        return content.isNotEmpty;
-      }
-
-      final content = state.toVtt();
-      developer.log(
-        'VTT exported: ${state.selectedSegments.length} segments to $outputPath',
-        name: 'TranscriptionNotifier',
-      );
-      return content.isNotEmpty;
-    } catch (e) {
-      developer.log('VTT export failed: $e', name: 'TranscriptionNotifier');
-      state = state.copyWith(errorMessage: 'VTT export failed: $e');
-      return false;
-    }
-  }
-
-  /// Toggle selection of a specific segment
   void toggleSegmentSelection(String segmentId) {
     final segments = state.segments.map((s) {
       if (s.id == segmentId) {
@@ -430,21 +381,18 @@ class TranscriptionNotifier extends StateNotifier<TranscriptionState> {
     state = state.copyWith(segments: segments);
   }
 
-  /// Select all segments
   void selectAllSegments() {
     final segments =
         state.segments.map((s) => s.copyWith(selected: true)).toList();
     state = state.copyWith(segments: segments);
   }
 
-  /// Deselect all segments
   void deselectAllSegments() {
     final segments =
         state.segments.map((s) => s.copyWith(selected: false)).toList();
     state = state.copyWith(segments: segments);
   }
 
-  /// Toggle between select all and deselect all
   void toggleSelectAll() {
     if (state.allSelected) {
       deselectAllSegments();
@@ -453,7 +401,6 @@ class TranscriptionNotifier extends StateNotifier<TranscriptionState> {
     }
   }
 
-  /// Update the text of a specific segment (for editing)
   void updateSegmentText(String segmentId, String newText) {
     final segments = state.segments.map((s) {
       if (s.id == segmentId) {
@@ -464,13 +411,16 @@ class TranscriptionNotifier extends StateNotifier<TranscriptionState> {
     state = state.copyWith(segments: segments);
   }
 
-  /// Clear the current transcription
+  void clearErrorMessage() {
+    state = state.copyWith(clearError: true);
+  }
+
   void clearTranscription() {
     state = const TranscriptionState();
   }
 }
 
-/// Provider for the transcription notifier
+/// Provider for the caption-cue notifier.
 final transcriptionProvider =
     StateNotifierProvider<TranscriptionNotifier, TranscriptionState>((ref) {
   return TranscriptionNotifier(ref);

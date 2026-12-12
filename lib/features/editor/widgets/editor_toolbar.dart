@@ -2,7 +2,6 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
-import '../../../core/theme/app_theme.dart';
 import '../../../core/theme/studio_tokens.dart';
 import '../../../data/models/project_model.dart';
 import '../../projects/providers/project_provider.dart';
@@ -153,8 +152,8 @@ class EditorToolbar extends ConsumerWidget {
       bottom: false,
       child: Container(
         decoration: const BoxDecoration(
-          color: AppTheme.surface,
-          border: Border(bottom: BorderSide(color: AppTheme.border)),
+          color: StudioColors.surface,
+          border: Border(bottom: BorderSide(color: StudioColors.hairline)),
         ),
         child: Column(
           children: [
@@ -263,6 +262,7 @@ class EditorToolbar extends ConsumerWidget {
                           style: const TextStyle(
                             fontSize: 14,
                             fontWeight: FontWeight.w600,
+                            color: StudioColors.textPrimary,
                           ),
                         ),
                         if (!short) ...[
@@ -273,7 +273,8 @@ class EditorToolbar extends ConsumerWidget {
                             overflow: TextOverflow.ellipsis,
                             style: const TextStyle(
                               fontSize: 10,
-                              color: AppTheme.textSecondary,
+                              color: StudioColors.textSecondary,
+                              fontFeatures: StudioText.tabular,
                             ),
                           ),
                         ],
@@ -331,7 +332,8 @@ class EditorToolbar extends ConsumerWidget {
                               ),
                               minimumSize: const Size(0, 40),
                               shape: RoundedRectangleBorder(
-                                borderRadius: BorderRadius.circular(12),
+                                borderRadius:
+                                    BorderRadius.circular(StudioRadius.control),
                               ),
                             ),
                           ),
@@ -343,7 +345,8 @@ class EditorToolbar extends ConsumerWidget {
               Container(
                 height: 48,
                 decoration: const BoxDecoration(
-                  border: Border(top: BorderSide(color: AppTheme.border)),
+                  border:
+                      Border(top: BorderSide(color: StudioColors.hairline)),
                 ),
                 child: Row(
                   children: [
@@ -379,7 +382,7 @@ class EditorToolbar extends ConsumerWidget {
                           fontFamily: 'monospace',
                           fontSize: 12,
                           fontFeatures: [FontFeature.tabularFigures()],
-                          color: AppTheme.textSecondary,
+                          color: StudioColors.textSecondary,
                         ),
                       ),
                       const SizedBox(width: 16),
@@ -471,7 +474,8 @@ class _HeaderTimecode extends StatelessWidget {
         padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
         decoration: BoxDecoration(
           color: StudioColors.elevated,
-          borderRadius: BorderRadius.circular(8),
+          border: Border.all(color: StudioColors.hairline, width: 1),
+          borderRadius: BorderRadius.circular(StudioRadius.control),
         ),
         child: Row(
           mainAxisSize: MainAxisSize.min,

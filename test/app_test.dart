@@ -86,6 +86,14 @@ class _FakeProjectRepository implements ProjectRepository {
   Future<void> addMediaAsset(String projectId, MediaAssetModel asset) async {}
 
   @override
+  Future<TemplateProjectInstantiation> instantiateTemplateProject({
+    required String templateId,
+    required Map<String, String> assignments,
+  }) async {
+    throw UnimplementedError('Template instantiation is not faked here');
+  }
+
+  @override
   Future<void> restoreMediaAssetInEngine(MediaAssetModel asset) async {}
 
   @override

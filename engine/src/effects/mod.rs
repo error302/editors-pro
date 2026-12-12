@@ -202,6 +202,8 @@ impl EffectsPipeline {
     /// one based on its type:
     /// - **Filter** effects use `FilterType::apply_to_frame()` with rayon
     /// - **ChromaKey** effects use `chroma_key::apply_chroma_key()` with rayon
+    /// - **LensCorrection** / **NoiseReduction** effects use their module
+    ///   `apply_*` functions (the same path serves preview and export)
     /// - **TextOverlay** and **Transition** effects are handled separately
     ///
     /// Non-filter effects (transitions, text overlays) are handled
@@ -240,6 +242,26 @@ impl EffectsPipeline {
                     // and dispatch it as a compute pass instead of using this CPU path.
                     let config = chroma_key::ChromaKeyConfig::from_parameters(&effect.parameters);
                     chroma_key::apply_chroma_key(frame_data, width, height, &config);
+                }
+                EffectType::LensCorrection => {
+                    let config =
+                        lens_correction::LensCorrectionConfig::from_parameters(&effect.parameters);
+                    lens_correction::apply_lens_correction(frame_data, width, height, &config);
+                }
+                EffectType::NoiseReduction => {
+                    let params =
+                        noise_reduction::NRParams::from_parameters(&effect.parameters);
+                    noise_reduction::apply_noise_reduction(frame_data, width, height, &params);
+                    if let Some(grain_back) = effect.get_parameter("nr_grain_back") {
+                        if grain_back > 0.0 {
+                            noise_reduction::add_grain_back(
+                                frame_data,
+                                width,
+                                height,
+                                grain_back,
+                            );
+                        }
+                    }
                 }
                 _ => {
                     log::debug!("Effect type {:?} not handled in CPU apply loop", effect.effect_type);
@@ -294,6 +316,78 @@ mod tests {
         let enabled = pipeline.enabled_effects();
         assert_eq!(enabled[0].name, "Contrast");
         assert_eq!(enabled[1].name, "Brightness");
+    }
+
+    #[test]
+    fn test_pipeline_apply_lens_vignette_darkens_corners() {
+        let mut effect =
+            lens_correction::create_lens_correction_effect(&lens_correction::LensCorrectionConfig::default());
+        effect.set_parameter("vignette_amount", 1.0).unwrap();
+        effect.set_parameter("vignette_midpoint", 0.0).unwrap();
+        let neutral = lens_correction::create_lens_correction_effect(
+            &lens_correction::LensCorrectionConfig::default(),
+        );
+        let mut frame = vec![200u8; 16 * 16 * 4];
+        let mut neutral_frame = frame.clone();
+        EffectsPipeline::new(vec![neutral]).apply(&mut neutral_frame, 16, 16);
+        EffectsPipeline::new(vec![effect]).apply(&mut frame, 16, 16);
+        assert_eq!(neutral_frame, vec![200u8; 16 * 16 * 4], "neutral lens must be identity");
+        // Corner (0,0) is fully vignetted at midpoint 0 / amount 1;
+        // the center stays at full brightness.
+        assert_eq!(frame[0], 0, "corner must be darkened to black");
+        let center = ((8 * 16 + 8) * 4) as usize;
+        assert_eq!(frame[center], neutral_frame[center], "center must be unchanged");
+    }
+
+    #[test]
+    fn test_pipeline_apply_lens_barrel_distortion_moves_pixels() {
+        let mut effect =
+            lens_correction::create_lens_correction_effect(&lens_correction::LensCorrectionConfig::default());
+        effect.set_parameter("k1", -0.3).unwrap();
+        // A vertical white stripe off-center: barrel correction resamples it.
+        let mut frame = vec![0u8; 20 * 20 * 4];
+        for pixel in frame.chunks_exact_mut(4) { pixel[3] = 255; }
+        for y in 0..20 {
+            frame[(y * 20 + 14) * 4] = 255;
+            frame[(y * 20 + 14) * 4 + 1] = 255;
+            frame[(y * 20 + 14) * 4 + 2] = 255;
+        }
+        let original = frame.clone();
+        EffectsPipeline::new(vec![effect]).apply(&mut frame, 20, 20);
+        assert_ne!(frame, original, "k1 must resample the frame");
+    }
+
+    #[test]
+    fn test_pipeline_apply_noise_reduction_smooths_and_grain_back_restores_texture() {
+        fn deviation(frame: &[u8]) -> f32 {
+            let values: Vec<f32> = frame.chunks_exact(4).map(|p| p[0] as f32).collect();
+            values.iter().map(|v| (v - 128.0).abs()).sum::<f32>() / values.len() as f32
+        }
+        let mut source = vec![255u8; 16 * 16 * 4];
+        let mut state = 7u32;
+        for pixel in source.chunks_exact_mut(4) {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            pixel[..3].fill(108 + ((state >> 24) % 41) as u8);
+        }
+        let before = deviation(&source);
+
+        let mut effect =
+            noise_reduction::create_noise_reduction_effect(&noise_reduction::interactive_defaults());
+        effect.set_parameter("nr_strength", 1.0).unwrap();
+        effect.set_parameter("nr_channel_mode", 0.0).unwrap();
+        let mut denoised = source.clone();
+        EffectsPipeline::new(vec![effect]).apply(&mut denoised, 16, 16);
+        assert!(deviation(&denoised) < before, "strength 1 NR must smooth");
+        assert!(denoised.chunks_exact(4).all(|p| p[0] == p[1] && p[1] == p[2]));
+
+        let mut grain_back_effect =
+            noise_reduction::create_noise_reduction_effect(&noise_reduction::interactive_defaults());
+        grain_back_effect.set_parameter("nr_strength", 1.0).unwrap();
+        grain_back_effect.set_parameter("nr_channel_mode", 0.0).unwrap();
+        grain_back_effect.set_parameter("nr_grain_back", 0.3).unwrap();
+        let mut with_grain = source.clone();
+        EffectsPipeline::new(vec![grain_back_effect]).apply(&mut with_grain, 16, 16);
+        assert_ne!(with_grain, denoised, "grain-back must add texture after NR");
     }
 
     #[test]

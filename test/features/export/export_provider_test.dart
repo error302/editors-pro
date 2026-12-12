@@ -517,8 +517,8 @@ void main() {
   // ─── ExportPreset ────────────────────────────────────────────────────
 
   group('ExportPreset', () {
-    test('all presets list has 5 entries', () {
-      expect(ExportPreset.all.length, equals(5));
+    test('all presets list has 6 entries', () {
+      expect(ExportPreset.all.length, equals(6));
     });
 
     test('720p preset has correct values', () {
@@ -596,12 +596,48 @@ void main() {
       expect(preset.bitrateKbps, equals(6000));
     });
 
+    test('Social Portrait preset has correct values', () {
+      const preset = ExportPreset(
+        name: 'Social Portrait',
+        width: 1080,
+        height: 1350,
+        bitrateKbps: 7000,
+        description: '4:5 — Instagram portrait',
+      );
+
+      expect(preset.name, equals('Social Portrait'));
+      expect(preset.width, equals(1080));
+      expect(preset.height, equals(1350));
+      expect(preset.bitrateKbps, equals(7000));
+      expect(preset.width / preset.height, closeTo(4 / 5, 0.001));
+    });
+
+    test('Social Portrait resolves through the exporter settings', () async {
+      final api = _FakeExportApi();
+      final notifier = ExportNotifier(engineApi: api);
+      addTearDown(notifier.dispose);
+      api.result.complete(const BridgeExportResult(
+        success: true,
+        outputPath: '/tmp/portrait.mp4',
+        fileSizeHuman: '1 MB',
+      ));
+      await notifier.startExport(
+        preset: 'Social Portrait',
+        outputPath: '/tmp/portrait.mp4',
+      );
+      expect(api.settings?.width, equals(1080));
+      expect(api.settings?.height, equals(1350));
+      expect(api.settings?.bitrateKbps, equals(7000));
+    });
+
     test('all presets are const', () {
       // This just verifies the list exists and is accessible.
       for (final preset in ExportPreset.all) {
         expect(preset.name, isNotEmpty);
         expect(preset.width, greaterThan(0));
         expect(preset.height, greaterThan(0));
+        expect(preset.width % 2, equals(0), reason: preset.name);
+        expect(preset.height % 2, equals(0), reason: preset.name);
         expect(preset.bitrateKbps, greaterThan(0));
         expect(preset.description, isNotEmpty);
       }

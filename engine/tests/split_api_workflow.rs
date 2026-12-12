@@ -17,15 +17,18 @@ fn batch_cuts_calculate_fractional_speed_offsets_from_the_original() {
     let track = engine.add_track(TrackType::Video, None).unwrap();
     let asset = engine.import_media(path.to_str().unwrap()).unwrap();
     let clip = engine.add_clip(&track.id, &asset.id, 1000, 2000).unwrap();
+    // Setting a speed curve retimes the clip while preserving its
+    // source range: 2000 ms of source at 0.5× now spans 4000 timeline
+    // ms, so the reviewed batch request must describe THAT clip.
     engine.set_clip_speed_curve(&clip.id, SpeedCurve::constant(0.5)).unwrap();
     let pieces = engine.split_clip_batch(SplitClipBatchRequest {
         project_id: project.id, track_id: track.id, clip_id: clip.id, asset_id: asset.id,
-        start_ms: 1000, duration_ms: 2000, trim_start_ms: 0, trim_end_ms: 0,
+        start_ms: 1000, duration_ms: 4000, trim_start_ms: 0, trim_end_ms: 0,
         speed: 0.5, times_ms: vec![1501, 2002],
     }).unwrap();
     assert_eq!(pieces.iter().map(|clip| clip.trim_start_ms).collect::<Vec<_>>(), vec![0, 250, 501]);
-    assert_eq!(pieces.iter().map(|clip| clip.trim_end_ms).collect::<Vec<_>>(), vec![749, 499, 0]);
-    assert_eq!(engine.get_timeline_duration(), 3000);
+    assert_eq!(pieces.iter().map(|clip| clip.trim_end_ms).collect::<Vec<_>>(), vec![1749, 1499, 0]);
+    assert_eq!(engine.get_timeline_duration(), 5000);
 }
 
 #[test]

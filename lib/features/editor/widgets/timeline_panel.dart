@@ -3,6 +3,7 @@ import 'dart:collection';
 import 'dart:io';
 import 'dart:math' as math;
 
+import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_svg/flutter_svg.dart';
@@ -57,6 +58,43 @@ class _TimelinePanelState extends ConsumerState<TimelinePanel> {
   final Set<String> _pendingSoloTrackIds = <String>{};
   final Set<String> _soloHydratedTrackIds = <String>{};
   double _gestureZoom = 1;
+
+  // Geometry for the eager empty-area scrub recognizer (see
+  // _ScrubPanGestureRecognizer). Its callbacks outlive a single build,
+  // so they read the latest build's values from these fields. The
+  // recognizer factory is created once: replacing it per build would
+  // dispose the recognizer mid-drag whenever a seek rebuilds the panel.
+  double _scrubPixelsPerMs = AppConstants.timelinePixelsPerMs;
+  int _scrubDurationMs = 30000;
+  double _scrubPlayheadContentX = 0;
+  List<Rect> _scrubClipRects = const [];
+
+  bool _scrubRejectsDown(Offset localPosition) {
+    // The playhead grab strip (in the overlay above) owns its drags.
+    if ((localPosition.dx - _scrubPlayheadContentX).abs() <= 16) {
+      return true;
+    }
+    // Clip bodies and trim handles own their drags.
+    for (final rect in _scrubClipRects) {
+      if (rect.contains(localPosition)) return true;
+    }
+    return false;
+  }
+
+  late final Map<Type, GestureRecognizerFactory> _scrubGestures =
+      <Type, GestureRecognizerFactory>{
+    _ScrubPanGestureRecognizer:
+        GestureRecognizerFactoryWithHandlers<_ScrubPanGestureRecognizer>(
+      () => _ScrubPanGestureRecognizer(rejectsDownAt: _scrubRejectsDown),
+      (instance) {
+        instance.onUpdate = (details) => _seekAt(
+              details.localPosition.dx,
+              _scrubPixelsPerMs,
+              _scrubDurationMs,
+            );
+      },
+    ),
+  };
 
   /// Phone timelines auto-fit once per mount/project. At the old default
   /// zoom the viewport showed only ~3 seconds, so the playhead/timeline
@@ -179,8 +217,34 @@ class _TimelinePanelState extends ConsumerState<TimelinePanel> {
         );
       }
     });
-    final duration =
-        editorState.durationMs > 0 ? editorState.durationMs : 30000;
+    // Duration derives from the synced clips' end so ruler length,
+    // seek clamping and the playhead range always match the visible
+    // clips — e.g. after a speed retime ripples them, when the cached
+    // editor duration may still hold the pre-retime end. Falls back to
+    // the engine-reported duration before any clips are loaded.
+    var clipsEndMs = 0;
+    for (final track in tracks) {
+      for (final clip in track.clips) {
+        final clipEnd = clip.startMs + clip.durationMs;
+        if (clipEnd > clipsEndMs) clipsEndMs = clipEnd;
+      }
+    }
+    final duration = clipsEndMs > 0
+        ? clipsEndMs
+        : (editorState.durationMs > 0 ? editorState.durationMs : 30000);
+    _scrubPixelsPerMs = pixelsPerMs;
+    _scrubDurationMs = duration;
+    _scrubPlayheadContentX = editorState.currentTimeMs * pixelsPerMs;
+    _scrubClipRects = [
+      for (var i = 0; i < tracks.length; i++)
+        for (final clip in tracks[i].clips)
+          Rect.fromLTWH(
+            clip.startMs * pixelsPerMs,
+            i * AppTheme.trackHeight + 4,
+            math.max(clip.durationMs * pixelsPerMs, AppTheme.clipMinWidth),
+            AppTheme.trackHeight - 8,
+          ),
+    ];
     if (widget.compact &&
         !_didAutoFitZoom &&
         duration > 0 &&
@@ -256,22 +320,38 @@ class _TimelinePanelState extends ConsumerState<TimelinePanel> {
                                       child: SingleChildScrollView(
                                         controller: _horizontalScrollController,
                                         scrollDirection: Axis.horizontal,
-                                        child: GestureDetector(
+                                        // Track drags scrub and edit
+                                        // clips; this scrollview's own pan
+                                        // recognizer would win the arena
+                                        // over both (it accepts at touch
+                                        // slop while the scale scrub needs
+                                        // twice that, and clip pans
+                                        // tie-break to the ancestor).
+                                        // Programmatic scrolling (playhead
+                                        // follow, scrollbar) still works.
+                                        physics:
+                                            const NeverScrollableScrollPhysics(),
+                                        child: RawGestureDetector(
+                                          behavior: HitTestBehavior.opaque,
+                                          gestures: _scrubGestures,
+                                          child: GestureDetector(
                                           behavior: HitTestBehavior.opaque,
                                           onTapUp: (details) => _seekAt(
                                             details.localPosition.dx,
                                             pixelsPerMs,
                                             duration,
                                           ),
-                                          // Single-pointer drags scrub
-                                          // via the scale recognizer's
-                                          // focal point (a plain pan
-                                          // recognizer loses the arena to
-                                          // it on this detector). Two
-                                          // pointers pinch-zoom. Clip
-                                          // body/trim drags are deeper in
-                                          // the tree and still win on
-                                          // their own targets.
+                                          // Single-pointer drags on empty
+                                          // track areas scrub via the eager
+                                          // _ScrubPanGestureRecognizer
+                                          // wrapper (it rejects drags
+                                          // starting on clips/the playhead
+                                          // strip, whose own pans are
+                                          // deeper); this scale focal-point
+                                          // scrub remains as the fallback
+                                          // for clip-area drags with no
+                                          // clip pan. Two pointers
+                                          // pinch-zoom.
                                           onScaleStart: (_) => _gestureZoom =
                                               ref
                                                   .read(editorProvider)
@@ -349,6 +429,7 @@ class _TimelinePanelState extends ConsumerState<TimelinePanel> {
                                               }).toList(),
                                             ),
                                           ),
+                                        ),
                                         ),
                                       ),
                                     ),
@@ -445,7 +526,7 @@ class _TimelinePanelState extends ConsumerState<TimelinePanel> {
                   void scrub(double x) => _seekAt(
                         x + offset,
                         AppConstants.timelinePixelsPerMs * state.zoomLevel,
-                        state.durationMs,
+                        duration,
                       );
                   return GestureDetector(
                     behavior: HitTestBehavior.opaque,
@@ -669,6 +750,12 @@ class _TimeRulerPainter extends CustomPainter {
       ..strokeWidth = 1;
     final textPainter = TextPainter(textDirection: TextDirection.ltr);
 
+    // Track the last drawn label so duplicated/colliding tick labels
+    // are skipped instead of overprinting (adjacent major labels can
+    // truncate to the same mm:ss text at sub-second intervals, and at
+    // small zooms neighbouring labels would run into each other).
+    String? lastLabelText;
+    double lastLabelEndX = double.negativeInfinity;
     for (var ms = 0; ms <= durationMs; ms += tickInterval) {
       final x = ms * pixelsPerMs;
       final isMajor = ms % (tickInterval * 5) == 0;
@@ -680,8 +767,9 @@ class _TimeRulerPainter extends CustomPainter {
       );
 
       if (isMajor) {
+        final label = Duration(milliseconds: ms).shortFormatted;
         textPainter.text = TextSpan(
-          text: Duration(milliseconds: ms).shortFormatted,
+          text: label,
           style: const TextStyle(
             color: AppTheme.textSecondary,
             fontSize: 10,
@@ -691,7 +779,13 @@ class _TimeRulerPainter extends CustomPainter {
           ),
         );
         textPainter.layout();
-        textPainter.paint(canvas, Offset(x + 4, 3));
+        final labelX = x + 4;
+        final collides = labelX < lastLabelEndX + 4;
+        if (!collides && label != lastLabelText) {
+          textPainter.paint(canvas, Offset(labelX, 3));
+          lastLabelText = label;
+          lastLabelEndX = labelX + textPainter.width;
+        }
       }
     }
 
@@ -714,6 +808,58 @@ class _TimeRulerPainter extends CustomPainter {
       zoomLevel != oldDelegate.zoomLevel ||
       currentTimeMs != oldDelegate.currentTimeMs ||
       tickInterval != oldDelegate.tickInterval;
+}
+
+/// Eager horizontal scrub recognizer for empty timeline areas.
+///
+/// The stock recognizers lose the arena to the scrollviews' pan
+/// recognizers — the scale recognizer needs 36px of focal movement
+/// (2× touch slop) to accept a single-pointer pan, and the vertical
+/// scroll pan accepts at 18px of vertical travel — so slow drags on
+/// empty track rows scrolled the tracks instead of scrubbing whenever
+/// the timeline was scrollable in either axis. This recognizer
+/// accepts after 8px of horizontal travel, rejects pointer-downs
+/// that land on a clip (clip move/trim pans own those) or on the
+/// playhead grab strip (its pan owns that), and bows out when a
+/// second finger lands so pinch-zoom (scale recognizer) owns
+/// two-pointer gestures. Vertical-intent drags never accumulate
+/// horizontal distance, so vertical track scrolling still works.
+class _ScrubPanGestureRecognizer extends HorizontalDragGestureRecognizer {
+  _ScrubPanGestureRecognizer({required this.rejectsDownAt});
+
+  /// Whether a pointer-down at this local (content) position belongs
+  /// to a clip or the playhead strip instead of empty-area scrubbing.
+  final bool Function(Offset localPosition) rejectsDownAt;
+
+  int? _primaryPointer;
+
+  @override
+  void addPointer(PointerDownEvent event) {
+    if (_primaryPointer != null) {
+      // Second finger: pinch-zoom owns this gesture.
+      resolve(GestureDisposition.rejected);
+      return;
+    }
+    if (rejectsDownAt(event.localPosition)) return;
+    _primaryPointer = event.pointer;
+    super.addPointer(event);
+  }
+
+  @override
+  bool hasSufficientGlobalDistanceToAccept(
+    PointerDeviceKind pointerDeviceKind,
+    double? deviceTouchSlop,
+  ) =>
+      globalDistanceMoved.abs() > 8;
+
+  @override
+  void handleEvent(PointerEvent event) {
+    if ((event is PointerUpEvent || event is PointerCancelEvent) &&
+        event.pointer == _primaryPointer) {
+      _primaryPointer = null;
+    }
+    super.handleEvent(event);
+  }
 }
 
 /// A single track row with its clips.

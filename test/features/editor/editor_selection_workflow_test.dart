@@ -26,7 +26,6 @@ void main() {
     editor.setExporting(false);
     editor.setDuration(1000);
     editor.seekTo(250);
-    editor.setPlaybackSpeed(1.5);
     editor.notifyRenderChanged();
     editor.toggleInspector();
     editor.toggleSafeZones();

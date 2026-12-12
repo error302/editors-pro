@@ -73,6 +73,14 @@ const List<EditorToolEntry> kEditorTools = [
     description: 'Position, scale and opacity over time',
     action: 'overlay',
   ),
+  EditorToolEntry(
+    id: 'multicam',
+    label: 'Multicam angles',
+    icon: Icons.videocam_outlined,
+    category: 'Edit',
+    description: 'Switch which video track is visible and audible',
+    tab: LeftPanelTab.multicam,
+  ),
   // Look
   EditorToolEntry(
     id: 'effects',
@@ -171,6 +179,14 @@ const List<EditorToolEntry> kEditorTools = [
     icon: Icons.text_fields,
     category: 'Text & Smart',
     description: 'Titles, captions and styling',
+    tab: LeftPanelTab.text,
+  ),
+  EditorToolEntry(
+    id: 'captions',
+    label: 'Captions (SRT/VTT)',
+    icon: Icons.closed_caption_outlined,
+    category: 'Text & Smart',
+    description: 'Import SRT/VTT, edit cues, add them to the timeline',
     tab: LeftPanelTab.text,
   ),
   EditorToolEntry(
@@ -275,16 +291,31 @@ class _AllToolsSheetState extends State<AllToolsSheetView> {
                 key: const ValueKey('all-tools-search'),
                 controller: _search,
                 autofocus: false,
-                style: const TextStyle(fontSize: 14),
+                style: const TextStyle(
+                    fontSize: 14, color: StudioColors.textPrimary),
                 decoration: InputDecoration(
                   isDense: true,
                   hintText: 'Search tools',
-                  prefixIcon: const Icon(Icons.search, size: 20),
+                  hintStyle:
+                      const TextStyle(color: StudioColors.textTertiary),
+                  prefixIcon: const Icon(Icons.search,
+                      size: 20, color: StudioColors.textSecondary),
                   filled: true,
                   fillColor: StudioColors.elevated,
                   border: OutlineInputBorder(
                     borderRadius: BorderRadius.circular(StudioRadius.control),
-                    borderSide: BorderSide.none,
+                    borderSide:
+                        const BorderSide(color: StudioColors.hairline),
+                  ),
+                  enabledBorder: OutlineInputBorder(
+                    borderRadius: BorderRadius.circular(StudioRadius.control),
+                    borderSide:
+                        const BorderSide(color: StudioColors.hairline),
+                  ),
+                  focusedBorder: OutlineInputBorder(
+                    borderRadius: BorderRadius.circular(StudioRadius.control),
+                    borderSide:
+                        const BorderSide(color: StudioColors.blue, width: 1.5),
                   ),
                   suffixIcon: _query.isEmpty
                       ? null
@@ -340,19 +371,75 @@ class _AllToolsSheetState extends State<AllToolsSheetView> {
                 StudioSpace.x1, StudioSpace.x2),
             child: Text(title.toUpperCase(), style: StudioText.sectionLabel),
           ),
-          for (final tool in tools) _toolTile(tool),
+          for (var i = 0; i < tools.length; i++) _toolTile(tools[i], i),
         ],
       );
 
-  Widget _toolTile(EditorToolEntry tool) => Material(
-        type: MaterialType.transparency,
-        child: ListTile(
-          dense: true,
-          minTileHeight: 48,
-          leading: Icon(tool.icon, size: 21, color: StudioColors.blue),
-          title: Text(tool.label),
-          trailing: const Icon(Icons.chevron_right, size: 18),
-          onTap: () => Navigator.pop(context, tool),
+  /// Catalog tile with the Effects-tile language: elevated rounded face,
+  /// hairline border, icon chip, press scale 0.97, and a 30 ms-staggered
+  /// ease-out entrance capped inside the 160–250 ms entrance budget.
+  Widget _toolTile(EditorToolEntry tool, int staggerIndex) => Padding(
+        padding: const EdgeInsets.only(bottom: StudioSpace.x2),
+        child: TweenAnimationBuilder<double>(
+          tween: Tween(begin: 0, end: 1),
+          duration: Duration(
+              milliseconds: 160 + (staggerIndex > 3 ? 3 : staggerIndex) * 30),
+          curve: Curves.easeOut,
+          builder: (context, t, child) => Opacity(
+            opacity: 0.2 + 0.8 * t,
+            child: Transform.translate(
+              offset: Offset(0, 6 * (1 - t)),
+              child: child,
+            ),
+          ),
+          child: StudioPressable(
+            scale: 0.97,
+            semanticLabel: tool.label,
+            onTap: () => Navigator.pop(context, tool),
+            child: DecoratedBox(
+              decoration: BoxDecoration(
+                color: StudioColors.elevated,
+                borderRadius: BorderRadius.circular(StudioRadius.control),
+                border: Border.all(color: StudioColors.hairline, width: 1),
+              ),
+              child: SizedBox(
+                height: 48,
+                child: Padding(
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: StudioSpace.x3),
+                  child: Row(
+                    children: [
+                      Container(
+                        width: 32,
+                        height: 32,
+                        decoration: BoxDecoration(
+                          color: StudioColors.surface,
+                          borderRadius: BorderRadius.circular(8),
+                        ),
+                        child: Icon(tool.icon,
+                            size: 18, color: StudioColors.blue),
+                      ),
+                      const SizedBox(width: StudioSpace.x3),
+                      Expanded(
+                        child: Text(
+                          tool.label,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                            fontSize: 13.5,
+                            fontWeight: FontWeight.w600,
+                            color: StudioColors.textPrimary,
+                          ),
+                        ),
+                      ),
+                      const Icon(Icons.chevron_right,
+                          size: 18, color: StudioColors.textTertiary),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ),
         ),
       );
 }

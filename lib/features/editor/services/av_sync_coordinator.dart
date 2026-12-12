@@ -182,7 +182,6 @@ class AvSyncCoordinator {
     final editorState = _ref.read(editorProvider);
     final currentMs = editorState.currentTimeMs;
     final durationMs = editorState.durationMs;
-    final masterVolume = editorState.masterVolume;
 
     // Initialize audio player if needed. A failure is not fatal: the sync
     // timer still drives video-only playback from the same clock.
@@ -204,7 +203,10 @@ class AvSyncCoordinator {
 
     if (_audioInitialized) {
       await AudioPlayerService.instance.seekTo(currentMs);
-      await AudioPlayerService.instance.setVolume(masterVolume);
+      // Unity gain: the engine mix already applies the persisted master
+      // fader gain (see mix_audio_at_format), so the player must not
+      // apply it a second time.
+      await AudioPlayerService.instance.setVolume(1.0);
       if (epoch != _audioEpoch) return;
     }
     _audioPositionMs = currentMs;
@@ -340,7 +342,8 @@ class AvSyncCoordinator {
     );
   }
 
-  /// Update the master volume.
+  /// Update the preview player's monitor gain. The master fader itself is
+  /// applied by the engine mix; this only exists for the platform player.
   Future<void> setVolume(double volume) async {
     if (!_audioInitialized) return;
     await AudioPlayerService.instance.setVolume(volume);

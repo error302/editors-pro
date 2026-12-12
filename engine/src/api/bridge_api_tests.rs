@@ -368,3 +368,180 @@ fn api_should_reduce_quality() {
         "should_reduce_quality returned a valid bool"
     );
 }
+
+// ─── Template instantiation ─────────────────────────────────────
+
+fn write_test_png(path: &std::path::Path) {
+    image::RgbaImage::from_pixel(4, 3, image::Rgba([12, 34, 56, 255]))
+        .save(path)
+        .unwrap();
+}
+
+#[test]
+fn instantiate_template_installs_timeline_with_resolvable_assets() {
+    let api = EditorsProEngineApi::new();
+    api.initialize().unwrap();
+
+    let directory = tempfile::tempdir().unwrap();
+    let first = directory.path().join("first.png");
+    let second = directory.path().join("second.png");
+    write_test_png(&first);
+    write_test_png(&second);
+
+    let mut assignments = std::collections::HashMap::new();
+    assignments.insert(
+        "slot-social-intro-video-1".to_string(),
+        first.to_string_lossy().into_owned(),
+    );
+    assignments.insert(
+        "slot-social-intro-video-2".to_string(),
+        second.to_string_lossy().into_owned(),
+    );
+    // Same file as slot 2: must be imported only once.
+    assignments.insert(
+        "slot-social-intro-text-1".to_string(),
+        second.to_string_lossy().into_owned(),
+    );
+
+    let info = api
+        .instantiate_template("tmpl-social-intro".into(), assignments)
+        .unwrap();
+    assert_eq!(info.width, 1080);
+    assert_eq!(info.height, 1920);
+    assert_eq!(
+        info.clip_count, 3,
+        "one clip per assigned slot; the unassigned slot is left as a gap"
+    );
+    assert_eq!(info.asset_count, 2, "distinct assigned files imported once");
+
+    let assert_clips_resolve = |api: &EditorsProEngineApi| {
+        let assets = api.get_media_assets();
+        assert_eq!(assets.len(), 2);
+        let asset_ids: std::collections::HashSet<&str> =
+            assets.iter().map(|asset| asset.id.as_str()).collect();
+
+        let state = api.get_timeline_state().expect("timeline state");
+        let clips: Vec<_> = state
+            .tracks
+            .iter()
+            .flat_map(|track| track.clips.iter())
+            .collect();
+        assert_eq!(clips.len(), 3, "only assigned slots produce clips");
+        for clip in &clips {
+            assert!(
+                asset_ids.contains(clip.asset_id.as_str()),
+                "clip {} references unresolved asset {}",
+                clip.id,
+                clip.asset_id
+            );
+        }
+    };
+    assert_clips_resolve(&api);
+
+    // The instantiated project (timeline + assets) survives the .epp
+    // save/load round-trip used by normal project reopen.
+    let epp_path = directory.path().join("template-project.epp");
+    api.save_project(epp_path.to_string_lossy().into_owned())
+        .unwrap();
+    api.load_project(epp_path.to_string_lossy().into_owned())
+        .unwrap();
+    assert_clips_resolve(&api);
+}
+
+#[test]
+fn instantiate_template_failure_restores_previous_project() {
+    let api = EditorsProEngineApi::new();
+    api.initialize().unwrap();
+    api.create_project("Keep me".into(), None).unwrap();
+
+    let directory = tempfile::tempdir().unwrap();
+    let missing = directory.path().join("missing.mp4");
+    let mut assignments = std::collections::HashMap::new();
+    assignments.insert(
+        "slot-social-intro-video-1".to_string(),
+        missing.to_string_lossy().into_owned(),
+    );
+
+    let error = api
+        .instantiate_template("tmpl-social-intro".into(), assignments)
+        .unwrap_err();
+    assert!(
+        error.contains("slot-social-intro-video-1"),
+        "error names the failing slot: {error}"
+    );
+
+    let info = api.get_project_info().expect("previous project");
+    assert_eq!(info.name, "Keep me");
+}
+
+#[test]
+fn instantiate_template_rejects_empty_unknown_and_unmatched_assignments() {
+    let api = EditorsProEngineApi::new();
+
+    let error = api
+        .instantiate_template("tmpl-social-intro".into(), Default::default())
+        .unwrap_err();
+    assert!(error.contains("Assign at least one"), "{error}");
+
+    let mut unknown_template = std::collections::HashMap::new();
+    unknown_template.insert("slot-1".to_string(), "/tmp/clip.mp4".to_string());
+    let error = api
+        .instantiate_template("tmpl-does-not-exist".into(), unknown_template)
+        .unwrap_err();
+    assert!(error.contains("not found"), "{error}");
+
+    let mut unmatched = std::collections::HashMap::new();
+    unmatched.insert("slot-nope".to_string(), "/tmp/clip.mp4".to_string());
+    let error = api
+        .instantiate_template("tmpl-social-intro".into(), unmatched)
+        .unwrap_err();
+    assert!(error.contains("None of the assigned"), "{error}");
+}
+
+#[cfg(feature = "ffmpeg")]
+#[test]
+fn instantiate_template_imports_real_video_assignments() {
+    let api = EditorsProEngineApi::new();
+    api.initialize().unwrap();
+
+    let directory = tempfile::tempdir().unwrap();
+    let clip_path = directory.path().join("clip.mp4");
+    std::fs::write(
+        &clip_path,
+        include_bytes!("../../../test/fixtures/high_frame_rate/all_keyframes_120fps.mp4"),
+    )
+    .unwrap();
+
+    let mut assignments = std::collections::HashMap::new();
+    assignments.insert(
+        "slot-social-intro-video-1".to_string(),
+        clip_path.to_string_lossy().into_owned(),
+    );
+    assignments.insert(
+        "slot-social-intro-video-2".to_string(),
+        clip_path.to_string_lossy().into_owned(),
+    );
+
+    let info = api
+        .instantiate_template("tmpl-social-intro".into(), assignments)
+        .unwrap();
+    assert_eq!(info.asset_count, 1, "same file in two slots imported once");
+
+    let assets = api.get_media_assets();
+    assert_eq!(assets.len(), 1);
+    assert!(
+        assets[0].duration_ms.is_some_and(|duration| duration > 0),
+        "video import probes duration"
+    );
+
+    let state = api.get_timeline_state().expect("timeline state");
+    let clips: Vec<_> = state
+        .tracks
+        .iter()
+        .flat_map(|track| track.clips.iter())
+        .collect();
+    assert_eq!(clips.len(), 2, "both assigned slots produce clips");
+    for clip in clips {
+        assert_eq!(clip.asset_id, assets[0].id);
+    }
+}

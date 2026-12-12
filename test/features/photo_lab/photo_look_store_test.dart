@@ -50,11 +50,21 @@ void main() {
         [saved.last.id, imported.id]);
   });
 
-  test('looks carry curves and HSL, replacing the whole color grade', () async {
+  test('looks carry curves, HSL and tone, replacing the whole color grade',
+      () async {
     SharedPreferences.setMockInitialValues({});
     final store = PhotoLookStore(await SharedPreferences.getInstance());
     const graded = PhotoRecipe(
       exposure: 0.2,
+      highlights: 0.6,
+      shadows: -0.4,
+      whites: 0.25,
+      blacks: -0.3,
+      vibrance: 0.7,
+      clarity: 0.3,
+      texture: -0.2,
+      vignette: 0.45,
+      grain: 0.25,
       curves: PhotoCurves(master: [
         PhotoCurvePoint(0, 0),
         PhotoCurvePoint(0.5, 0.25),
@@ -64,16 +74,30 @@ void main() {
     );
     final saved = await store.save('Graded', graded);
     final portable = jsonDecode(store.exportPreset(saved));
-    expect(portable.keys, containsAll(<String>['curves', 'hsl']));
+    expect(portable.keys, containsAll(<String>['curves', 'hsl', 'tone']));
+    expect(portable['tone'], {
+      'highlights': 0.6,
+      'shadows': -0.4,
+      'whites': 0.25,
+      'blacks': -0.3,
+      'vibrance': 0.7,
+      'clarity': 0.3,
+      'texture': -0.2,
+      'vignette': 0.45,
+      'grain': 0.25,
+    });
 
     final imported = await store.importPreset(store.exportPreset(saved));
     expect(imported.curves?.master, graded.curves.master);
     expect(imported.hsl?.hue, graded.hsl.hue);
+    expect(imported.tone, PhotoToneControls.capture(graded));
 
-    // Applying replaces curves/HSL but leaves geometry and masks alone.
+    // Applying replaces curves/HSL/tone but leaves geometry/masks alone.
     const target = PhotoRecipe(
       crop: PhotoCrop(width: 0.8),
       quarterTurns: 2,
+      highlights: -0.9,
+      grain: 0.9,
       curves: PhotoCurves(green: [
         PhotoCurvePoint(0, 0.2),
         PhotoCurvePoint(1, 0.8),
@@ -84,14 +108,17 @@ void main() {
     final applied = imported.applyTo(target);
     expect(applied.curves.master, graded.curves.master);
     expect(applied.hsl.hue, graded.hsl.hue);
+    expect(
+        PhotoToneControls.capture(applied), PhotoToneControls.capture(graded));
     expect(applied.crop, same(target.crop));
     expect(applied.quarterTurns, target.quarterTurns);
     expect(applied.masks, same(target.masks));
 
-    // A built-in look resets curves/HSL to neutral.
+    // A built-in look resets curves/HSL/tone to neutral.
     final reset = PhotoLook.builtIn.first.applyTo(graded);
     expect(reset.curves.isIdentity, isTrue);
     expect(reset.hsl.isNeutral, isTrue);
+    expect(PhotoToneControls.capture(reset).isNeutral, isTrue);
   });
 
   test('rejects malformed and unsupported recipes without altering storage',
@@ -109,6 +136,18 @@ void main() {
         'changes': [
           {'control': 'warmth', 'value': 2}
         ]
+      },
+      {
+        ...valid,
+        'tone': {'highlights': 2}
+      },
+      {
+        ...valid,
+        'tone': {'grain': -1}
+      },
+      {
+        ...valid,
+        'tone': {'bogus': 1}
       },
     ]) {
       await expectLater(

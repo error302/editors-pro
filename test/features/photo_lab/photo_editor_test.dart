@@ -204,6 +204,172 @@ void main() {
       await tester.pumpWidget(const SizedBox.shrink());
     });
   }
+
+  group('centeredCropForAspectRatio', () {
+    const ratios = {
+      '1:1': 1.0,
+      '4:5': 0.8,
+      '5:4': 1.25,
+      '3:2': 1.5,
+      '2:3': 2 / 3,
+      '4:3': 4 / 3,
+      '3:4': 0.75,
+      '16:9': 16 / 9,
+      '9:16': 9 / 16,
+    };
+    const sources = [(1200, 1600), (1600, 1200), (1000, 1000), (4000, 3000)];
+
+    test('displayed ratio matches the chip for every source, ratio and turn',
+        () {
+      for (final (sourceWidth, sourceHeight) in sources) {
+        for (final entry in ratios.entries) {
+          final label = entry.key;
+          final ratio = entry.value;
+          for (var turns = 0; turns < 4; turns++) {
+            final crop = centeredCropForAspectRatio(
+              sourceWidth: sourceWidth,
+              sourceHeight: sourceHeight,
+              ratio: ratio,
+              quarterTurns: turns,
+            );
+            final reason =
+                '$label on ${sourceWidth}x$sourceHeight at $turns turns';
+            expect(crop.isValid, isTrue, reason: reason);
+            // Stored in original orientation: odd turns store the
+            // reciprocal, which rotates back to the tapped ratio.
+            final stored =
+                (sourceWidth * crop.width) / (sourceHeight * crop.height);
+            final displayed = turns.isOdd ? 1 / stored : stored;
+            expect(displayed, closeTo(ratio, 1e-9), reason: reason);
+            expect(crop.left, closeTo((1 - crop.width) / 2, 1e-12),
+                reason: reason);
+            expect(crop.top, closeTo((1 - crop.height) / 2, 1e-12),
+                reason: reason);
+            final spanning =
+                crop.width > crop.height ? crop.width : crop.height;
+            expect(spanning, closeTo(1.0, 1e-12), reason: reason);
+          }
+        }
+      }
+    });
+
+    test('ratio survives clamping when the chip exceeds the source', () {
+      // Portrait source, landscape chip: width formula is 2.37, clamps to
+      // the full source width and height derives from the ratio.
+      final wide = centeredCropForAspectRatio(
+        sourceWidth: 1200,
+        sourceHeight: 1600,
+        ratio: 16 / 9,
+      );
+      expect(wide.width, 1.0);
+      expect(wide.height, closeTo(0.421875, 1e-12));
+      expect((1200 * wide.width) / (1600 * wide.height), closeTo(16 / 9, 1e-9));
+
+      // Landscape source, portrait chip: the reciprocal clamp.
+      final tall = centeredCropForAspectRatio(
+        sourceWidth: 1600,
+        sourceHeight: 1200,
+        ratio: 9 / 16,
+      );
+      expect(tall.height, 1.0);
+      expect(tall.width, closeTo(0.421875, 1e-12));
+      expect((1600 * tall.width) / (1200 * tall.height), closeTo(9 / 16, 1e-9));
+    });
+
+    test('3:2 on the 1200x1600 fake project is a 1200x800 pixel crop', () {
+      final crop = centeredCropForAspectRatio(
+        sourceWidth: 1200,
+        sourceHeight: 1600,
+        ratio: 3 / 2,
+      );
+      expect(crop.width, 1.0);
+      expect(crop.height, closeTo(0.5, 1e-12));
+      expect(crop.left, 0.0);
+      expect(crop.top, closeTo(0.25, 1e-12));
+    });
+
+    test('rejects invalid inputs', () {
+      expect(
+        () => centeredCropForAspectRatio(
+            sourceWidth: 0, sourceHeight: 100, ratio: 1.5),
+        throwsArgumentError,
+      );
+      for (final ratio in [0.0, -1.5, double.nan, double.infinity]) {
+        expect(
+          () => centeredCropForAspectRatio(
+              sourceWidth: 100, sourceHeight: 100, ratio: ratio),
+          throwsArgumentError,
+        );
+      }
+    });
+  });
+
+  testWidgets('PhotoLab 3:2 crop chip yields a 3:2 pixel crop', (tester) async {
+    tester.view.physicalSize = const Size(720, 360);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    final repository = _Projects(); // 1200x1600 portrait fake project.
+    final renderer = _Render();
+    SharedPreferences.setMockInitialValues({});
+    final prefs = await SharedPreferences.getInstance();
+    await tester.pumpWidget(ProviderScope(
+      overrides: [
+        sharedPreferencesProvider.overrideWithValue(prefs),
+        photoProjectsProvider.overrideWithValue(repository),
+        photoRendererProvider.overrideWithValue(renderer),
+        photoLookStoreProvider.overrideWithValue(PhotoLookStore(prefs)),
+      ],
+      child: const MaterialApp(home: PhotoEditorScreen(id: 'test')),
+    ));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 150));
+    await tester.pumpAndSettle();
+
+    double pixelRatio(PhotoRecipe recipe) =>
+        (1200 * recipe.crop.width) / (1600 * recipe.crop.height);
+
+    await tester.tap(find.text('Crop').hitTestable());
+    await tester.pumpAndSettle();
+    final chip = find.text('3:2');
+    await tester.scrollUntilVisible(
+      chip,
+      40,
+      scrollable: find.byType(Scrollable).first,
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(chip.hitTestable());
+    await tester.pump(const Duration(milliseconds: 150));
+    await tester.pumpAndSettle();
+
+    final unrotated = renderer.previewedRecipe!;
+    expect(pixelRatio(unrotated), closeTo(1.5, 0.001));
+    expect(unrotated.crop.left, closeTo((1 - unrotated.crop.width) / 2, 1e-9));
+    expect(unrotated.crop.top, closeTo((1 - unrotated.crop.height) / 2, 1e-9));
+    expect(unrotated.crop.isValid, isTrue);
+
+    // The crop is stored in original orientation and rotated afterwards,
+    // so after a 90-degree turn the same chip stores a 2:3 pixel crop
+    // that displays and exports as 3:2.
+    await tester.tap(find.byTooltip('Rotate 90° clockwise'));
+    await tester.pumpAndSettle();
+    await tester.scrollUntilVisible(
+      chip,
+      40,
+      scrollable: find.byType(Scrollable).first,
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(chip.hitTestable());
+    await tester.pump(const Duration(milliseconds: 150));
+    await tester.pumpAndSettle();
+
+    final rotated = renderer.previewedRecipe!;
+    expect(rotated.quarterTurns, 1);
+    expect(pixelRatio(rotated), closeTo(2 / 3, 0.001));
+    expect(1 / pixelRatio(rotated), closeTo(1.5, 0.001));
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
 }
 
 class _Projects extends PhotoProjectRepository {

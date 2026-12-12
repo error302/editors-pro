@@ -4,8 +4,15 @@ import '../../../core/theme/app_theme.dart';
 
 /// Phase F: Video Stabilization panel.
 ///
-/// Exposes the new engine/src/effects/stabilization.rs module's 2D
-/// deshake. Smoothing 30–60% and crop 8–12% are the pro defaults.
+/// NOT WIRED (restored for reference): `EffectsPipeline::apply` is a
+/// stateless single-frame pass, but stabilization needs motion estimation
+/// over the whole clip (`stabilization::estimate_motion` per frame pair,
+/// smoothed, then per-frame correction + crop). Surfacing this panel
+/// needs a clip-level pre-analysis stage in the engine (cache the motion
+/// track keyed by source range/speed/params, apply it in
+/// `prepare_video_layer`) — writing per-frame transform keyframes would
+/// clobber user animation and explode the undo stack. Do not surface
+/// until that stage exists.
 ///
 /// The amateur move is to crank smoothing to 100% and get jelly artifacts.
 /// The pro move is to smooth just enough, crop to hide edges, and upgrade

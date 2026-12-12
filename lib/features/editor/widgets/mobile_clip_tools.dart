@@ -68,7 +68,11 @@ class MobileClipTools extends ConsumerWidget {
 
     return Material(
       color: StudioColors.surface,
-      child: Column(
+      child: DecoratedBox(
+        decoration: const BoxDecoration(
+          border: Border(top: BorderSide(color: StudioColors.hairline)),
+        ),
+        child: Column(
         mainAxisSize: MainAxisSize.min,
         children: [
           if (!compact)
@@ -152,8 +156,12 @@ class MobileClipTools extends ConsumerWidget {
           Padding(
             padding: const EdgeInsets.fromLTRB(6, 4, 6, 6),
             // Scrollable fixed-width items: actions never squeeze below
-            // a comfortable touch target; overflow scrolls sideways.
-            child: SingleChildScrollView(
+            // a comfortable touch target; overflow scrolls sideways. The
+            // trailing gradient fade advertises the overflow without
+            // covering the header row or intercepting taps.
+            child: Stack(
+              children: [
+                SingleChildScrollView(
               scrollDirection: Axis.horizontal,
               child: Row(
                 mainAxisSize: MainAxisSize.min,
@@ -203,10 +211,33 @@ class MobileClipTools extends ConsumerWidget {
                   ),
                   const SizedBox(width: 6),
                 ],
-              ),
+                ),
+                ),
+                Positioned(
+                  right: 0,
+                  top: 0,
+                  bottom: 0,
+                  width: 28,
+                  child: IgnorePointer(
+                    child: DecoratedBox(
+                      decoration: BoxDecoration(
+                        gradient: LinearGradient(
+                          begin: Alignment.centerLeft,
+                          end: Alignment.centerRight,
+                          colors: [
+                            StudioColors.surface.withValues(alpha: 0),
+                            StudioColors.surface,
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ],
             ),
           ),
         ],
+        ),
       ),
     );
   }
@@ -256,10 +287,14 @@ class MobileClipTools extends ConsumerWidget {
           style: TextStyle(
             fontSize: 10,
             height: 1.1,
-            fontWeight: FontWeight.w600,
+            fontWeight: highlighted && isAvailable
+                ? FontWeight.w700
+                : FontWeight.w600,
             color: destructive || !isAvailable
                 ? color
-                : StudioColors.textSecondary,
+                : highlighted
+                    ? StudioColors.blue
+                    : StudioColors.textSecondary,
           ),
         ),
       ],
@@ -281,6 +316,7 @@ class MobileClipTools extends ConsumerWidget {
             child: face,
           )
         : StudioPressable(
+            scale: 0.97,
             semanticLabel: tooltip ?? label,
             onTap: onTap,
             child: Tooltip(message: tooltip ?? label, child: face),
@@ -578,17 +614,22 @@ class MobileEditAction extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final enabled = onPressed != null;
     return Tooltip(
       message: tooltip ?? label,
-      child: TextButton(
-        onPressed: onPressed,
-        style: TextButton.styleFrom(
-          foregroundColor:
-              primary ? StudioColors.blue : StudioColors.textPrimary,
-          padding: EdgeInsets.zero,
-          shape: const RoundedRectangleBorder(),
+      child: StudioPressable(
+        scale: 0.97,
+        semanticLabel: tooltip ?? label,
+        enabled: enabled,
+        onTap: onPressed,
+        child: SizedBox.expand(
+          child: MobileEditActionLabel(
+            icon: icon,
+            label: label,
+            primary: primary,
+            enabled: enabled,
+          ),
         ),
-        child: MobileEditActionLabel(icon: icon, label: label),
       ),
     );
   }
@@ -598,24 +639,59 @@ class MobileEditActionLabel extends StatelessWidget {
   const MobileEditActionLabel({
     required this.icon,
     required this.label,
+    this.primary = false,
+    this.enabled = true,
     super.key,
   });
 
   final IconData icon;
   final String label;
 
+  /// Selected/primary slot: blue icon chip, blue label.
+  final bool primary;
+  final bool enabled;
+
   @override
-  Widget build(BuildContext context) => Column(
-        mainAxisAlignment: MainAxisAlignment.center,
-        children: [
-          Icon(icon, size: 20),
-          const SizedBox(height: 4),
-          Text(
-            label,
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w600),
+  Widget build(BuildContext context) {
+    final iconColor = !enabled
+        ? StudioColors.textTertiary
+        : primary
+            ? StudioColors.blue
+            : StudioColors.textPrimary;
+    final labelColor = !enabled
+        ? StudioColors.textTertiary
+        : primary
+            ? StudioColors.blue
+            : StudioColors.textSecondary;
+    return Column(
+      mainAxisAlignment: MainAxisAlignment.center,
+      children: [
+        AnimatedContainer(
+          duration: StudioMotion.fast,
+          curve: StudioMotion.snappy,
+          width: 34,
+          height: 26,
+          decoration: BoxDecoration(
+            color: primary && enabled
+                ? StudioColors.blueSoft
+                : Colors.transparent,
+            borderRadius: BorderRadius.circular(9),
           ),
-        ],
-      );
+          child: Icon(icon, size: 20, color: iconColor),
+        ),
+        const SizedBox(height: 2),
+        Text(
+          label,
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+          style: TextStyle(
+            fontSize: 11,
+            height: 1.1,
+            fontWeight: primary && enabled ? FontWeight.w700 : FontWeight.w600,
+            color: labelColor,
+          ),
+        ),
+      ],
+    );
+  }
 }

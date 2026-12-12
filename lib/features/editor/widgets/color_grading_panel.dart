@@ -11,10 +11,14 @@ import '../../../core/theme/app_theme.dart';
 /// - Master slider for overall brightness per wheel
 /// - Non-AI: pure CSS/canvas-based color math, no model inference
 ///
-/// The wheel values map to a simple RGB offset/multiplier that's
-/// applied as an effect via the existing `effects/color_space.rs`
-/// infrastructure. Future enhancement: route through a proper LUT
-/// pipeline when LUT support is added.
+/// NOT WIRED (restored for reference): no engine effect consumes
+/// lift/gamma/gain parameters today — `effects/preset.rs` stores
+/// `lift_r`/`gamma_r`/`gain_r` values but nothing applies them, and
+/// `effects/color_space.rs` handles transfer functions, not LGG wheels.
+/// Per-clip grading is currently covered by the Temperature/Hue/
+/// Saturation/Brightness/Contrast filters and looks. Surfacing this
+/// panel needs an engine lift/gamma/gain apply function plus a catalog
+/// effect type for it; do not wire the wheels to anything else.
 class ColorGradingPanel extends StatefulWidget {
   const ColorGradingPanel({
     required this.onChanged,

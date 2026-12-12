@@ -1,5 +1,5 @@
 use editors_pro_engine::api::EditorsProEngine;
-use editors_pro_engine::effects::{Effect, EffectsPipeline};
+use editors_pro_engine::effects::{Effect, EffectParameter, EffectsPipeline};
 use editors_pro_engine::effects::filters::{FilterPreset, FilterType};
 use editors_pro_engine::project::ProjectSettings;
 use editors_pro_engine::timeline::track::TrackType;
@@ -14,7 +14,7 @@ fn patches() -> Vec<u8> {
 fn every_native_look_changes_pixels_and_zero_or_bypass_is_exact_identity() {
     let original = patches();
     let recipes = FilterPreset::built_in_presets();
-    assert_eq!(recipes.len(), 8);
+    assert_eq!(recipes.len(), 28);
     for recipe in recipes {
         let mut full = original.clone();
         EffectsPipeline::new(recipe.to_effects()).apply(&mut full, 2, 2);
@@ -27,13 +27,23 @@ fn every_native_look_changes_pixels_and_zero_or_bypass_is_exact_identity() {
         for (before, after) in original.chunks_exact(4).zip(full.chunks_exact(4)) {
             assert_eq!(before[3], after[3], "Look must preserve alpha");
         }
+        // Intensity scales each recipe override from its neutral value;
+        // parameters the recipe does not override keep their defaults.
         let half = recipe.to_effects_with_intensity(0.5, true).unwrap();
-        for (full_effect, half_effect) in recipe.to_effects().iter().zip(&half) {
-            for (target, actual) in full_effect.parameters.iter().zip(&half_effect.parameters) {
-                if target.name.starts_with("__look_") || target.name == "vignette_radius" { continue; }
-                let neutral = if target.name == "saturation" { 1.0 } else { 0.0 };
-                assert!((actual.value - (neutral + target.value) / 2.0).abs() < 1e-6);
-            }
+        let full = recipe.to_effects();
+        fn find_param<'a>(effects: &'a [Effect], name: &str, preset_id: &str) -> &'a EffectParameter {
+            effects.iter()
+                .flat_map(|effect| effect.parameters.iter())
+                .find(|parameter| parameter.name == name)
+                .unwrap_or_else(|| panic!("preset {preset_id} has no parameter {name}"))
+        }
+        for (name, _) in &recipe.parameter_overrides {
+            if name == "vignette_radius" { continue; }
+            let target = find_param(&full, name, &recipe.id);
+            let actual = find_param(&half, name, &recipe.id);
+            let neutral = if name == "saturation" { 1.0 } else { 0.0 };
+            assert!((actual.value - (neutral + target.value) / 2.0).abs() < 1e-6,
+                "preset {} parameter {name}: half {} != neutral-scaled {}", recipe.id, actual.value, target.value);
         }
     }
 }

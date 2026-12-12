@@ -159,6 +159,117 @@ class ProjectNotifier extends StateNotifier<ProjectState> {
     }
   }
 
+  /// Create a project from a template — instantiates in the engine, then
+  /// registers it exactly like a normal new project (DB asset rows, durable
+  /// .epp save, current/recent state, timeline sync from the engine) so the
+  /// editor opens it and it appears in the library. Mirrors [_createProject]
+  /// including save-the-previous-project and rollback on failure.
+  Future<ProjectModel?> createProjectFromTemplate({
+    required String templateId,
+    required Map<String, String> assignments,
+  }) =>
+      _serialize(
+        () => _createProjectFromTemplate(
+          templateId: templateId,
+          assignments: assignments,
+        ),
+      );
+
+  Future<ProjectModel?> _createProjectFromTemplate({
+    required String templateId,
+    required Map<String, String> assignments,
+  }) async {
+    state = state.copyWith(isLoading: true, clearError: true);
+    var previous = state.currentProject;
+    var engineChanged = false;
+    String? newProjectId;
+    try {
+      if (previous != null && !await _saveCurrentProject()) {
+        throw StateError('Save the current project before creating another.');
+      }
+      previous = state.currentProject;
+      engineChanged = true;
+      final instantiation = await _repo.instantiateTemplateProject(
+        templateId: templateId,
+        assignments: assignments,
+      );
+      final info = instantiation.projectInfo;
+      newProjectId = info.id;
+      // Never adopt an empty template project: the engine only returns
+      // success when assigned media imported, and we re-check here because
+      // the Dart ProjectInfo DTO carries no clip count.
+      if (instantiation.assets.isEmpty) {
+        throw StateError(
+          'Template creation imported no media. Assign a file and try again.',
+        );
+      }
+      final now = DateTime.now().millisecondsSinceEpoch;
+      final project = ProjectModel(
+        id: info.id,
+        name: info.name,
+        createdAt: now,
+        updatedAt: now,
+        width: info.width,
+        height: info.height,
+        fps: info.fps,
+        durationMs: info.durationMs,
+        mediaAssets: instantiation.assets,
+      );
+
+      // Persist asset rows, then the durable .epp + project metadata row —
+      // the same order/primitives as normal creation (`createProject` ->
+      // `saveProjectToEngine`), so reopening restores timeline and assets.
+      for (final asset in instantiation.assets) {
+        await _repo.addMediaAsset(project.id, asset);
+      }
+      await _repo.saveProjectToEngine(project);
+      final saved = await _repo.getProject(project.id);
+      final refreshed = saved == null || saved.mediaAssets.isNotEmpty
+          ? (saved ?? project)
+          : saved.copyWith(mediaAssets: project.mediaAssets);
+
+      state = state.copyWith(
+        currentProject: refreshed,
+        recentProjects: [
+          refreshed,
+          ...state.recentProjects.where((item) => item.id != refreshed.id),
+        ],
+        isLoading: false,
+        clearError: true,
+      );
+      await syncFromEngine();
+      return state.currentProject;
+    } catch (e) {
+      // Remove any partially registered new project so a failed attempt
+      // never appears in the library as an empty project.
+      if (newProjectId != null) {
+        try {
+          await _repo.deleteProject(newProjectId);
+        } catch (_) {
+          // Best effort: the rollback below restores the previous project.
+        }
+      }
+      if (engineChanged && previous != null) {
+        try {
+          await _repo.activateProjectInEngine(previous);
+          state = state.copyWith(currentProject: previous);
+          await syncFromEngine();
+        } catch (_) {
+          state = state.copyWith(clearCurrentProject: true);
+        }
+      } else if (newProjectId != null &&
+          state.currentProject?.id == newProjectId) {
+        state = state.copyWith(clearCurrentProject: true);
+      }
+      developer.log(
+        'createProjectFromTemplate failed: $e',
+        name: 'ProjectNotifier',
+      );
+      state = state.copyWith(isLoading: false, error: e.toString());
+      return null;
+    }
+  }
+
   /// Open an existing project — loads from DB and restores in engine.
   Future<bool> openProject(ProjectModel project) =>
       _serialize(() => _openProject(project));
@@ -676,9 +787,20 @@ class ProjectNotifier extends StateNotifier<ProjectState> {
             }).toList(),
           );
         }).toList();
+        // Derive the duration from the synced clips' end (the engine
+        // recomputes the same value on retime/ripple) so a stale stored
+        // engine duration can never disagree with the visible clips.
+        var clipsEndMs = 0;
+        for (final track in tracks) {
+          for (final clip in track.clips) {
+            final end = clip.startMs + clip.durationMs;
+            if (end > clipsEndMs) clipsEndMs = end;
+          }
+        }
         state = state.copyWith(
           currentProject: state.currentProject!.copyWith(
-            durationMs: timelineState.durationMs,
+            durationMs:
+                clipsEndMs > 0 ? clipsEndMs : timelineState.durationMs,
             tracks: tracks,
             updatedAt: DateTime.now().millisecondsSinceEpoch,
           ),

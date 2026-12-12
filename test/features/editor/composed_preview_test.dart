@@ -6,7 +6,6 @@ import 'dart:typed_data';
 import 'package:editors_pro/data/models/project_model.dart';
 import 'package:editors_pro/features/editor/providers/editor_provider.dart';
 import 'package:editors_pro/features/editor/widgets/preview_viewport.dart';
-import 'package:editors_pro/features/editor/widgets/video_clip_preview.dart';
 import 'package:editors_pro/features/projects/providers/project_provider.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
@@ -200,9 +199,6 @@ void main() {
           })))));
       await tester.pumpAndSettle();
       expect(nativeRequests, 1, reason: 'the engine supplied a composed frame');
-      expect(find.byType(VideoClipPreview), findsNothing,
-          reason:
-              'the Android source player cannot show native effects and text');
       final image = tester.widget<Image>(find.descendant(
         of: find.byType(PreviewViewport),
         matching: find.byType(Image),

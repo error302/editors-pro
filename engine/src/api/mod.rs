@@ -1371,6 +1371,12 @@ impl EditorsProEngine {
             // Special handling for Chroma Key effect
             let config = crate::effects::chroma_key::ChromaKeyConfig::default();
             crate::effects::chroma_key::create_chroma_key_effect(&config)
+        } else if filter_type_name.eq_ignore_ascii_case("Lens Correction") {
+            let config = crate::effects::lens_correction::LensCorrectionConfig::default();
+            crate::effects::lens_correction::create_lens_correction_effect(&config)
+        } else if filter_type_name.eq_ignore_ascii_case("Noise Reduction") {
+            let params = crate::effects::noise_reduction::interactive_defaults();
+            crate::effects::noise_reduction::create_noise_reduction_effect(&params)
         } else {
             // Standard filter types
             let filter_type = crate::effects::filters::FilterType::all_filters()
@@ -1582,6 +1588,57 @@ impl EditorsProEngine {
             description: "Remove a background color and keep the subject."
                 .to_string(),
             parameters: chroma_key_effect
+                .parameters
+                .iter()
+                .map(|p| EffectParameterInfo {
+                    name: p.name.clone(),
+                    display_name: p.display_name.clone(),
+                    value: p.value,
+                    min_value: p.min_value,
+                    max_value: p.max_value,
+                    default_value: p.default_value,
+                    step: p.step,
+                })
+                .collect(),
+        });
+
+        // Lens correction and noise reduction are dedicated effect types
+        // (not FilterType variants); like Chroma Key above, they join the
+        // catalog synthetically so the Effects library can add them.
+        let lens_effect = crate::effects::lens_correction::create_lens_correction_effect(
+            &crate::effects::lens_correction::LensCorrectionConfig::default(),
+        );
+        catalog.push(FilterTypeInfo {
+            name: "Lens Correction".to_string(),
+            icon: "lens_correction".to_string(),
+            category: "Optics".to_string(),
+            description: "Fix barrel/pincushion distortion, chromatic aberration and vignetting."
+                .to_string(),
+            parameters: lens_effect
+                .parameters
+                .iter()
+                .map(|p| EffectParameterInfo {
+                    name: p.name.clone(),
+                    display_name: p.display_name.clone(),
+                    value: p.value,
+                    min_value: p.min_value,
+                    max_value: p.max_value,
+                    default_value: p.default_value,
+                    step: p.step,
+                })
+                .collect(),
+        });
+
+        let noise_effect = crate::effects::noise_reduction::create_noise_reduction_effect(
+            &crate::effects::noise_reduction::interactive_defaults(),
+        );
+        catalog.push(FilterTypeInfo {
+            name: "Noise Reduction".to_string(),
+            icon: "noise_reduction".to_string(),
+            category: "Detail".to_string(),
+            description: "Reduce sensor noise while preserving edges."
+                .to_string(),
+            parameters: noise_effect
                 .parameters
                 .iter()
                 .map(|p| EffectParameterInfo {
@@ -1941,6 +1998,30 @@ impl EditorsProEngine {
 
     // ─── Audio Operations ─────────────────────────────────────────────
 
+    /// Set the mixer master fader gain (0.0–1.0).
+    ///
+    /// Persisted in `ProjectSettings`, so it survives save/reopen like the
+    /// per-track gains. Like ducking/pan/solo this is a plain setter rather
+    /// than a timeline `Command`: the undo stack operates on the timeline
+    /// only, and the master gain lives on the project settings.
+    pub fn set_master_volume(&mut self, volume: f32) -> Result<(), String> {
+        if !volume.is_finite() {
+            return Err("Master volume must be finite".into());
+        }
+        let project = self.project.as_mut().ok_or("No project open")?;
+        project.settings.master_volume = volume.clamp(0.0, 1.0);
+        log::info!("Set master volume to {:.2}", project.settings.master_volume);
+        Ok(())
+    }
+
+    /// Current mixer master fader gain (0.0–1.0, sanitized).
+    pub fn get_master_volume(&self) -> f32 {
+        self.project
+            .as_ref()
+            .map(|project| project.settings.sanitized_master_volume())
+            .unwrap_or(1.0)
+    }
+
     /// Set the volume level for a track
     pub fn set_track_volume(&mut self, track_id: &str, volume: f32) -> Result<(), String> {
         let project = self.project.as_mut().ok_or("No project open")?;
@@ -2083,8 +2164,9 @@ impl EditorsProEngine {
             return Err("Timeline audio export currently requires stereo output".to_string());
         }
         let end_ms = start_ms.checked_add(duration_ms).ok_or("Invalid audio mix range")?;
-        let clips = {
+        let (clips, master_volume) = {
             let project = self.project.as_ref().ok_or("No project open")?;
+            let master_volume = project.settings.sanitized_master_volume();
             let mut clips = Vec::new();
             for track in &project.timeline().tracks {
                 if !matches!(track.track_type, TrackType::Audio | TrackType::Video)
@@ -2113,7 +2195,7 @@ impl EditorsProEngine {
                     ));
                 }
             }
-            clips
+            (clips, master_volume)
         };
 
         let mixer = AudioMixer::new(sample_rate, channels);
@@ -2134,7 +2216,7 @@ impl EditorsProEngine {
         }
 
         self.duck_background_audio(start_ms, end_ms, sample_rate, &source_tracks, &mut sources)?;
-        let (mixed, gain_reductions) = if sources.is_empty() {
+        let (mut mixed, gain_reductions) = if sources.is_empty() {
             (
                 AudioBuffer::new(sample_rate, channels, duration_ms),
                 Vec::new(),
@@ -2142,6 +2224,18 @@ impl EditorsProEngine {
         } else {
             mixer.mix_sources_measured(&sources, duration_ms)
         };
+
+        // Mixer master fader: one linear gain on the finished mix bus.
+        // This is the single mix path shared by preview playback
+        // (`mix_audio_at_time`) and export (`export_video_internal`), and
+        // it runs after ducking and the mixer's soft-clip stage, so the
+        // exported file and the preview meters/loudness below all hear
+        // exactly the fader setting — once, never per-track.
+        if master_volume != 1.0 {
+            for sample in &mut mixed.samples {
+                *sample *= master_volume;
+            }
+        }
 
         // Phase F.6: measure real per-track and master meters from the audio
         // just rendered. Kept un-throttled because the measurement runs in the
@@ -3172,6 +3266,10 @@ impl ProjectTimeline for Project {
 
 // ============ Bridge-friendly data transfer objects ============
 
+fn default_project_master_volume() -> f32 {
+    1.0
+}
+
 /// Serializable project info for the bridge
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProjectInfo {
@@ -3186,6 +3284,10 @@ pub struct ProjectInfo {
     pub track_count: usize,
     pub clip_count: usize,
     pub asset_count: usize,
+    /// Persisted mixer master fader gain (0.0–1.0); defaults to full gain
+    /// for JSON produced before the fader was exposed here.
+    #[serde(default = "default_project_master_volume")]
+    pub master_volume: f32,
 }
 
 impl ProjectInfo {
@@ -3203,6 +3305,7 @@ impl ProjectInfo {
             track_count: project.timeline.tracks.len(),
             clip_count,
             asset_count: project.media_assets.len(),
+            master_volume: project.settings.sanitized_master_volume(),
         }
     }
 }

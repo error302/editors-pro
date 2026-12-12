@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
@@ -15,6 +16,10 @@ import '../../../core/widgets/studio_motion.dart';
 ///
 /// Plus a "legal range" overlay showing the 16–235 luma band.
 ///
+/// All numbers/captions derive from the same full-range BT.709
+/// transform the engine uses (Y 0–255 vs the 16–235 legal band; see
+/// the pure functions below and engine/src/analysis/scopes.rs).
+///
 /// The amateur move is to grade by eye on an uncalibrated screen. The pro
 /// move is to grade to the scopes. See persona/skills/color-scopes/SKILL.md.
 class ColorScopesPanel extends StatefulWidget {
@@ -23,12 +28,15 @@ class ColorScopesPanel extends StatefulWidget {
     super.key,
     this.scopes,
     this.autoRefresh = false,
+    this.isStale = false,
   });
 
-  /// Called when the user wants to refresh the scopes from the current frame.
-  /// The parent should call `compute_scopes` via the bridge and pass the
-  /// resulting `Scopes` data to this widget via `scopes`.
-  final VoidCallback onRequestRefresh;
+  /// Called when the user wants to refresh the scopes from the current
+  /// frame. The parent should call `compute_scopes` via the bridge and
+  /// pass the resulting `Scopes` data to this widget via `scopes`.
+  /// Awaited by the panel so its loading state always clears, even
+  /// when the refresh fails or finds no frame.
+  final Future<void> Function() onRequestRefresh;
 
   /// Pre-computed scopes data (from `compute_scopes` bridge method).
   /// If null, the widget shows a placeholder prompting the user to refresh.
@@ -36,6 +44,12 @@ class ColorScopesPanel extends StatefulWidget {
 
   /// Compute scopes once when the panel opens instead of waiting for a tap.
   final bool autoRefresh;
+
+  /// True when [scopes] were measured at an older playhead/revision
+  /// than the one currently displayed. The panel labels them STALE
+  /// instead of presenting them as current; the parent re-measures
+  /// automatically while paused.
+  final bool isStale;
 
   @override
   State<ColorScopesPanel> createState() => _ColorScopesPanelState();
@@ -50,8 +64,7 @@ class _ColorScopesPanelState extends State<ColorScopesPanel> {
     if (widget.autoRefresh && widget.scopes == null) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (!mounted) return;
-        setState(() => _loading = true);
-        widget.onRequestRefresh();
+        unawaited(_doRefresh());
       });
     }
   }
@@ -68,70 +81,56 @@ class _ColorScopesPanelState extends State<ColorScopesPanel> {
     }
   }
 
-  void _requestRefresh() {
+  void _requestRefresh() => unawaited(_doRefresh());
+
+  /// Runs one refresh and always clears [_loading] afterwards.
+  /// (Previously a failed/empty refresh left the spinner and a
+  /// permanently disabled Refresh button, because loading was only
+  /// cleared when new non-null scopes arrived via didUpdateWidget.)
+  Future<void> _doRefresh() async {
+    if (_loading) return;
     setState(() => _loading = true);
-    widget.onRequestRefresh();
+    try {
+      await widget.onRequestRefresh();
+    } catch (_) {
+      // The parent surfaces failures (snackbar); the panel only needs
+      // to stop spinning so the user can retry.
+    } finally {
+      if (mounted) setState(() => _loading = false);
+    }
   }
 
-  /// One-line, numbers-first caption for the selected scope. Replaces
-  /// the old boxed hint with the actual measured values.
+  /// One-line, numbers-first caption for the selected scope, computed
+  /// by the pure top-level functions below from the same DTO the
+  /// painters draw.
   String _captionFor(ScopesData data) {
     switch (_selected) {
       case ScopeType.waveform:
-        return _legalRangeCaption(data.waveform.columns);
+        return scopesLegalRangeCaption([data.waveform.columns]);
       case ScopeType.rgbParade:
-        return _legalRangeCaption(data.rgbParade.red);
+        // All three channels, not just red: a green/blue clip must
+        // not hide behind a red-only caption.
+        return scopesLegalRangeCaption([
+          data.rgbParade.red,
+          data.rgbParade.green,
+          data.rgbParade.blue,
+        ]);
       case ScopeType.vectorscope:
-        final vs = data.vectorscope;
-        final center = vs.size / 2;
-        var peakRadius = 0.0;
-        for (var y = 0; y < vs.size; y++) {
-          for (var x = 0; x < vs.size; x++) {
-            if (vs.grid[y * vs.size + x] == 0) continue;
-            final dx = x - center;
-            final dy = y - center;
-            final r = math.sqrt(dx * dx + dy * dy);
-            if (r > peakRadius) peakRadius = r;
-          }
-        }
-        final pct = (peakRadius / center * 100).round();
-        return 'Chroma peak $pct% of full saturation · skin tones ride the I-line';
+        return scopesChromaCaption(data.vectorscope);
       case ScopeType.histogram:
-        var shadows = 0, mids = 0, highlights = 0, total = 0;
-        for (var i = 0; i < data.histogram.bins.length; i++) {
-          final count = data.histogram.bins[i];
-          total += count;
-          if (i < 64) {
-            shadows += count;
-          } else if (i < 192) {
-            mids += count;
-          } else {
-            highlights += count;
-          }
-        }
-        if (total == 0) return 'No frame data yet';
-        String pct(int v) => '${(v * 100 / total).round()}%';
-        return 'Shadows ${pct(shadows)} · midtones ${pct(mids)} · highlights ${pct(highlights)}';
+        return scopesHistogramCaption(data.histogram.bins);
     }
-  }
-
-  String _legalRangeCaption(List<List<int>> columns) {
-    var total = 0, below = 0, above = 0;
-    for (final column in columns) {
-      for (var y = 0; y < column.length && y < 256; y++) {
-        total += column[y];
-        if (y < 16) below += column[y];
-        if (y > 235) above += column[y];
-      }
-    }
-    if (total == 0) return 'No frame data yet';
-    String pct(int v) => '${(v * 100 / total).toStringAsFixed(1)}%';
-    return 'Legal range 16–235 · ${pct(below)} below · ${pct(above)} above';
   }
 
   @override
   Widget build(BuildContext context) {
     final data = widget.scopes;
+    // A measured-but-empty frame (zero pixels counted) must render an
+    // honest empty state, not graticule lines that look like data.
+    // A solid black frame is NOT empty: its histogram total is the
+    // full pixel count at Y=0.
+    final measuredEmpty = data != null && scopesDataIsEmpty(data);
+    final showStale = widget.isStale && data != null && !measuredEmpty;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
@@ -159,6 +158,13 @@ class _ColorScopesPanelState extends State<ColorScopesPanel> {
                         style: TextStyle(color: AppTheme.textSecondary),
                       ),
                     )
+                  else if (measuredEmpty)
+                    const Center(
+                      child: Text(
+                        'No frame data — nothing measured at the playhead',
+                        style: TextStyle(color: AppTheme.textSecondary),
+                      ),
+                    )
                   else if (data != null)
                     AnimatedSwitcher(
                       duration: const Duration(milliseconds: 180),
@@ -172,6 +178,20 @@ class _ColorScopesPanelState extends State<ColorScopesPanel> {
                           data: data,
                         ),
                         child: const SizedBox.expand(),
+                      ),
+                    ),
+                  if (showStale)
+                    const Positioned(
+                      left: 10,
+                      top: 10,
+                      child: Text(
+                        'STALE',
+                        style: TextStyle(
+                          color: Colors.amber,
+                          fontSize: 10,
+                          fontWeight: FontWeight.w700,
+                          letterSpacing: 1.2,
+                        ),
                       ),
                     ),
                   if (_loading)
@@ -208,7 +228,9 @@ class _ColorScopesPanelState extends State<ColorScopesPanel> {
                     ? 'Reading frame…'
                     : (data == null
                         ? 'Refresh reads the frame under the playhead'
-                        : _captionFor(data)),
+                        : (showStale
+                            ? 'Stale · ${_captionFor(data)}'
+                            : _captionFor(data))),
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
                 style: const TextStyle(
@@ -243,6 +265,88 @@ class _ColorScopesPanelState extends State<ColorScopesPanel> {
 }
 
 enum ScopeType { waveform, vectorscope, rgbParade, histogram }
+
+// ── Caption math (pure, unit-tested) ────────────────────────────────────
+//
+// These functions are the single definition of the numbers in the
+// caption line, computed from the same DTO the painters draw. The
+// engine emits full-range BT.709 codes (Y and per-channel values
+// 0–255); "legal" is the 16–235 band applied to those codes — the
+// same band the legal-range overlay lines and the histogram legal
+// verticals are drawn at, and the same test the engine's
+// count_out_of_range_pixels applies.
+
+/// Legal-range caption over one or more column sets (waveform Y, or
+/// R+G+B for the parade). Below = codes 0–15, above = codes 236–255.
+String scopesLegalRangeCaption(List<List<List<int>>> columnSets) {
+  var total = 0, below = 0, above = 0;
+  for (final columns in columnSets) {
+    for (final column in columns) {
+      for (var y = 0; y < column.length && y < 256; y++) {
+        total += column[y];
+        if (y < 16) below += column[y];
+        if (y > 235) above += column[y];
+      }
+    }
+  }
+  if (total == 0) return 'No frame data yet';
+  String pct(int v) => '${(v * 100 / total).toStringAsFixed(1)}%';
+  return 'Legal range 16–235 · ${pct(below)} below · ${pct(above)} above';
+}
+
+/// Chroma peak as a percentage of the plot radius to the edge
+/// midpoint (offset 128 CbCr units = 100%). Genuinely saturated
+/// colours exceed 100% in full-range BT.709 (pure green peaks at
+/// ≈119%, radius ≈152) — that is reported, not clamped away.
+/// Returns 0 when the grid holds no measured pixels.
+int scopesChromaPeakPercent(VectorscopeData vs) {
+  if (vs.size <= 0 || vs.grid.isEmpty) return 0;
+  final center = vs.size / 2;
+  var peakRadius = 0.0;
+  final cells = math.min(vs.grid.length, vs.size * vs.size);
+  for (var i = 0; i < cells; i++) {
+    if (vs.grid[i] == 0) continue;
+    final dx = (i % vs.size) - center;
+    final dy = (i ~/ vs.size) - center;
+    final r = math.sqrt(dx * dx + dy * dy);
+    if (r > peakRadius) peakRadius = r;
+  }
+  if (center <= 0) return 0;
+  return (peakRadius / center * 100).round();
+}
+
+/// Vectorscope caption: chroma peak + the skin-tone I-line note.
+String scopesChromaCaption(VectorscopeData vs) {
+  final hasData = vs.grid.any((v) => v != 0);
+  if (!hasData) return 'No frame data yet';
+  final pct = scopesChromaPeakPercent(vs);
+  return 'Chroma peak $pct% of plot radius · skin tones ride the I-line';
+}
+
+/// Histogram bucket caption. Buckets are quarters of the full-range
+/// luma scale: shadows 0–63, midtones 64–191, highlights 192–255.
+String scopesHistogramCaption(List<int> bins) {
+  var shadows = 0, mids = 0, highlights = 0, total = 0;
+  for (var i = 0; i < bins.length; i++) {
+    final count = bins[i];
+    total += count;
+    if (i < 64) {
+      shadows += count;
+    } else if (i < 192) {
+      mids += count;
+    } else {
+      highlights += count;
+    }
+  }
+  if (total == 0) return 'No frame data yet';
+  String pct(int v) => '${(v * 100 / total).round()}%';
+  return 'Shadows ${pct(shadows)} · midtones ${pct(mids)} · highlights ${pct(highlights)}';
+}
+
+/// True when a measured DTO contains no pixels at all (zero-size
+/// frame). A solid black frame is not empty by this definition.
+bool scopesDataIsEmpty(ScopesData data) =>
+    data.histogram.bins.every((v) => v == 0);
 
 /// Plain-Dart representation of the scopes data (mirrors the Rust struct).
 /// The bridge call returns JSON; the parent widget parses it into this.
@@ -346,12 +450,25 @@ class _ScopePainter extends CustomPainter {
           .ceil()
           .clamp(x0 + 1, columns.length);
       for (var py = 0; py < pxH; py++) {
-        final hi = 255 - (py * 256 / pxH).floor();
-        final lo = 255 - ((py + 1) * 256 / pxH).floor();
+        // Partition luma 0–255 into pxH contiguous bands, top band =
+        // highest luma. Band py covers t ∈ [t0, t1) measured down
+        // from the top, i.e. luma [256−t1, 255−t0] inclusive.
+        // (The previous lo formula, 255−t1, reached −1 on the last
+        // row for every canvas height: the paint threw a RangeError
+        // after drawing only the first canvas column, leaving the
+        // waveform/parade black and the legal overlay undrawn —
+        // the on-device B2 failure. Histogram was unaffected
+        // because it uses a separate painter.)
+        final t0 = (py * 256 / pxH).floor();
+        final t1 = ((py + 1) * 256 / pxH).floor();
+        final hi = (255 - t0).clamp(0, 255);
+        final lo = (256 - t1).clamp(0, 255);
+        if (lo > hi) continue;
         var count = 0;
         for (var x = x0; x < x1; x++) {
           final column = columns[x];
-          for (var y = lo; y <= hi && y < column.length; y++) {
+          final yEnd = math.min(hi, column.length - 1);
+          for (var y = lo; y <= yEnd; y++) {
             if (column[y] > count) count = column[y];
           }
         }
@@ -383,6 +500,7 @@ class _ScopePainter extends CustomPainter {
   }
 
   void _paintVectorscope(Canvas canvas, Size size, VectorscopeData vs) {
+    if (vs.size <= 0 || vs.grid.length < vs.size * vs.size) return;
     final paint = Paint()..style = PaintingStyle.fill;
     final maxCount = vs.grid
         .fold(0, (a, b) => a > b ? a : b)
@@ -423,17 +541,38 @@ class _ScopePainter extends CustomPainter {
   void _paintVectorscopeOverlay(Canvas canvas, Size size) {
     // Anchored to the actual plot rect (the painted grid is centred
     // there, not at the canvas centre when the canvas is wide).
+    //
+    // Skin-tone I-line direction, derived from the engine's own
+    // full-range BT.709 transform (engine/src/analysis/scopes.rs):
+    // reference skin RGB(220,170,140) maps to CbCr offsets
+    // (Cb−128, Cr−128) = (−21, +26). In this plot +Cb is right and
+    // +Cr is DOWN (grid row 0 at the top is Cr=−128), so the canvas
+    // direction to skin clusters is atan2(+26, −21) ≈ 128.9°.
+    // The previous angle (123°+90° = 213°) pointed ~84° away from
+    // where skin tones actually plot. The I-line is drawn as a full
+    // line through the centre along this axis.
     final plot = _vectorscopePlotRect(size);
     final center = plot.center;
     final radius = plot.shortestSide / 2;
-    const angle =
-        (123.0 + 90.0) * math.pi / 180.0; // adjust for canvas orientation
+    const angle = 128.9 * math.pi / 180.0;
+    // Saturation graticule: 100% = plot radius (offset 128, the edge
+    // midpoint the caption's chroma-peak % is measured against);
+    // saturated colours legitimately plot outside the 100% circle.
+    final graticulePaint = Paint()
+      ..color = Colors.white.withValues(alpha: 0.18)
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 1.0;
+    canvas.drawCircle(center, radius * 0.5, graticulePaint);
+    canvas.drawCircle(center, radius, graticulePaint);
     final paint = Paint()
       ..color = Colors.yellow.withValues(alpha: 0.5)
       ..style = PaintingStyle.stroke
       ..strokeWidth = 1.0;
     canvas.drawLine(
-      center,
+      Offset(
+        center.dx - radius * math.cos(angle),
+        center.dy - radius * math.sin(angle),
+      ),
       Offset(
         center.dx + radius * math.cos(angle),
         center.dy + radius * math.sin(angle),
@@ -489,6 +628,7 @@ class _ScopePainter extends CustomPainter {
   }
 
   void _paintHistogram(Canvas canvas, Size size, HistogramData hist) {
+    if (hist.bins.isEmpty) return;
     final maxCount = hist.bins
         .fold(0, (a, b) => a > b ? a : b)
         .toDouble()
@@ -496,8 +636,11 @@ class _ScopePainter extends CustomPainter {
     final paint = Paint()
       ..color = AppTheme.primary.withValues(alpha: 0.85)
       ..style = PaintingStyle.fill;
+    // The x-axis is always the full 0–255 luma scale (256 bins),
+    // regardless of how many bins a malformed DTO carries.
     final barWidth = size.width / 256.0;
-    for (var i = 0; i < 256; i++) {
+    final binCount = math.min(256, hist.bins.length);
+    for (var i = 0; i < binCount; i++) {
       final h = (hist.bins[i] / maxCount) * size.height;
       canvas.drawRect(
         Rect.fromLTWH(i * barWidth, size.height - h, barWidth + 1, h),
@@ -505,21 +648,29 @@ class _ScopePainter extends CustomPainter {
       );
     }
     // Legal-range bounds are verticals here: the histogram x-axis IS
-    // luma, so 16 and 235 mark where legal black/white begin.
+    // luma. Bin i spans [i/256, (i+1)/256) of the width, so the
+    // legal/illegal boundary below is at bin 16's left edge (16/256)
+    // and the one above at bin 236's left edge (236/256 — the first
+    // illegal bin). This matches the caption's <16 / >235 test.
     final legalPaint = Paint()
       ..color = AppTheme.primary.withValues(alpha: 0.55)
       ..style = PaintingStyle.stroke
       ..strokeWidth = 1.0;
-    for (final legalX in [16 / 255.0, 235 / 255.0]) {
+    for (final legalX in [16 / 256.0, 236 / 256.0]) {
       final x = legalX * size.width;
       canvas.drawLine(Offset(x, 0), Offset(x, size.height), legalPaint);
     }
   }
 
   void _paintLegalRangeOverlay(Canvas canvas, Size size) {
-    // 16/255 and 235/255 of height
-    final top = size.height * (1.0 - 235 / 255.0);
-    final bottom = size.height * (1.0 - 16 / 255.0);
+    // The waveform painter maps 256 luma rows into the height with
+    // the top band = luma 255. The legal/illegal boundary above is
+    // between luma 236 (first illegal) and 235 (last legal), i.e.
+    // (256−236)/256 = 20/256 down from the top; below, between 16
+    // and 15, i.e. (256−16)/256 = 240/256 down. This matches the
+    // caption's <16 / >235 accounting on the same data.
+    final top = size.height * (20.0 / 256.0);
+    final bottom = size.height * (240.0 / 256.0);
     final paint = Paint()
       ..color = AppTheme.primary.withValues(alpha: 0.55)
       ..style = PaintingStyle.stroke

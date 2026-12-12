@@ -23,6 +23,9 @@ pub enum TransitionType {
     ZoomIn,
     ZoomOut,
     Spin,
+    CircleWipe,
+    DiagonalWipe,
+    ClockWipe,
 }
 
 impl TransitionType {
@@ -40,6 +43,9 @@ impl TransitionType {
             TransitionType::ZoomIn => "Zoom In",
             TransitionType::ZoomOut => "Zoom Out",
             TransitionType::Spin => "Spin",
+            TransitionType::CircleWipe => "Circle Wipe",
+            TransitionType::DiagonalWipe => "Diagonal Wipe",
+            TransitionType::ClockWipe => "Clock Wipe",
         }
     }
 
@@ -58,6 +64,9 @@ impl TransitionType {
             TransitionType::ZoomIn => "zoom_in",
             TransitionType::ZoomOut => "zoom_out",
             TransitionType::Spin => "spin",
+            TransitionType::CircleWipe => "circle_wipe",
+            TransitionType::DiagonalWipe => "diagonal_wipe",
+            TransitionType::ClockWipe => "clock_wipe",
         }
     }
 
@@ -72,12 +81,57 @@ impl TransitionType {
             TransitionType::SlideLeft | TransitionType::SlideRight => 400,
             TransitionType::ZoomIn | TransitionType::ZoomOut => 600,
             TransitionType::Spin => 500,
+            TransitionType::CircleWipe | TransitionType::ClockWipe => 600,
+            TransitionType::DiagonalWipe => 500,
         }
     }
 
     pub fn is_rendered_on_timeline(&self) -> bool {
         matches!(self, Self::Fade | Self::Dissolve | Self::WipeLeft | Self::WipeRight
-            | Self::WipeUp | Self::WipeDown | Self::SlideLeft | Self::SlideRight)
+            | Self::WipeUp | Self::WipeDown | Self::SlideLeft | Self::SlideRight
+            | Self::CircleWipe | Self::DiagonalWipe | Self::ClockWipe)
+    }
+
+    /// Whether the incoming clip owns pixel `(x, y)` at the given blend
+    /// amount, for the spatial-mask transitions. This one predicate drives
+    /// both `blend_frames` and the timeline compositor so preview and
+    /// export reveal exactly the same region. At amount 0 nothing is
+    /// incoming; at amount 1 everything is.
+    pub(crate) fn incoming_at(
+        self, x: usize, y: usize, width: usize, height: usize, amount: f32,
+    ) -> bool {
+        let amount = amount.clamp(0.0, 1.0);
+        if amount <= 0.0 || width == 0 || height == 0 {
+            return false;
+        }
+        match self {
+            Self::CircleWipe => {
+                let cx = (width - 1) as f32 / 2.0;
+                let cy = (height - 1) as f32 / 2.0;
+                let max_dist = (cx * cx + cy * cy).sqrt();
+                let dx = x as f32 - cx;
+                let dy = y as f32 - cy;
+                (dx * dx + dy * dy).sqrt() < amount * (max_dist + 1.0)
+            }
+            Self::DiagonalWipe => {
+                let u = (x as f32 + 0.5) / width as f32;
+                let v = (y as f32 + 0.5) / height as f32;
+                (u + v) * 0.5 < amount
+            }
+            Self::ClockWipe => {
+                let cx = (width - 1) as f32 / 2.0;
+                let cy = (height - 1) as f32 / 2.0;
+                let dx = x as f32 - cx;
+                let dy = y as f32 - cy;
+                // Clockwise sweep starting at twelve o'clock.
+                let mut theta = dx.atan2(-dy);
+                if theta < 0.0 {
+                    theta += std::f32::consts::TAU;
+                }
+                theta < amount * std::f32::consts::TAU
+            }
+            _ => false,
+        }
     }
 
     pub(crate) fn wipe_region(self, width: usize, height: usize, amount: f32)
@@ -109,6 +163,9 @@ impl TransitionType {
             TransitionType::ZoomIn,
             TransitionType::ZoomOut,
             TransitionType::Spin,
+            TransitionType::CircleWipe,
+            TransitionType::DiagonalWipe,
+            TransitionType::ClockWipe,
         ]
     }
 
@@ -127,6 +184,9 @@ impl TransitionType {
             "zoomin" | "zoom_in" => Some(TransitionType::ZoomIn),
             "zoomout" | "zoom_out" => Some(TransitionType::ZoomOut),
             "spin" => Some(TransitionType::Spin),
+            "circlewipe" | "circle_wipe" | "iris" | "iris_wipe" => Some(TransitionType::CircleWipe),
+            "diagonalwipe" | "diagonal_wipe" => Some(TransitionType::DiagonalWipe),
+            "clockwipe" | "clock_wipe" | "clock" => Some(TransitionType::ClockWipe),
             _ => None,
         }
     }
@@ -207,6 +267,9 @@ impl Transition {
             TransitionType::ZoomIn => smooth_step(p),
             TransitionType::ZoomOut => smooth_step(p),
             TransitionType::Spin => smooth_step(p),
+            TransitionType::CircleWipe => p,
+            TransitionType::DiagonalWipe => p,
+            TransitionType::ClockWipe => p,
         }
     }
 
@@ -223,6 +286,9 @@ impl Transition {
                 | TransitionType::SlideRight
                 | TransitionType::ZoomIn
                 | TransitionType::ZoomOut
+                | TransitionType::CircleWipe
+                | TransitionType::DiagonalWipe
+                | TransitionType::ClockWipe
         )
     }
 
@@ -268,6 +334,26 @@ impl Transition {
                     let range = row * stride + columns.start * 4..row * stride + columns.end * 4;
                     result[range.clone()].copy_from_slice(&to_frame[range]);
                 }
+                result
+            }
+
+            TransitionType::CircleWipe | TransitionType::DiagonalWipe
+            | TransitionType::ClockWipe => {
+                if total_pixels == 0 { return Vec::new(); }
+                let mut result = vec![0u8; total_pixels * 4];
+                result.par_chunks_exact_mut(4).enumerate().for_each(|(i, pixel)| {
+                    let x = (i as u32 % width) as usize;
+                    let y = (i as u32 / width) as usize;
+                    let source = if self.transition_type.incoming_at(
+                        x, y, width as usize, height as usize, blend,
+                    ) {
+                        to_frame
+                    } else {
+                        from_frame
+                    };
+                    let idx = i * 4;
+                    pixel.copy_from_slice(&source[idx..idx + 4]);
+                });
                 result
             }
 
@@ -481,6 +567,74 @@ mod tests {
         assert_eq!(TransitionType::Cut.default_duration_ms(), 0);
         assert!(TransitionType::Fade.default_duration_ms() > 0);
         assert!(TransitionType::Dissolve.default_duration_ms() > 0);
+    }
+
+    fn pixel_at(frame: &[u8], width: u32, x: u32, y: u32) -> &[u8] {
+        let idx = ((y * width + x) * 4) as usize;
+        &frame[idx..idx + 4]
+    }
+
+    #[test]
+    fn test_spatial_mask_wipes_midpoint_and_endpoints() {
+        let from = make_solid_frame(100, 100, 255, 0, 0);
+        let to = make_solid_frame(100, 100, 0, 255, 0);
+        // (type, revealed-at-midpoint, still-outgoing-at-midpoint)
+        let cases = [
+            (TransitionType::CircleWipe, (50, 50), (0, 0)),
+            (TransitionType::DiagonalWipe, (0, 0), (99, 99)),
+        ];
+        for (kind, revealed, covered) in cases {
+            let transition = Transition::new(kind, 500, "a", "b");
+            assert!(kind.is_rendered_on_timeline(), "{kind:?} must render on the timeline");
+            assert!(Transition::new(kind, 500, "a", "b").is_spatial(), "{kind:?} must be spatial");
+            assert_eq!(transition.blend_frames(&from, &to, 100, 100, 0.0), from,
+                "{kind:?} at progress 0 must be pure outgoing");
+            assert_eq!(transition.blend_frames(&from, &to, 100, 100, 1.0), to,
+                "{kind:?} at progress 1 must be pure incoming");
+            let mid = transition.blend_frames(&from, &to, 100, 100, 0.5);
+            assert_eq!(pixel_at(&mid, 100, revealed.0, revealed.1), &[0, 255, 0, 255],
+                "{kind:?} midpoint revealed region");
+            assert_eq!(pixel_at(&mid, 100, covered.0, covered.1), &[255, 0, 0, 255],
+                "{kind:?} midpoint covered region");
+        }
+    }
+
+    #[test]
+    fn test_clock_wipe_sweeps_clockwise_from_twelve() {
+        let from = make_solid_frame(11, 11, 255, 0, 0);
+        let to = make_solid_frame(11, 11, 0, 255, 0);
+        let transition = Transition::new(TransitionType::ClockWipe, 500, "a", "b");
+        assert_eq!(transition.blend_frames(&from, &to, 11, 11, 0.0), from);
+        assert_eq!(transition.blend_frames(&from, &to, 11, 11, 1.0), to);
+        let mid = transition.blend_frames(&from, &to, 11, 11, 0.5);
+        // Half the sweep covers the top and right; bottom and left remain.
+        assert_eq!(pixel_at(&mid, 11, 5, 0), &[0, 255, 0, 255], "top revealed");
+        assert_eq!(pixel_at(&mid, 11, 10, 5), &[0, 255, 0, 255], "right revealed");
+        assert_eq!(pixel_at(&mid, 11, 5, 10), &[255, 0, 0, 255], "bottom covered");
+        assert_eq!(pixel_at(&mid, 11, 0, 5), &[255, 0, 0, 255], "left covered");
+    }
+
+    #[test]
+    fn test_new_transition_names_aliases_and_serde() {
+        assert_eq!(TransitionType::all_transitions().len(), 15);
+        for (kind, name, icon) in [
+            (TransitionType::CircleWipe, "Circle Wipe", "circle_wipe"),
+            (TransitionType::DiagonalWipe, "Diagonal Wipe", "diagonal_wipe"),
+            (TransitionType::ClockWipe, "Clock Wipe", "clock_wipe"),
+        ] {
+            assert_eq!(kind.display_name(), name);
+            assert_eq!(kind.icon(), icon);
+            assert!(kind.default_duration_ms() > 0);
+            assert_eq!(serde_json::to_string(&kind).unwrap(), format!("\"{icon}\""));
+            let decoded: TransitionType =
+                serde_json::from_str(&format!("\"{icon}\"")).unwrap();
+            assert_eq!(decoded, kind);
+        }
+        assert_eq!(TransitionType::from_str_lossy("Circle Wipe"), Some(TransitionType::CircleWipe));
+        assert_eq!(TransitionType::from_str_lossy("iris"), Some(TransitionType::CircleWipe));
+        assert_eq!(TransitionType::from_str_lossy("diagonal_wipe"), Some(TransitionType::DiagonalWipe));
+        assert_eq!(TransitionType::from_str_lossy("clock"), Some(TransitionType::ClockWipe));
+        assert_eq!(TransitionType::from_str_lossy("clockwipe"), Some(TransitionType::ClockWipe));
     }
 
     #[test]

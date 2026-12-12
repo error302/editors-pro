@@ -14,7 +14,7 @@ import 'dart:io' show Directory, File;
 
 import 'package:drift/drift.dart';
 import 'package:editors_pro/src/rust/api/bridge_api.dart' as bridge
-    show BridgeProjectSettings, MediaAssetInfo, cloneSavedProject;
+    show BridgeProjectSettings, MediaAssetInfo, ProjectInfo, cloneSavedProject;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
@@ -34,6 +34,18 @@ typedef SavedProjectCloner = Future<Map<String, dynamic>> Function({
   required String projectId,
   required String name,
 });
+
+/// Result of asking the engine to instantiate a template: the created
+/// project's info plus the media assets it imported (stable engine IDs,
+/// ready to persist as [MediaAssetModel]s under the new project).
+class TemplateProjectInstantiation {
+  const TemplateProjectInstantiation({
+    required this.projectInfo,
+    required this.assets,
+  });
+  final bridge.ProjectInfo projectInfo;
+  final List<MediaAssetModel> assets;
+}
 
 class ProjectRepository {
   ProjectRepository(this._db, this._ref, {SavedProjectCloner? cloner})
@@ -108,6 +120,45 @@ class ProjectRepository {
     );
     await saveProjectToEngine(project);
     return (await getProject(id))!;
+  }
+
+  /// Instantiate a template in the engine and return its project info
+  /// together with the assets the engine imported for the assigned slots.
+  ///
+  /// The engine project is left active; callers persist it through the
+  /// same [addMediaAsset]/[saveProjectToEngine] path as a normal project.
+  /// Throws when the engine is unavailable or instantiation/import fails.
+  Future<TemplateProjectInstantiation> instantiateTemplateProject({
+    required String templateId,
+    required Map<String, String> assignments,
+  }) async {
+    if (!EngineService.instance.isInitialized) {
+      throw StateError('The editing engine is not ready.');
+    }
+    final projectInfo = await EngineService.instance.api.instantiateTemplate(
+      templateId: templateId,
+      assignments: assignments,
+    );
+    final assetInfos = await EngineService.instance.api.getMediaAssets();
+    return TemplateProjectInstantiation(
+      projectInfo: projectInfo,
+      assets: assetInfos
+          .map(
+            (asset) => MediaAssetModel(
+              id: asset.id,
+              filePath: asset.filePath,
+              fileName: asset.fileName,
+              mediaType: _mediaTypeFromString(asset.mediaType),
+              durationMs: asset.durationMs,
+              width: asset.width,
+              height: asset.height,
+              fileSizeBytes: asset.fileSizeBytes,
+              codec: asset.codec,
+              bitrate: asset.bitrate,
+            ),
+          )
+          .toList(),
+    );
   }
 
   // ─── Read ──────────────────────────────────────────────────────

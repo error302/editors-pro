@@ -65,7 +65,10 @@ fn clip_audio_gain_and_mute_affect_only_the_selected_interval() {
     assert!(engine.set_clip_audio(&first.id, Some(f32::NAN), None).is_err());
     engine.set_clip_audio(&first.id, Some(0.5), None).unwrap();
     let gain = engine.mix_audio_at_time(0, 1000).unwrap();
-    assert_eq!(&gain.samples[..2], &[0.2_f32.tanh(), (-0.1_f32).tanh()]);
+    // 30 ms cut-edge fades zero the first samples at each clip start, so
+    // assert the gained value after the fade (100 ms in) instead of [0].
+    let gained = gain.samples_at_time(100, 100);
+    assert!(gained.chunks_exact(2).all(|frame| frame == [0.2_f32.tanh(), (-0.1_f32).tanh()]));
     assert_eq!(gain.samples_at_time(500, 500), baseline.samples_at_time(500, 500));
 
     engine.set_clip_audio(&first.id, None, Some(true)).unwrap();
@@ -86,6 +89,73 @@ fn clip_audio_gain_and_mute_affect_only_the_selected_interval() {
     assert!(first_after_reopen.muted);
     assert_eq!(first_after_reopen.volume, 0.5);
     assert_eq!(engine.mix_audio_at_time(0, 1000).unwrap().samples, muted.samples);
+}
+
+#[test]
+fn master_volume_scales_the_final_mix_once_and_persists_across_reopen() {
+    use editors_pro_engine::{api::{EditorsProEngine, MediaAssetInfo}, timeline::track::TrackType};
+
+    let fixture = tempfile::tempdir().unwrap();
+    let source = fixture.path().join("audio.wav");
+    std::fs::File::create(&source).unwrap();
+    let mut engine = EditorsProEngine::new();
+    engine.initialize().unwrap();
+    engine.create_project("Master fader", None).unwrap();
+    let track = engine.add_track(TrackType::Audio, None).unwrap();
+    engine.restore_media_asset(MediaAssetInfo {
+        id: "audio".into(), file_path: source.to_str().unwrap().into(), file_name: "audio.wav".into(),
+        media_type: "Audio".into(), duration_ms: Some(1000), width: None, height: None,
+        file_size_bytes: 0, codec: None, bitrate: None,
+    }).unwrap();
+    let seed = |engine: &mut EditorsProEngine| {
+        engine.set_audio_samples("audio", [0.4, -0.2].repeat(44100), 44100, 2);
+    };
+    seed(&mut engine);
+    engine.add_clip(&track.id, "audio", 0, 1000).unwrap();
+
+    assert_eq!(engine.get_master_volume(), 1.0);
+    let baseline = engine.mix_audio_at_time(0, 1000).unwrap();
+    assert!(engine.set_master_volume(f32::NAN).is_err());
+
+    engine.set_master_volume(0.5).unwrap();
+    assert_eq!(engine.get_master_volume(), 0.5);
+    assert_eq!(engine.get_project_info().unwrap().master_volume, 0.5);
+    let halved = engine.mix_audio_at_time(0, 1000).unwrap();
+    assert_eq!(halved.samples.len(), baseline.samples.len());
+    assert!(
+        halved.samples.iter().zip(&baseline.samples).all(|(sample, original)| *sample == original * 0.5),
+        "master gain must scale the finished mix exactly once"
+    );
+    // Chunked mixes (the shape export uses) apply the same single gain.
+    assert_eq!(
+        engine.mix_audio_at_time(500, 500).unwrap().samples,
+        halved.samples_at_time(500, 500)
+    );
+
+    // Out-of-range values clamp to the fader's 0.0–1.0 range.
+    engine.set_master_volume(1.5).unwrap();
+    assert_eq!(engine.get_master_volume(), 1.0);
+    assert_eq!(engine.mix_audio_at_time(0, 1000).unwrap().samples, baseline.samples);
+
+    engine.set_master_volume(0.5).unwrap();
+    let project = fixture.path().join("master.epp");
+    engine.save_project(project.to_str().unwrap()).unwrap();
+    engine.load_project(project.to_str().unwrap()).unwrap();
+    seed(&mut engine);
+    assert_eq!(engine.get_master_volume(), 0.5);
+    assert_eq!(engine.get_project_info().unwrap().master_volume, 0.5);
+    assert_eq!(engine.mix_audio_at_time(0, 1000).unwrap().samples, halved.samples);
+}
+
+#[test]
+fn legacy_project_settings_without_master_volume_default_to_full_gain() {
+    use editors_pro_engine::project::ProjectSettings;
+
+    let mut json = serde_json::to_value(ProjectSettings::default()).unwrap();
+    json.as_object_mut().unwrap().remove("master_volume");
+    let parsed: ProjectSettings = serde_json::from_value(json).unwrap();
+    assert_eq!(parsed.master_volume, 1.0);
+    assert_eq!(parsed.sanitized_master_volume(), 1.0);
 }
 
 #[test]
@@ -140,7 +210,12 @@ fn voiceover_ducks_background_across_chunks_and_survives_reopen() {
     assert_eq!(engine.mix_audio_at_time(0, 1000).unwrap().samples, ducked.samples);
     engine.toggle_track_visibility(&voice.id).unwrap();
     let muted = engine.mix_audio_at_time(0, 1000).unwrap();
-    assert!(muted.samples.chunks_exact(2).all(|frame| frame == [0.4_f32.tanh(), 0.0]));
+    // Music alone at full level between the 30 ms cut-edge fades at the
+    // clip's start/end (the first/last 30 ms ramp in/out by design).
+    assert!(muted
+        .samples_at_time(100, 800)
+        .chunks_exact(2)
+        .all(|frame| frame == [0.4_f32.tanh(), 0.0]));
     assert_ne!(original.samples, ducked.samples);
 }
 

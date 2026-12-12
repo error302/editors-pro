@@ -37,10 +37,36 @@ const _kEffectCategories = [
 ];
 
 const _lookCollections = <String, Set<String>>{
-  'Everyday': {'clean', 'cool', 'warm'},
-  'Cinema': {'cinematic', 'dramatic', 'soft_film', 'noir', 'bleach'},
-  'Film & tape': {'vintage', 'film_stock', 'vhs_89'},
-  'Creative': {'neon_nights', 'dreamscape', 'miniature', 'datamosh'},
+  'Everyday': {
+    'clean',
+    'cool',
+    'warm',
+    'golden_hour',
+    'arctic',
+    'punchy_social',
+    'pastel',
+    'forest',
+  },
+  'Cinema': {
+    'cinematic',
+    'dramatic',
+    'soft_film',
+    'noir',
+    'bleach',
+    'mono_chrome',
+    'midnight',
+  },
+  'Film & tape': {'vintage', 'film_stock', 'vhs_89', 'faded_film', 'retro_8mm'},
+  'Creative': {
+    'neon_nights',
+    'dreamscape',
+    'miniature',
+    'datamosh',
+    'soft_glow',
+    'cyber_neon',
+    'sunset_teaser',
+    'solar_pop',
+  },
 };
 
 /// Convenience so call sites can keep the historical name.
@@ -1664,6 +1690,10 @@ class _EffectCatalogState extends ConsumerState<EffectCatalog> {
         return Icons.broken_image_outlined;
       case 'posterize':
         return Icons.layers_outlined;
+      case 'solarize':
+        return Icons.brightness_high_outlined;
+      case 'pixelate':
+        return Icons.grid_view;
       default:
         return Icons.auto_fix_high;
     }

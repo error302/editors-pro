@@ -1326,43 +1326,60 @@ class _TemplateDetailSheetState extends ConsumerState<_TemplateDetailSheet> {
   Future<void> _createProject() async {
     setState(() => _isCreating = true);
 
-    // Use the template provider to create the project
-    final notifier = ref.read(templateProvider.notifier);
-    notifier.selectTemplate(widget.template);
+    try {
+      // Use the template provider to create the project. It instantiates
+      // the template in the engine and registers the project (library/DB,
+      // .epp, current project) via the project provider, returning the
+      // registered project ID only on full success.
+      final notifier = ref.read(templateProvider.notifier);
+      notifier.selectTemplate(widget.template);
 
-    // Apply all assignments to the provider
-    for (final entry in _assignments.entries) {
-      notifier.assignMedia(entry.key, entry.value);
-    }
+      // Apply all assignments to the provider
+      for (final entry in _assignments.entries) {
+        notifier.assignMedia(entry.key, entry.value);
+      }
 
-    final projectId = await notifier.createProject();
+      final projectId = await notifier.createProject();
 
-    if (!mounted) return;
-    setState(() => _isCreating = false);
+      if (!mounted) return;
 
-    if (projectId != null) {
-      // Navigate to the editor with the new project
+      if (projectId != null) {
+        // Navigate to the editor with the new, registered project.
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              'Created project from "${widget.template.name}"',
+            ),
+            duration: const Duration(seconds: 2),
+          ),
+        );
+        context.go('/editor/$projectId');
+      } else {
+        // Show the failure; never navigate to (or celebrate) a project
+        // that was not created.
+        final errorState = ref.read(templateProvider);
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              errorState.errorMessage ??
+                  'Failed to create project from template',
+            ),
+            duration: const Duration(seconds: 3),
+            backgroundColor: AppTheme.error,
+          ),
+        );
+      }
+    } catch (e) {
+      if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
-          content: Text(
-            'Created project from "${widget.template.name}"',
-          ),
-          duration: const Duration(seconds: 2),
-        ),
-      );
-      context.go('/editor/$projectId');
-    } else {
-      // Show error
-      final errorState = ref.read(templateProvider);
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text(
-            errorState.errorMessage ?? 'Failed to create project from template',
-          ),
+          content: Text('Failed to create project from template: $e'),
           duration: const Duration(seconds: 3),
           backgroundColor: AppTheme.error,
         ),
       );
+    } finally {
+      if (mounted) setState(() => _isCreating = false);
     }
   }
 }

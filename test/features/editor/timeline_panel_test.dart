@@ -421,6 +421,420 @@ void main() {
       expect(notifier.moves.single.$2, greaterThan(0));
     });
 
+    testWidgets('empty audio track drag scrubs when timeline is zoomed in',
+        (tester) async {
+      tester.view.physicalSize = const Size(2400, 1200);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+      const project = ProjectModel(
+        id: 'p1',
+        name: 'Test',
+        createdAt: 0,
+        updatedAt: 0,
+        width: 1920,
+        height: 1080,
+        fps: 30.0,
+        durationMs: 18000,
+        tracks: [
+          TrackModel(
+            id: 'v1',
+            name: 'Video 1',
+            trackType: TrackType.video,
+            orderIndex: 0,
+            clips: [
+              ClipModel(
+                  id: 'c1', assetId: 'a1', startMs: 0, durationMs: 6000),
+              ClipModel(
+                  id: 'c2', assetId: 'a2', startMs: 6000, durationMs: 6000),
+              ClipModel(
+                  id: 'c3', assetId: 'a3', startMs: 12000, durationMs: 6000),
+            ],
+          ),
+          TrackModel(
+            id: 'a1',
+            name: 'Audio 1',
+            trackType: TrackType.audio,
+            orderIndex: 1,
+          ),
+        ],
+      );
+
+      late _RecordingEditorNotifier notifier;
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [
+            projectRepositoryProvider
+                .overrideWith((ref) => _FakeProjectRepository()),
+            editorProvider.overrideWith((ref) {
+              notifier = _RecordingEditorNotifier(
+                ref,
+                const EditorState(durationMs: 18000, zoomLevel: 1.0),
+              );
+              return notifier;
+            }),
+            currentProjectProvider.overrideWith((ref) => project),
+          ],
+          child: MaterialApp(
+            theme: ThemeData.dark(),
+            home: const Scaffold(
+              body: SizedBox(
+                width: 1200,
+                height: 400,
+                child: TimelinePanel(),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pump(const Duration(milliseconds: 100));
+
+      // Audio row (y=124) at a point inside the video clips' x-range
+      // (content x=980px at zoom 1.0 = 9.8s). The content overflows
+      // the viewport, so this used to scroll instead of scrubbing.
+      await _slowDrag(tester, const Offset(1100, 124), const Offset(-600, 0));
+
+      expect(notifier.seeks, isNotEmpty,
+          reason: 'empty-track drag should seek');
+      expect(notifier.seeks.last, equals(3800));
+      expect(notifier.moves, isEmpty);
+    });
+
+    testWidgets('empty track drag with vertical drift still scrubs',
+        (tester) async {
+      tester.view.physicalSize = const Size(2400, 1200);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+      const project = ProjectModel(
+        id: 'p1',
+        name: 'Test',
+        createdAt: 0,
+        updatedAt: 0,
+        width: 1920,
+        height: 1080,
+        fps: 30.0,
+        durationMs: 18000,
+        tracks: [
+          TrackModel(
+            id: 'v1',
+            name: 'Video 1',
+            trackType: TrackType.video,
+            orderIndex: 0,
+            clips: [
+              ClipModel(
+                  id: 'c1', assetId: 'a1', startMs: 0, durationMs: 6000),
+              ClipModel(
+                  id: 'c2', assetId: 'a2', startMs: 6000, durationMs: 6000),
+              ClipModel(
+                  id: 'c3', assetId: 'a3', startMs: 12000, durationMs: 6000),
+            ],
+          ),
+          TrackModel(
+            id: 'a1',
+            name: 'Audio 1',
+            trackType: TrackType.audio,
+            orderIndex: 1,
+          ),
+          TrackModel(
+            id: 't1',
+            name: 'Text 1',
+            trackType: TrackType.text,
+            orderIndex: 2,
+          ),
+        ],
+      );
+
+      late _RecordingEditorNotifier notifier;
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [
+            projectRepositoryProvider
+                .overrideWith((ref) => _FakeProjectRepository()),
+            editorProvider.overrideWith((ref) {
+              notifier = _RecordingEditorNotifier(
+                ref,
+                const EditorState(durationMs: 18000, zoomLevel: 0.111),
+              );
+              return notifier;
+            }),
+            currentProjectProvider.overrideWith((ref) => project),
+          ],
+          child: MaterialApp(
+            theme: ThemeData.dark(),
+            home: const Scaffold(
+              // Short panel: the three track rows overflow, so vertical
+              // scrolling is active and used to steal slow drags.
+              body: SizedBox(
+                width: 1200,
+                height: 180,
+                child: TimelinePanel(),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pump(const Duration(milliseconds: 100));
+
+      // Slow audio-row drag with early vertical drift: horizontal
+      // travel crosses the scrub threshold while vertical travel is
+      // still building toward the vertical-scroll threshold.
+      final gesture = await tester.startGesture(const Offset(270, 124));
+      await gesture.moveBy(const Offset(-10, 0));
+      await tester.pump(const Duration(milliseconds: 100));
+      for (var i = 0; i < 3; i++) {
+        await gesture.moveBy(const Offset(-2, 7));
+        await tester.pump(const Duration(milliseconds: 100));
+      }
+      for (var i = 0; i < 6; i++) {
+        await gesture.moveBy(const Offset(-14, 0));
+        await tester.pump(const Duration(milliseconds: 100));
+      }
+      await gesture.up();
+      await tester.pump(const Duration(milliseconds: 100));
+
+      expect(notifier.seeks, isNotEmpty,
+          reason: 'drifting empty-track drag should seek, not scroll');
+      expect(notifier.seeks.last, closeTo(4505, 100));
+      expect(notifier.moves, isEmpty);
+    });
+
+    testWidgets('dragging a clip still moves it when zoomed in',
+        (tester) async {
+      tester.view.physicalSize = const Size(2400, 1200);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+      const project = ProjectModel(
+        id: 'p1',
+        name: 'Test',
+        createdAt: 0,
+        updatedAt: 0,
+        width: 1920,
+        height: 1080,
+        fps: 30.0,
+        durationMs: 18000,
+        tracks: [
+          TrackModel(
+            id: 'v1',
+            name: 'Video 1',
+            trackType: TrackType.video,
+            orderIndex: 0,
+            clips: [
+              ClipModel(
+                  id: 'c1', assetId: 'a1', startMs: 0, durationMs: 6000),
+              ClipModel(
+                  id: 'c2', assetId: 'a2', startMs: 6000, durationMs: 6000),
+              ClipModel(
+                  id: 'c3', assetId: 'a3', startMs: 12000, durationMs: 6000),
+            ],
+          ),
+          TrackModel(
+            id: 'a1',
+            name: 'Audio 1',
+            trackType: TrackType.audio,
+            orderIndex: 1,
+          ),
+        ],
+      );
+
+      late _RecordingEditorNotifier notifier;
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [
+            projectRepositoryProvider
+                .overrideWith((ref) => _FakeProjectRepository()),
+            editorProvider.overrideWith((ref) {
+              notifier = _RecordingEditorNotifier(
+                ref,
+                const EditorState(
+                  durationMs: 18000,
+                  zoomLevel: 1.0,
+                  selectedClipId: 'c1',
+                ),
+              );
+              return notifier;
+            }),
+            currentProjectProvider.overrideWith((ref) => project),
+          ],
+          child: MaterialApp(
+            theme: ThemeData.dark(),
+            home: const Scaffold(
+              body: SizedBox(
+                width: 1200,
+                height: 400,
+                child: TimelinePanel(),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pump(const Duration(milliseconds: 100));
+
+      // Centre of clip 2 (content 600..1200px at zoom 1.0), video row.
+      await _slowDrag(tester, const Offset(1020, 68), const Offset(-300, 0));
+
+      expect(notifier.moves, isNotEmpty,
+          reason: 'clip drag should reach moveClip when zoomed in');
+      expect(notifier.moves.single.$1, 'c2');
+      expect(notifier.moves.single.$2, lessThan(6000));
+      expect(notifier.seeks, isEmpty,
+          reason: 'clip drags must not scrub');
+    });
+
+    testWidgets('pinch on track area zooms without seeking', (tester) async {
+      tester.view.physicalSize = const Size(2400, 1200);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+      const project = ProjectModel(
+        id: 'p1',
+        name: 'Test',
+        createdAt: 0,
+        updatedAt: 0,
+        width: 1920,
+        height: 1080,
+        fps: 30.0,
+        durationMs: 18000,
+        tracks: [
+          TrackModel(
+            id: 'v1',
+            name: 'Video 1',
+            trackType: TrackType.video,
+            orderIndex: 0,
+            clips: [
+              ClipModel(
+                  id: 'c1', assetId: 'a1', startMs: 0, durationMs: 6000),
+            ],
+          ),
+          TrackModel(
+            id: 'a1',
+            name: 'Audio 1',
+            trackType: TrackType.audio,
+            orderIndex: 1,
+          ),
+        ],
+      );
+
+      late _RecordingEditorNotifier notifier;
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [
+            projectRepositoryProvider
+                .overrideWith((ref) => _FakeProjectRepository()),
+            editorProvider.overrideWith((ref) {
+              notifier = _RecordingEditorNotifier(
+                ref,
+                const EditorState(durationMs: 18000, zoomLevel: 1.0),
+              );
+              return notifier;
+            }),
+            currentProjectProvider.overrideWith((ref) => project),
+          ],
+          child: MaterialApp(
+            theme: ThemeData.dark(),
+            home: const Scaffold(
+              body: SizedBox(
+                width: 1200,
+                height: 400,
+                child: TimelinePanel(),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pump(const Duration(milliseconds: 100));
+
+      final first = await tester.startGesture(const Offset(600, 124));
+      final second = await tester.startGesture(const Offset(700, 124));
+      await tester.pump(const Duration(milliseconds: 50));
+      await first.moveBy(const Offset(-60, 0));
+      await second.moveBy(const Offset(60, 0));
+      await tester.pump(const Duration(milliseconds: 100));
+
+      expect(notifier.state.zoomLevel, greaterThan(1.0),
+          reason: 'pinch should zoom');
+      expect(notifier.seeks, isEmpty, reason: 'pinch must not scrub');
+
+      await first.up();
+      await second.up();
+      await tester.pump(const Duration(milliseconds: 100));
+    });
+
+    testWidgets('tap at retimed clips end seeks there despite stale duration',
+        (tester) async {
+      // Post-retime timeline: clip 1 slowed to 0.5x (12s), later clips
+      // rippled right; the clips now end at 23s while the cached editor
+      // duration still says 18s.
+      const project = ProjectModel(
+        id: 'p1',
+        name: 'Test',
+        createdAt: 0,
+        updatedAt: 0,
+        width: 1920,
+        height: 1080,
+        fps: 30.0,
+        durationMs: 18000,
+        tracks: [
+          TrackModel(
+            id: 'v1',
+            name: 'Video 1',
+            trackType: TrackType.video,
+            orderIndex: 0,
+            clips: [
+              ClipModel(
+                  id: 'c1', assetId: 'a1', startMs: 0, durationMs: 12000),
+              ClipModel(
+                  id: 'c2', assetId: 'a2', startMs: 12000, durationMs: 6000),
+              ClipModel(
+                  id: 'c3', assetId: 'a3', startMs: 18000, durationMs: 5000),
+            ],
+          ),
+          TrackModel(
+            id: 'a1',
+            name: 'Audio 1',
+            trackType: TrackType.audio,
+            orderIndex: 1,
+          ),
+        ],
+      );
+
+      late _RecordingEditorNotifier notifier;
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [
+            projectRepositoryProvider
+                .overrideWith((ref) => _FakeProjectRepository()),
+            editorProvider.overrideWith((ref) {
+              notifier = _RecordingEditorNotifier(
+                ref,
+                const EditorState(durationMs: 18000, zoomLevel: 0.2),
+              );
+              return notifier;
+            }),
+            currentProjectProvider.overrideWith((ref) => project),
+          ],
+          child: MaterialApp(
+            theme: ThemeData.dark(),
+            home: const Scaffold(
+              body: SizedBox(
+                width: 1200,
+                height: 400,
+                child: TimelinePanel(),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pump(const Duration(milliseconds: 100));
+
+      // Audio row tap at the visual end of the retimed clips:
+      // header 120 + 23000ms * 0.02px/ms = x=580.
+      await tester.tapAt(const Offset(580, 124));
+      await tester.pump(const Duration(milliseconds: 100));
+
+      expect(notifier.seeks, isNotEmpty);
+      expect(notifier.seeks.last, equals(23000),
+          reason: 'clamp must follow the retimed clips end (23s), '
+              'not the stale cached duration (18s)');
+    });
+
     testWidgets('zoom in button tap works', (tester) async {
       await pumpTimeline(
         tester,
@@ -450,12 +864,38 @@ void main() {
   });
 }
 
+/// Slow multi-step drag (like a finger scrub): ~8px moves with
+/// pumped time between them. Fine steps matter: accepting past a
+/// slop threshold must happen several events before the competing
+/// recognizer's larger threshold, as with a real finger.
+Future<void> _slowDrag(
+  WidgetTester tester,
+  Offset start,
+  Offset totalDelta,
+) async {
+  final steps = (totalDelta.distance / 8).round().clamp(12, 200);
+  final gesture = await tester.startGesture(start);
+  for (var i = 0; i < steps; i++) {
+    await gesture.moveBy(totalDelta / steps.toDouble());
+    await tester.pump(const Duration(milliseconds: 100));
+  }
+  await gesture.up();
+  await tester.pump(const Duration(milliseconds: 100));
+}
+
 /// Records clip moves without touching the Rust engine.
 class _RecordingEditorNotifier extends _TestEditorNotifier {
   _RecordingEditorNotifier(Ref ref, EditorState initialState)
       : super(ref, initialState);
 
   final List<(String, int)> moves = [];
+  final List<int> seeks = [];
+
+  @override
+  void seekTo(int timeMs) {
+    seeks.add(timeMs);
+    super.seekTo(timeMs);
+  }
 
   @override
   Future<void> moveClip({
@@ -563,4 +1003,11 @@ class _FakeProjectRepository implements ProjectRepository {
 
   @override
   Future<void> deleteProject(String projectId) async {}
+
+  @override
+  Future<TemplateProjectInstantiation> instantiateTemplateProject({
+    required String templateId,
+    required Map<String, String> assignments,
+  }) =>
+      throw UnimplementedError();
 }

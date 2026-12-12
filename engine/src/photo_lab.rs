@@ -12,6 +12,21 @@ const MAX_CURVE_POINTS: usize = 8;
 /// Centre hue (degrees) of each HSL mixer band, in recipe order:
 /// red, orange, yellow, green, aqua, blue, purple, magenta.
 const HSL_BAND_CENTERS: [f32; 8] = [0.0, 30.0, 60.0, 120.0, 180.0, 240.0, 270.0, 300.0];
+/// Side (pixels) of one cell in the downscaled luminance grid that feeds
+/// the Clarity/Texture local-contrast blur. A 24 MP frame needs a
+/// ~1500x1000 f32 grid (~6 MB per map), never a second full-res buffer.
+const BLUR_GRID_CELL: u32 = 4;
+/// Box-blur radii in grid cells: Texture works on fine detail (one cell,
+/// ~4 px), Clarity on broader local contrast (four cells, ~16 px).
+const TEXTURE_BLUR_RADIUS_CELLS: usize = 1;
+const CLARITY_BLUR_RADIUS_CELLS: usize = 4;
+/// Linear-stage strengths: the most a slider at +/-1 can move a pixel.
+/// Clarity/Texture scale the (luma - blurred luma) detail term; Vignette
+/// scales the corner falloff; Grain is the peak encoded-space offset.
+const CLARITY_STRENGTH: f32 = 0.5;
+const TEXTURE_STRENGTH: f32 = 0.4;
+const VIGNETTE_STRENGTH: f32 = 0.75;
+const GRAIN_STRENGTH: f32 = 0.12;
 
 #[derive(Debug, Clone, Copy, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -254,6 +269,107 @@ fn apply_hsl(rgb: [f32; 3], hsl: &PhotoHsl) -> [f32; 3] {
     hsl_to_rgb([hue, saturation, lightness])
 }
 
+/// Smoothstep on `edge0..=edge1` clamped to 0..1: 0 below the range,
+/// 1 above it, cubic Hermite in between.
+fn smoothstep01(edge0: f32, edge1: f32, value: f32) -> f32 {
+    let t = ((value - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Additive linear-light tone delta shared by every channel, derived
+/// from the pixel luminance. The weights are indexed by perceptual
+/// luminance `sqrt(l)` (a gamma-1/2 approximation), so the bands line
+/// up with what the eye calls shadow/midtone/highlight in the encoded
+/// image rather than clustering at the top of the linear range:
+///
+/// * Shadows  (+/-0.35): weight `1 - smoothstep(0.00, 0.50, sqrt(l))` —
+///   full strength at black, gone by encoded mid-grey, so +1 lifts
+///   shadows and grips them at -1 without touching whites.
+/// * Highlights (+/-0.35): weight `smoothstep(0.50, 1.00, sqrt(l))` —
+///   the mirror image in the upper half.
+/// * Blacks (+/-0.25): weight `1 - smoothstep(0.00, 0.25, sqrt(l))` —
+///   moves the black point: +1 raises near-blacks, -1 crushes them.
+/// * Whites (+/-0.25): weight `smoothstep(0.75, 1.00, sqrt(l))` —
+///   moves the white point: +1 pushes near-whites toward clipping,
+///   -1 pulls the top end down to grey.
+///
+/// Adding the same delta to R/G/B preserves channel differences (hue);
+/// the existing contrast stage clamps the result into 0..1.
+fn tone_delta(luminance: f32, recipe: &PhotoRecipe) -> f32 {
+    let l = luminance.clamp(0.0, 1.0).sqrt();
+    recipe.shadows * 0.35 * (1.0 - smoothstep01(0.0, 0.5, l))
+        + recipe.highlights * 0.35 * smoothstep01(0.5, 1.0, l)
+        + recipe.blacks * 0.25 * (1.0 - smoothstep01(0.0, 0.25, l))
+        + recipe.whites * 0.25 * smoothstep01(0.75, 1.0, l)
+}
+
+/// Separable box blur (edge-replicated) over the low-res luminance grid.
+/// Direct summation is fine at grid sizes: at most ~1.5 M cells times a
+/// 9-tap window per pass.
+fn box_blur_grid(source: &[f32], width: usize, height: usize, radius: usize) -> Vec<f32> {
+    if radius == 0 || width == 0 || height == 0 {
+        return source.to_vec();
+    }
+    let span = (2 * radius + 1) as f32;
+    let mut tmp = vec![0.0; source.len()];
+    for y in 0..height {
+        for x in 0..width {
+            let mut sum = 0.0;
+            for k in -(radius as i32)..=(radius as i32) {
+                let sx = (x as i32 + k).clamp(0, width as i32 - 1) as usize;
+                sum += source[y * width + sx];
+            }
+            tmp[y * width + x] = sum / span;
+        }
+    }
+    let mut blurred = vec![0.0; source.len()];
+    for y in 0..height {
+        for x in 0..width {
+            let mut sum = 0.0;
+            for k in -(radius as i32)..=(radius as i32) {
+                let sy = (y as i32 + k).clamp(0, height as i32 - 1) as usize;
+                sum += tmp[sy * width + x];
+            }
+            blurred[y * width + x] = sum / span;
+        }
+    }
+    blurred
+}
+
+/// Bilinear sample of a blurred grid at fractional cell coordinates
+/// (already centred: pixel centre maps to `(px + 0.5) / cell - 0.5`).
+fn sample_grid(grid: &[f32], width: usize, height: usize, gx: f32, gy: f32) -> f32 {
+    let x = gx.clamp(0.0, (width - 1) as f32);
+    let y = gy.clamp(0.0, (height - 1) as f32);
+    let x0 = x.floor() as usize;
+    let y0 = y.floor() as usize;
+    let x1 = (x0 + 1).min(width - 1);
+    let y1 = (y0 + 1).min(height - 1);
+    let fx = x - x0 as f32;
+    let fy = y - y0 as f32;
+    let top = grid[y0 * width + x0] * (1.0 - fx) + grid[y0 * width + x1] * fx;
+    let bottom = grid[y1 * width + x0] * (1.0 - fx) + grid[y1 * width + x1] * fx;
+    top * (1.0 - fy) + bottom * fy
+}
+
+/// Deterministic grain hash in 0..1 derived only from the rendered
+/// pixel coordinates (integer avalanche mix). Same coordinates always
+/// produce the same value, so re-renders at one size are byte-stable
+/// and preview/export share the same distribution and mean; there is
+/// no RNG state anywhere in the render path.
+fn grain_unit(x: u32, y: u32) -> f32 {
+    let mut hash = x
+        .wrapping_mul(0x8da6_b343)
+        .wrapping_add(y.wrapping_mul(0xd816_3841))
+        .wrapping_add(0x9e37_79b9);
+    hash ^= hash >> 16;
+    hash = hash.wrapping_mul(0x7feb_352d);
+    hash ^= hash >> 15;
+    hash = hash.wrapping_mul(0x846c_a68b);
+    hash ^= hash >> 16;
+    (hash >> 8) as f32 / 16_777_216.0
+}
+
 fn deserialize_masks<'de, D>(deserializer: D) -> Result<Vec<PhotoMask>, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -281,6 +397,31 @@ pub struct PhotoRecipe {
     pub contrast: f32,
     pub saturation: f32,
     pub warmth: f32,
+    /// Tone controls (-1..1 unless noted); all neutral 0 in legacy
+    /// recipes. Highlights/Shadows/Whites/Blacks are smooth
+    /// per-luminance linear deltas applied before contrast (see
+    /// `tone_delta`); Vibrance scales saturation by
+    /// `1 + value * (1 - current saturation)`; Clarity/Texture add
+    /// scaled (luma - blurred luma) detail; Vignette darkens (+) or
+    /// brightens (-) the corners; Grain is 0..1 monochrome grain.
+    #[serde(default)]
+    pub highlights: f32,
+    #[serde(default)]
+    pub shadows: f32,
+    #[serde(default)]
+    pub whites: f32,
+    #[serde(default)]
+    pub blacks: f32,
+    #[serde(default)]
+    pub vibrance: f32,
+    #[serde(default)]
+    pub clarity: f32,
+    #[serde(default)]
+    pub texture: f32,
+    #[serde(default)]
+    pub vignette: f32,
+    #[serde(default)]
+    pub grain: f32,
     #[serde(default, alias = "mask", deserialize_with = "deserialize_masks")]
     pub masks: Vec<PhotoMask>,
     #[serde(default)]
@@ -308,9 +449,22 @@ impl PhotoRecipe {
             || top + height > 1.000000001
             || self.quarter_turns > 3
             || !(-3.0..=3.0).contains(&self.exposure)
-            || ![self.contrast, self.saturation, self.warmth]
-                .into_iter()
-                .all(|value| (-1.0..=1.0).contains(&value))
+            || ![
+                self.contrast,
+                self.saturation,
+                self.warmth,
+                self.highlights,
+                self.shadows,
+                self.whites,
+                self.blacks,
+                self.vibrance,
+                self.clarity,
+                self.texture,
+                self.vignette,
+            ]
+            .into_iter()
+            .all(|value| (-1.0..=1.0).contains(&value))
+            || !(0.0..=1.0).contains(&self.grain)
             || self.masks.len() > MAX_PHOTO_MASKS
             || self.masks.iter().any(|mask| !mask.is_valid())
             || self.clone_spots.len() > MAX_CLONE_SPOTS
@@ -458,8 +612,12 @@ pub fn render(
         curve_lut(&recipe.curves.blue),
     ];
     let hsl_neutral = recipe.hsl.is_neutral();
-    let adjust = |(index, pixel): (usize, &[u16])| -> [u8; 4] {
-        let gain = if masks.is_empty() {
+    // Global exposure times the summed mask stops for one rendered
+    // pixel. Shared by the Clarity/Texture blur-map pre-pass and the
+    // main pass, so local detail is measured against the same gain
+    // the pixel is drawn with.
+    let pixel_gain = |index: usize| -> f32 {
+        if masks.is_empty() {
             gain
         } else {
             let mut u = ((index % width as usize) as f32 + 0.5) / width as f32;
@@ -504,21 +662,132 @@ pub fn render(
                 })
                 .sum();
             gain * stops.exp2()
+        }
+    };
+    // Encoded (sRGB) sample -> linear light, scaled by `scale`.
+    let decode_linear = |code: u16, scale: f32| -> f32 {
+        let sample = f32::from(code) / 65535.0;
+        let linear = if sample <= 0.04045 {
+            sample / 12.92
+        } else {
+            ((sample + 0.055) / 1.055).powf(2.4)
         };
-        let [r, g, b] = [pixel[0], pixel[1], pixel[2]].map(|code| {
-            let sample = f32::from(code) / 65535.0;
-            let linear = if sample <= 0.04045 {
-                sample / 12.92
+        linear * scale
+    };
+    // Clarity/Texture: box-average the tone-adjusted luminance into a
+    // low-res grid once, box-blur the grid at the Texture (fine) and
+    // Clarity (wide) radii, and upsample bilinearly in the main pass.
+    // Both sliders neutral skips the pre-pass entirely.
+    let needs_clarity = recipe.clarity != 0.0;
+    let needs_texture = recipe.texture != 0.0;
+    let (clarity_map, texture_map, blur_width, blur_height) =
+        if needs_clarity || needs_texture {
+            let blur_width = width.div_ceil(BLUR_GRID_CELL) as usize;
+            let blur_height = height.div_ceil(BLUR_GRID_CELL) as usize;
+            let mut grid = vec![0.0f32; blur_width * blur_height];
+            for (index, pixel) in image.as_raw().chunks_exact(4).enumerate() {
+                let with_gain = pixel_gain(index);
+                let [r, g, b] = [pixel[0], pixel[1], pixel[2]]
+                    .map(|code| decode_linear(code, with_gain));
+                let r = r * (1.0 + recipe.warmth * 0.18);
+                let b = b * (1.0 - recipe.warmth * 0.18);
+                let luminance = r * 0.2126 + g * 0.7152 + b * 0.0722;
+                let cell_x = ((index % width as usize) as u32 / BLUR_GRID_CELL) as usize;
+                let cell_y = ((index / width as usize) as u32 / BLUR_GRID_CELL) as usize;
+                grid[cell_y * blur_width + cell_x] += luminance + tone_delta(luminance, &recipe);
+            }
+            for cell_y in 0..blur_height {
+                let cell_height = (height
+                    .min((cell_y as u32 + 1) * BLUR_GRID_CELL)
+                    - cell_y as u32 * BLUR_GRID_CELL) as f32;
+                for cell_x in 0..blur_width {
+                    let cell_width = (width
+                        .min((cell_x as u32 + 1) * BLUR_GRID_CELL)
+                        - cell_x as u32 * BLUR_GRID_CELL) as f32;
+                    grid[cell_y * blur_width + cell_x] /= cell_width * cell_height;
+                }
+            }
+            let texture_map = if needs_texture {
+                box_blur_grid(&grid, blur_width, blur_height, TEXTURE_BLUR_RADIUS_CELLS)
             } else {
-                ((sample + 0.055) / 1.055).powf(2.4)
+                Vec::new()
             };
-            linear * gain
-        });
+            let clarity_map = if needs_clarity {
+                box_blur_grid(&grid, blur_width, blur_height, CLARITY_BLUR_RADIUS_CELLS)
+            } else {
+                Vec::new()
+            };
+            (clarity_map, texture_map, blur_width, blur_height)
+        } else {
+            (Vec::new(), Vec::new(), 0, 0)
+        };
+    let adjust = |(index, pixel): (usize, &[u16])| -> [u8; 4] {
+        let with_gain = pixel_gain(index);
+        let [r, g, b] = [pixel[0], pixel[1], pixel[2]]
+            .map(|code| decode_linear(code, with_gain));
         let r = r * (1.0 + recipe.warmth * 0.18);
         let b = b * (1.0 - recipe.warmth * 0.18);
         let luminance = r * 0.2126 + g * 0.7152 + b * 0.0722;
+        // Highlights/Shadows/Whites/Blacks: one luminance-weighted
+        // delta (see `tone_delta`) added to every channel, before
+        // contrast, so hue survives and only tonal placement moves.
+        let tone = tone_delta(luminance, &recipe);
+        let [mut r, mut g, mut b] = [r + tone, g + tone, b + tone];
+        // Clarity/Texture local contrast: detail is how far the pixel
+        // sits from its blurred neighbourhood mean; adding it back
+        // scaled by the slider pushes edges apart (+), or together
+        // when negative (softer local contrast).
+        if needs_clarity || needs_texture {
+            let gx = ((index % width as usize) as f32 + 0.5) / BLUR_GRID_CELL as f32 - 0.5;
+            let gy = ((index / width as usize) as f32 + 0.5) / BLUR_GRID_CELL as f32 - 0.5;
+            let toned = luminance + tone;
+            let mut detail = 0.0;
+            if needs_clarity {
+                detail += recipe.clarity
+                    * CLARITY_STRENGTH
+                    * (toned - sample_grid(&clarity_map, blur_width, blur_height, gx, gy));
+            }
+            if needs_texture {
+                detail += recipe.texture
+                    * TEXTURE_STRENGTH
+                    * (toned - sample_grid(&texture_map, blur_width, blur_height, gx, gy));
+            }
+            r += detail;
+            g += detail;
+            b += detail;
+        }
+        // Vignette: radial falloff from the rendered centre (0) to the
+        // corner (1); + darkens corners, - brightens them, maximum
+        // VIGNETTE_STRENGTH at the corner for a slider at +/-1.
+        if recipe.vignette != 0.0 {
+            let u = ((index % width as usize) as f32 + 0.5) / width as f32;
+            let v = ((index / width as usize) as f32 + 0.5) / height as f32;
+            let radius = (((u - 0.5) * (u - 0.5) + (v - 0.5) * (v - 0.5)).sqrt()
+                / std::f32::consts::FRAC_1_SQRT_2)
+                .clamp(0.0, 1.0);
+            let factor = 1.0 - recipe.vignette * VIGNETTE_STRENGTH * smoothstep01(0.0, 1.0, radius);
+            r *= factor;
+            g *= factor;
+            b *= factor;
+        }
+        let luminance = r * 0.2126 + g * 0.7152 + b * 0.0722;
+        // Vibrance: the saturation multiplier grows by
+        // `vibrance * (1 - current saturation)`, where current
+        // saturation is the HSB ratio (max-min)/max of this pixel.
+        // Muted pixels have room to gain colour; already-saturated
+        // pixels (ratio near 1, e.g. skin-adjacent saturated colour)
+        // are progressively protected, in both directions.
+        let brightest = r.max(g).max(b);
+        let darkest = r.min(g).min(b);
+        let current_saturation = if brightest > 0.0 {
+            ((brightest - darkest) / brightest).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let saturation_factor =
+            (1.0 + recipe.saturation) * (1.0 + recipe.vibrance * (1.0 - current_saturation));
         let encoded = [r, g, b].map(|sample| {
-            let saturated = luminance + (sample - luminance) * (1.0 + recipe.saturation);
+            let saturated = luminance + (sample - luminance) * saturation_factor;
             let contrasted = (saturated - 0.18) * (1.0 + recipe.contrast) + 0.18;
             let linear = contrasted.clamp(0.0, 1.0);
             if linear <= 0.0031308 {
@@ -537,8 +806,19 @@ pub fn render(
             curved[channel] =
                 sample_lut(&channel_luts[channel], sample_lut(&master_lut, encoded[channel]));
         }
+        // Grain last, in encoded space after the curves: one
+        // monochrome offset (identical on R/G/B, so no colour speckle)
+        // from the deterministic per-pixel hash. Uniform in
+        // +/-GRAIN_STRENGTH at grain=1, so the mean is preserved.
+        let grain = if recipe.grain == 0.0 {
+            0.0
+        } else {
+            let px = (index % width as usize) as u32;
+            let py = (index / width as usize) as u32;
+            (grain_unit(px, py) - 0.5) * 2.0 * recipe.grain * GRAIN_STRENGTH
+        };
         let [r, g, b] =
-            curved.map(|sample| (sample.clamp(0.0, 1.0) * 255.0).round() as u8);
+            curved.map(|sample| ((sample + grain).clamp(0.0, 1.0) * 255.0).round() as u8);
         [r, g, b, ((u32::from(pixel[3]) + 128) / 257) as u8]
     };
 

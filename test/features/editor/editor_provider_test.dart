@@ -1,6 +1,67 @@
+import 'package:editors_pro/data/models/project_model.dart';
 import 'package:editors_pro/features/editor/providers/editor_provider.dart';
+import 'package:editors_pro/features/projects/providers/project_provider.dart';
+import 'package:editors_pro/src/rust/api/bridge_api.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+
+/// Fake engine carrying a persisted master fader gain, used to verify the
+/// editor restores it on init and pushes fader changes back to the engine.
+class _MasterVolumeApi extends EditorsProEngineApi {
+  _MasterVolumeApi({this.storedMasterVolume = 0.35}) : super.noOp();
+
+  final double storedMasterVolume;
+  final List<double> pushedVolumes = [];
+
+  @override
+  Future<void> setMasterVolume({required double volume}) async {
+    pushedVolumes.add(volume);
+  }
+
+  @override
+  Future<ProjectInfo?> getProjectInfo() async => ProjectInfo(
+        id: 'native-project',
+        name: 'Editing',
+        width: 1280,
+        height: 720,
+        fps: 30,
+        masterVolume: storedMasterVolume,
+      );
+
+  @override
+  Future<BigInt> getTimelineDuration() async => BigInt.zero;
+
+  @override
+  Future<bool> isGpuAvailable() async => false;
+
+  @override
+  Future<GpuInfo> getGpuInfo() => throw UnimplementedError();
+}
+
+/// Fake engine whose timeline end grows by 5s when a speed curve is
+/// applied (the on-device 0.5x retime repro: 18s project → 23s).
+class _SpeedApi extends EditorsProEngineApi {
+  _SpeedApi() : super.noOp();
+
+  int timelineDurationMs = 18000;
+  final List<double> appliedSpeeds = [];
+
+  @override
+  Future<void> setClipSpeedCurve({
+    required String clipId,
+    required BridgeSpeedCurve curve,
+  }) async {
+    appliedSpeeds.add(curve.segments.first.startSpeed);
+    timelineDurationMs = 23000;
+  }
+
+  @override
+  Future<BigInt> getTimelineDuration() async =>
+      BigInt.from(timelineDurationMs);
+
+  @override
+  Future<ProjectInfo?> getProjectInfo() async => null;
+}
 
 void main() {
   group('EditorState', () {
@@ -172,19 +233,6 @@ void main() {
       );
     });
 
-    test('setPlaybackSpeed clamps to 0.25-4.0', () {
-      final notifier = container.read(editorProvider.notifier);
-
-      notifier.setPlaybackSpeed(0.1);
-      expect(container.read(editorProvider).playbackSpeed, equals(0.25));
-
-      notifier.setPlaybackSpeed(10.0);
-      expect(container.read(editorProvider).playbackSpeed, equals(4.0));
-
-      notifier.setPlaybackSpeed(1.5);
-      expect(container.read(editorProvider).playbackSpeed, equals(1.5));
-    });
-
     test('selectClip sets selectedClipId and shows inspector', () {
       final notifier = container.read(editorProvider.notifier);
 
@@ -306,6 +354,128 @@ void main() {
       expect(container.read(editorProvider).isPlaying, isFalse);
 
       container.dispose();
+    });
+  });
+
+  group('EditorNotifier master fader (with engine)', () {
+    test('initialize restores the persisted master volume from the engine',
+        () async {
+      final api = _MasterVolumeApi(storedMasterVolume: 0.35);
+      final container = ProviderContainer(overrides: [
+        editorProvider
+            .overrideWith((ref) => EditorNotifier(ref, engineApi: api)),
+      ]);
+      addTearDown(container.dispose);
+
+      await container.read(editorProvider.notifier).initialize();
+
+      expect(container.read(editorProvider).masterVolume, equals(0.35));
+    });
+
+    test('setMasterVolume pushes the clamped gain to the engine', () async {
+      final api = _MasterVolumeApi(storedMasterVolume: 1.0);
+      final container = ProviderContainer(overrides: [
+        editorProvider
+            .overrideWith((ref) => EditorNotifier(ref, engineApi: api)),
+      ]);
+      addTearDown(container.dispose);
+      final notifier = container.read(editorProvider.notifier);
+
+      notifier.setMasterVolume(0.6);
+      expect(container.read(editorProvider).masterVolume, equals(0.6));
+
+      notifier.setMasterVolume(1.5);
+      expect(container.read(editorProvider).masterVolume, equals(1.0));
+
+      await Future<void>.delayed(Duration.zero);
+      expect(api.pushedVolumes, equals([0.6, 1.0]));
+    });
+  });
+
+  group('EditorNotifier speed retime duration sync (with engine)', () {
+    ProviderContainer speedContainer(_SpeedApi api) {
+      final container = ProviderContainer(overrides: [
+        editorProvider
+            .overrideWith((ref) => EditorNotifier(ref, engineApi: api)),
+      ]);
+      addTearDown(container.dispose);
+      return container;
+    }
+
+    test('setClipSpeed refreshes the editor duration after retime',
+        () async {
+      final api = _SpeedApi();
+      final container = speedContainer(api);
+      final notifier = container.read(editorProvider.notifier);
+      notifier.setDuration(18000);
+
+      final ok = await notifier.setClipSpeed('clip1', 0.5);
+
+      expect(ok, isTrue);
+      expect(api.appliedSpeeds, equals([0.5]));
+      expect(container.read(editorProvider).durationMs, equals(23000),
+          reason: 'duration label/clamp must follow the retimed end');
+    });
+
+    test('setClipSpeedCurve refreshes the editor duration after retime',
+        () async {
+      final api = _SpeedApi();
+      final container = speedContainer(api);
+      final notifier = container.read(editorProvider.notifier);
+      notifier.setDuration(18000);
+
+      final ok = await notifier.setClipSpeedCurve('clip1', [
+        const BridgeSpeedSegment(
+          startMs: 0,
+          endMs: 6000,
+          startSpeed: 0.5,
+          endSpeed: 0.5,
+          easingName: 'Linear',
+        ),
+      ]);
+
+      expect(ok, isTrue);
+      expect(container.read(editorProvider).durationMs, equals(23000));
+    });
+
+    test('seekTo clamps to the synced clips end, not the stale duration',
+        () {
+      const retimedProject = ProjectModel(
+        id: 'p1',
+        name: 'Test',
+        createdAt: 0,
+        updatedAt: 0,
+        width: 1920,
+        height: 1080,
+        fps: 30,
+        durationMs: 18000,
+        tracks: [
+          TrackModel(
+            id: 'v1',
+            name: 'Video 1',
+            trackType: TrackType.video,
+            orderIndex: 0,
+            clips: [
+              ClipModel(
+                  id: 'c1', assetId: 'a1', startMs: 0, durationMs: 12000),
+              ClipModel(
+                  id: 'c2', assetId: 'a2', startMs: 12000, durationMs: 6000),
+              ClipModel(
+                  id: 'c3', assetId: 'a3', startMs: 18000, durationMs: 5000),
+            ],
+          ),
+        ],
+      );
+      final container = ProviderContainer(overrides: [
+        currentProjectProvider.overrideWith((ref) => retimedProject),
+      ]);
+      addTearDown(container.dispose);
+      final notifier = container.read(editorProvider.notifier);
+      notifier.setDuration(18000);
+
+      notifier.seekTo(99999);
+
+      expect(container.read(editorProvider).currentTimeMs, equals(23000));
     });
   });
 

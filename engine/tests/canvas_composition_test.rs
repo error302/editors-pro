@@ -370,6 +370,35 @@ fn directional_wipes_reveal_the_expected_part_of_the_canvas() {
     }
 }
 
+#[test]
+fn spatial_mask_wipes_reveal_expected_regions_and_survive_reopen() {
+    let (directory, mut engine, left, _) = two_clip_project(16, 16, 1_000);
+    let path = directory.path().join("mask_wipes.epp");
+    for (name, revealed, covered) in [
+        ("Circle Wipe", (8, 8), (0, 0)),
+        ("Diagonal Wipe", (0, 0), (15, 15)),
+        ("Clock Wipe", (8, 0), (7, 15)),
+    ] {
+        engine.add_transition(&left, name, 500, "out").unwrap();
+        engine.save_project(path.to_str().unwrap()).unwrap();
+        engine.load_project(path.to_str().unwrap()).unwrap();
+        let frame = engine.get_frame(1_000).unwrap();
+        let pixel = |(x, y): (usize, usize)| {
+            let offset = (y * 16 + x) * 4;
+            &frame.data[offset..offset + 4]
+        };
+        assert_eq!(pixel(revealed), &[0, 0, 255, 255], "{name} revealed");
+        assert_eq!(pixel(covered), &[255, 0, 0, 255], "{name} covered");
+        assert_eq!(engine.get_timeline_duration(), 2_000);
+    }
+    let catalog: Vec<String> = engine.get_transition_catalog().into_iter()
+        .map(|info| info.name).collect();
+    for name in ["Circle Wipe", "Diagonal Wipe", "Clock Wipe"] {
+        assert!(catalog.iter().any(|entry| entry == name),
+            "transition catalog must list {name}: {catalog:?}");
+    }
+}
+
 #[cfg(feature = "ffmpeg")]
 #[test]
 fn exported_wipe_reveals_two_distinct_regions_at_the_cut() {

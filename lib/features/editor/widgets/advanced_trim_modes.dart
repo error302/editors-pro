@@ -4,8 +4,12 @@ import '../../../core/theme/app_theme.dart';
 
 /// Phase F: Advanced Trim Modes toolbar.
 ///
-/// Exposes the four pro trim modes: Ripple, Roll, Slip, Slide.
-/// Each mode is a toolbar button; the active mode colors the toolbar.
+/// NOT WIRED (restored for reference): ripple/roll/slide/slip are already
+/// reachable as concrete operations (editor toolbar clip menu, mobile
+/// clip tools, Slip source panel) backed by engine trim ops. This widget
+/// is only a mode selector — on its own it changes no timeline behavior,
+/// and making it meaningful would require drag-mode plumbing through the
+/// timeline gesture handling. Do not surface it as a standalone control.
 ///
 /// The amateur move is to do everything with regular trim + ripple-delete.
 /// The pro move is to use the right trim mode for the job — ripple to

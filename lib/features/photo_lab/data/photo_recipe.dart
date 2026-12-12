@@ -39,6 +39,44 @@ class PhotoCrop {
   }
 }
 
+/// Centered crop with aspect ratio [ratio] (width / height) for a
+/// [sourceWidth] x [sourceHeight] photo.
+///
+/// [PhotoCrop] coordinates are fractions of the original, unrotated image
+/// and the engine crops *before* applying [quarterTurns] (see the crop in
+/// `engine/src/photo_lab.rs`), so [ratio] is the aspect of the displayed /
+/// exported result: with an odd quarter turn the stored crop uses the
+/// reciprocal ratio in original pixels, which rotates back to [ratio].
+/// With quarterTurns 0 or 2 the stored pixel ratio equals [ratio] exactly.
+///
+/// One dimension spans the full source and the other is derived from it,
+/// so the ratio is preserved exactly in both landscape and portrait
+/// sources (the derived fraction clamps at 1.0 on the spanning axis
+/// instead of overflowing). The crop is centered on the slack axis.
+PhotoCrop centeredCropForAspectRatio({
+  required int sourceWidth,
+  required int sourceHeight,
+  required double ratio,
+  int quarterTurns = 0,
+}) {
+  if (sourceWidth <= 0 || sourceHeight <= 0) {
+    throw ArgumentError('Source dimensions must be positive');
+  }
+  if (!ratio.isFinite || ratio <= 0) {
+    throw ArgumentError.value(ratio, 'ratio', 'Must be positive and finite');
+  }
+  final sourceRatio = sourceWidth / sourceHeight;
+  final stored = quarterTurns.isOdd ? 1 / ratio : ratio;
+  final width = (stored / sourceRatio).clamp(0.0, 1.0);
+  final height = (sourceRatio / stored).clamp(0.0, 1.0);
+  return PhotoCrop(
+    left: (1 - width) / 2,
+    top: (1 - height) / 2,
+    width: width,
+    height: height,
+  );
+}
+
 enum PhotoMaskShape { radial, linear }
 
 /// Exposure applied around a point in the orientation-corrected original.
@@ -443,6 +481,164 @@ class PhotoHsl {
   }
 }
 
+/// The tone controls added after the original four adjustments:
+/// Highlights/Shadows/Whites/Blacks (-1..1 tonal placement), Vibrance
+/// (-1..1 selective saturation), Clarity/Texture (-1..1 local
+/// contrast), Vignette (-1 brighten .. +1 darken corners) and Grain
+/// (0..1). Captured as one value by a saved look so applying it
+/// replaces the whole grade, mirroring curves/HSL. The native engine in
+/// `engine/src/photo_lab.rs` defines the exact math per control.
+class PhotoToneControls {
+  const PhotoToneControls({
+    this.highlights = 0,
+    this.shadows = 0,
+    this.whites = 0,
+    this.blacks = 0,
+    this.vibrance = 0,
+    this.clarity = 0,
+    this.texture = 0,
+    this.vignette = 0,
+    this.grain = 0,
+  });
+
+  static const names = [
+    'highlights',
+    'shadows',
+    'whites',
+    'blacks',
+    'vibrance',
+    'clarity',
+    'texture',
+    'vignette',
+    'grain',
+  ];
+
+  final double highlights;
+  final double shadows;
+  final double whites;
+  final double blacks;
+  final double vibrance;
+  final double clarity;
+  final double texture;
+  final double vignette;
+  final double grain;
+
+  factory PhotoToneControls.capture(PhotoRecipe recipe) => PhotoToneControls(
+        highlights: recipe.highlights,
+        shadows: recipe.shadows,
+        whites: recipe.whites,
+        blacks: recipe.blacks,
+        vibrance: recipe.vibrance,
+        clarity: recipe.clarity,
+        texture: recipe.texture,
+        vignette: recipe.vignette,
+        grain: recipe.grain,
+      );
+
+  PhotoRecipe applyTo(PhotoRecipe recipe) => recipe.copyWith(
+        highlights: highlights,
+        shadows: shadows,
+        whites: whites,
+        blacks: blacks,
+        vibrance: vibrance,
+        clarity: clarity,
+        texture: texture,
+        vignette: vignette,
+        grain: grain,
+      );
+
+  bool get isNeutral =>
+      highlights == 0 &&
+      shadows == 0 &&
+      whites == 0 &&
+      blacks == 0 &&
+      vibrance == 0 &&
+      clarity == 0 &&
+      texture == 0 &&
+      vignette == 0 &&
+      grain == 0;
+
+  bool get isValid =>
+      [
+        highlights,
+        shadows,
+        whites,
+        blacks,
+        vibrance,
+        clarity,
+        texture,
+        vignette,
+      ].every((value) => value.isFinite && value.abs() <= 1) &&
+      grain.isFinite &&
+      grain >= 0 &&
+      grain <= 1;
+
+  /// Only non-neutral entries, so a neutral tone block adds nothing
+  /// to a recipe or look payload.
+  Map<String, Object> toJson() => {
+        if (highlights != 0) 'highlights': highlights,
+        if (shadows != 0) 'shadows': shadows,
+        if (whites != 0) 'whites': whites,
+        if (blacks != 0) 'blacks': blacks,
+        if (vibrance != 0) 'vibrance': vibrance,
+        if (clarity != 0) 'clarity': clarity,
+        if (texture != 0) 'texture': texture,
+        if (vignette != 0) 'vignette': vignette,
+        if (grain != 0) 'grain': grain,
+      };
+
+  factory PhotoToneControls.fromJson(Object? value) {
+    if (value == null) return const PhotoToneControls();
+    if (value is! Map) {
+      throw const FormatException('Invalid photo tone controls');
+    }
+    for (final key in value.keys) {
+      if (!names.contains(key)) {
+        throw const FormatException('Unknown photo tone control');
+      }
+    }
+    double read(String name) {
+      final entry = value[name];
+      if (entry == null) return 0;
+      if (entry is num) return entry.toDouble();
+      throw FormatException('Invalid photo tone value: $name');
+    }
+
+    final tone = PhotoToneControls(
+      highlights: read('highlights'),
+      shadows: read('shadows'),
+      whites: read('whites'),
+      blacks: read('blacks'),
+      vibrance: read('vibrance'),
+      clarity: read('clarity'),
+      texture: read('texture'),
+      vignette: read('vignette'),
+      grain: read('grain'),
+    );
+    if (!tone.isValid) {
+      throw const FormatException('Invalid photo tone controls');
+    }
+    return tone;
+  }
+
+  @override
+  bool operator ==(Object other) =>
+      other is PhotoToneControls &&
+      other.highlights == highlights &&
+      other.shadows == shadows &&
+      other.whites == whites &&
+      other.blacks == blacks &&
+      other.vibrance == vibrance &&
+      other.clarity == clarity &&
+      other.texture == texture &&
+      other.vignette == vignette &&
+      other.grain == grain;
+
+  @override
+  int get hashCode => Object.hash(highlights, shadows, whites, blacks, vibrance,
+      clarity, texture, vignette, grain);
+}
+
 class PhotoRecipe {
   const PhotoRecipe({
     this.crop = const PhotoCrop(),
@@ -453,6 +649,15 @@ class PhotoRecipe {
     this.contrast = 0,
     this.saturation = 0,
     this.warmth = 0,
+    this.highlights = 0,
+    this.shadows = 0,
+    this.whites = 0,
+    this.blacks = 0,
+    this.vibrance = 0,
+    this.clarity = 0,
+    this.texture = 0,
+    this.vignette = 0,
+    this.grain = 0,
     this.masks = const [],
     this.cloneSpots = const [],
     this.curves = const PhotoCurves(),
@@ -470,6 +675,15 @@ class PhotoRecipe {
   final double contrast;
   final double saturation;
   final double warmth;
+  final double highlights;
+  final double shadows;
+  final double whites;
+  final double blacks;
+  final double vibrance;
+  final double clarity;
+  final double texture;
+  final double vignette;
+  final double grain;
   final List<PhotoMask> masks;
   final List<PhotoCloneSpot> cloneSpots;
   final PhotoCurves curves;
@@ -487,8 +701,22 @@ class PhotoRecipe {
       cloneSpots.every((spot) => spot.isValid) &&
       curves.isValid &&
       hsl.isValid &&
-      [contrast, saturation, warmth]
-          .every((value) => value.isFinite && value.abs() <= 1);
+      [
+        contrast,
+        saturation,
+        warmth,
+        highlights,
+        shadows,
+        whites,
+        blacks,
+        vibrance,
+        clarity,
+        texture,
+        vignette,
+      ].every((value) => value.isFinite && value.abs() <= 1) &&
+      grain.isFinite &&
+      grain >= 0 &&
+      grain <= 1;
 
   PhotoRecipe copyWith({
     PhotoCrop? crop,
@@ -499,6 +727,15 @@ class PhotoRecipe {
     double? contrast,
     double? saturation,
     double? warmth,
+    double? highlights,
+    double? shadows,
+    double? whites,
+    double? blacks,
+    double? vibrance,
+    double? clarity,
+    double? texture,
+    double? vignette,
+    double? grain,
     List<PhotoMask>? masks,
     List<PhotoCloneSpot>? cloneSpots,
     PhotoCurves? curves,
@@ -513,6 +750,15 @@ class PhotoRecipe {
         contrast: contrast ?? this.contrast,
         saturation: saturation ?? this.saturation,
         warmth: warmth ?? this.warmth,
+        highlights: highlights ?? this.highlights,
+        shadows: shadows ?? this.shadows,
+        whites: whites ?? this.whites,
+        blacks: blacks ?? this.blacks,
+        vibrance: vibrance ?? this.vibrance,
+        clarity: clarity ?? this.clarity,
+        texture: texture ?? this.texture,
+        vignette: vignette ?? this.vignette,
+        grain: grain ?? this.grain,
         masks: masks == null ? this.masks : List.unmodifiable(masks),
         cloneSpots: cloneSpots == null
             ? this.cloneSpots
@@ -530,6 +776,15 @@ class PhotoRecipe {
         'contrast': contrast,
         'saturation': saturation,
         'warmth': warmth,
+        if (highlights != 0) 'highlights': highlights,
+        if (shadows != 0) 'shadows': shadows,
+        if (whites != 0) 'whites': whites,
+        if (blacks != 0) 'blacks': blacks,
+        if (vibrance != 0) 'vibrance': vibrance,
+        if (clarity != 0) 'clarity': clarity,
+        if (texture != 0) 'texture': texture,
+        if (vignette != 0) 'vignette': vignette,
+        if (grain != 0) 'grain': grain,
         if (masks.isNotEmpty)
           'masks': masks.map((mask) => mask.toJson()).toList(),
         if (cloneSpots.isNotEmpty)
@@ -543,6 +798,14 @@ class PhotoRecipe {
       throw const FormatException('Duplicate photo mask data');
     }
     final savedMasks = json['masks'] ?? json['mask'];
+    // Tone keys are optional: legacy recipes load them at neutral.
+    double toneValue(String name) {
+      final value = json[name];
+      if (value == null) return 0;
+      if (value is num) return value.toDouble();
+      throw FormatException('Invalid photo tone value: $name');
+    }
+
     final recipe = PhotoRecipe(
       crop: PhotoCrop.fromJson(json['crop'] as Map<String, dynamic>),
       quarterTurns: json['quarter_turns'] as int,
@@ -552,6 +815,15 @@ class PhotoRecipe {
       contrast: (json['contrast'] as num).toDouble(),
       saturation: (json['saturation'] as num).toDouble(),
       warmth: (json['warmth'] as num).toDouble(),
+      highlights: toneValue('highlights'),
+      shadows: toneValue('shadows'),
+      whites: toneValue('whites'),
+      blacks: toneValue('blacks'),
+      vibrance: toneValue('vibrance'),
+      clarity: toneValue('clarity'),
+      texture: toneValue('texture'),
+      vignette: toneValue('vignette'),
+      grain: toneValue('grain'),
       masks: switch (savedMasks) {
         null => const [],
         final List<dynamic> data when data.length <= maxMasks =>

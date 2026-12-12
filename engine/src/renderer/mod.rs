@@ -41,6 +41,27 @@ impl CompositedLayer {
         }
         let width = self.frame.width as usize;
         let height = self.frame.height as usize;
+        // Spatial-mask transitions (circle/diagonal/clock) reveal the
+        // incoming layer through the same predicate blend_frames uses, so
+        // the timeline path and the standalone blend agree per pixel.
+        if matches!(transition.transition_type,
+            TransitionType::CircleWipe | TransitionType::DiagonalWipe | TransitionType::ClockWipe)
+        {
+            for (index, (from, to)) in self.frame.data.chunks_exact_mut(4)
+                .zip(incoming.frame.data.chunks_exact(4)).enumerate()
+            {
+                let x = index % width;
+                let y = index / width;
+                if transition.transition_type.incoming_at(x, y, width, height, amount) {
+                    from.copy_from_slice(to);
+                    Self::scale_alpha(from, incoming.opacity);
+                } else {
+                    Self::scale_alpha(from, self.opacity);
+                }
+            }
+            self.opacity = 1.0;
+            return self;
+        }
         let Some((columns, rows)) = transition.transition_type.wipe_region(width, height, amount) else {
             return self.dissolve(incoming, amount);
         };

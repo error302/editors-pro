@@ -10,7 +10,7 @@ import 'photo_recipe.dart';
 
 class PhotoLook {
   const PhotoLook(this.id, this.name, this.adjustments,
-      {this.curves, this.hsl});
+      {this.curves, this.hsl, this.tone});
 
   final String id;
   final String name;
@@ -23,10 +23,16 @@ class PhotoLook {
   final PhotoCurves? curves;
   final PhotoHsl? hsl;
 
-  PhotoRecipe applyTo(PhotoRecipe base) => adjustments.apply(base).copyWith(
-        curves: curves ?? const PhotoCurves(),
-        hsl: hsl ?? const PhotoHsl(),
-      );
+  /// Tone controls captured with the look, same contract as
+  /// [curves]/[hsl]: null on built-in and legacy looks, which apply
+  /// with every tone control neutral.
+  final PhotoToneControls? tone;
+
+  PhotoRecipe applyTo(PhotoRecipe base) => (tone ?? const PhotoToneControls())
+      .applyTo(adjustments.apply(base).copyWith(
+            curves: curves ?? const PhotoCurves(),
+            hsl: hsl ?? const PhotoHsl(),
+          ));
 
   static final builtIn = List<PhotoLook>.unmodifiable([
     for (final (name, exposure, contrast, saturation, warmth) in const [
@@ -57,6 +63,7 @@ class PhotoLook {
         ],
         if (curves != null && !curves!.isIdentity) 'curves': curves!.toJson(),
         if (hsl != null && !hsl!.isNeutral) 'hsl': hsl!.toJson(),
+        if (tone != null && !tone!.isNeutral) 'tone': tone!.toJson(),
       };
 }
 
@@ -105,6 +112,7 @@ class PhotoLookStore {
           }),
           curves: recipe.curves,
           hsl: recipe.hsl,
+          tone: PhotoToneControls.capture(recipe),
         ),
       );
 
@@ -129,6 +137,7 @@ class PhotoLookStore {
       'changes',
       'curves',
       'hsl',
+      'tone',
     };
     if (data.length < 4 ||
         data.length > allowedKeys.length ||
@@ -151,6 +160,9 @@ class PhotoLookStore {
           ? PhotoCurves.fromJson(data['curves'])
           : null,
       hsl: data.containsKey('hsl') ? PhotoHsl.fromJson(data['hsl']) : null,
+      tone: data.containsKey('tone')
+          ? PhotoToneControls.fromJson(data['tone'])
+          : null,
     );
   }
 

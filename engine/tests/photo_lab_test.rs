@@ -19,11 +19,43 @@ fn recipe() -> PhotoRecipe {
         contrast: 0.0,
         saturation: 0.0,
         warmth: 0.0,
+        highlights: 0.0,
+        shadows: 0.0,
+        whites: 0.0,
+        blacks: 0.0,
+        vibrance: 0.0,
+        clarity: 0.0,
+        texture: 0.0,
+        vignette: 0.0,
+        grain: 0.0,
         masks: vec![],
         clone_spots: vec![],
         curves: PhotoCurves::default(),
         hsl: PhotoHsl::default(),
     }
+}
+
+/// Render `image` with `adjust` applied over the neutral recipe and
+/// return the decoded pixels. Each call needs a fresh output name.
+fn render_adjusted(
+    dir: &std::path::Path,
+    source_name: &str,
+    image: &RgbaImage,
+    output_name: &str,
+    adjust: impl Fn(PhotoRecipe) -> PhotoRecipe,
+) -> RgbaImage {
+    let source = dir.join(source_name);
+    image.save(&source).unwrap();
+    let output = dir.join(output_name);
+    photo_lab::render(
+        source.to_str().unwrap(),
+        output.to_str().unwrap(),
+        adjust(recipe()),
+        PhotoFormat::Png,
+        None,
+    )
+    .unwrap();
+    image::open(output).unwrap().into_rgba8()
 }
 
 #[test]
@@ -405,6 +437,279 @@ fn curves_and_hsl_mixer_match_between_preview_and_export() {
             invalid,
             PhotoFormat::Png,
             None,
+        )
+        .is_err());
+        assert!(!output.exists());
+    }
+}
+
+#[test]
+fn tone_sliders_move_only_their_tonal_ratios() {
+    let dir = tempfile::tempdir().unwrap();
+    // Horizontal bands: black, dark, mid, bright, near-white, white.
+    let bands = [0u8, 35, 110, 190, 240, 255];
+    let source = RgbaImage::from_fn(60, 120, |_, y| {
+        let value = bands[(y / 20) as usize];
+        Rgba([value, value, value, 255])
+    });
+    let neutral = render_adjusted(dir.path(), "tone.png", &source, "neutral.png", |r| r);
+    let at = |image: &RgbaImage, band: usize| {
+        i16::from(image.get_pixel(30, (band * 20 + 10) as u32)[0])
+    };
+    let render = |name: &str, adjust: fn(PhotoRecipe) -> PhotoRecipe| {
+        render_adjusted(dir.path(), "tone.png", &source, name, adjust)
+    };
+
+    // Shadows: +1 lifts the dark band, leaves white alone; -1 grips.
+    let lifted = render("shadows-up.png", |r| PhotoRecipe { shadows: 1.0, ..r });
+    assert!(at(&lifted, 1) > at(&neutral, 1) + 20, "{}", at(&lifted, 1));
+    assert_eq!(at(&lifted, 5), at(&neutral, 5));
+    let gripped = render("shadows-down.png", |r| PhotoRecipe { shadows: -1.0, ..r });
+    assert!(at(&gripped, 1) < at(&neutral, 1), "{}", at(&gripped, 1));
+
+    // Highlights: the mirror image.
+    let brightened = render("highlights-up.png", |r| PhotoRecipe { highlights: 1.0, ..r });
+    assert!(at(&brightened, 3) > at(&neutral, 3) + 8, "{}", at(&brightened, 3));
+    assert!((at(&brightened, 1) - at(&neutral, 1)).abs() <= 2);
+    let dimmed = render("highlights-down.png", |r| PhotoRecipe { highlights: -1.0, ..r });
+    assert!(at(&dimmed, 3) < at(&neutral, 3) - 8, "{}", at(&dimmed, 3));
+
+    // Whites move the top endpoint; Blacks move the bottom one.
+    let whitened = render("whites-up.png", |r| PhotoRecipe { whites: 1.0, ..r });
+    assert!(at(&whitened, 4) > at(&neutral, 4) + 5, "{}", at(&whitened, 4));
+    let greyed = render("whites-down.png", |r| PhotoRecipe { whites: -1.0, ..r });
+    assert!(at(&greyed, 4) < at(&neutral, 4) - 5, "{}", at(&greyed, 4));
+    assert!((at(&whitened, 1) - at(&neutral, 1)).abs() <= 2);
+    let crushed = render("blacks-down.png", |r| PhotoRecipe { blacks: -1.0, ..r });
+    assert!(at(&crushed, 1) < at(&neutral, 1) - 5, "{}", at(&crushed, 1));
+    let raised = render("blacks-up.png", |r| PhotoRecipe { blacks: 1.0, ..r });
+    assert!(at(&raised, 1) > at(&neutral, 1) + 10, "{}", at(&raised, 1));
+    assert_eq!(at(&raised, 5), at(&neutral, 5));
+}
+
+#[test]
+fn vibrance_boosts_muted_colour_more_than_saturated_colour() {
+    let dir = tempfile::tempdir().unwrap();
+    // Muted blue-grey on the left, saturated red on the right.
+    let source = RgbaImage::from_fn(80, 40, |x, _| {
+        if x < 40 {
+            Rgba([100, 120, 155, 255])
+        } else {
+            Rgba([210, 30, 30, 255])
+        }
+    });
+    let spread = |image: &RgbaImage, x: u32| {
+        let pixel = image.get_pixel(x, 20).0;
+        let brightest = pixel[0].max(pixel[1]).max(pixel[2]);
+        let darkest = pixel[0].min(pixel[1]).min(pixel[2]);
+        i16::from(brightest) - i16::from(darkest)
+    };
+    let neutral = render_adjusted(dir.path(), "vibrant.png", &source, "v-neutral.png", |r| r);
+    let boosted = render_adjusted(dir.path(), "vibrant.png", &source, "v-up.png", |r| {
+        PhotoRecipe { vibrance: 1.0, ..r }
+    });
+    let muted_gain = spread(&boosted, 20) as f32 / spread(&neutral, 20) as f32;
+    let saturated_gain = spread(&boosted, 60) as f32 / spread(&neutral, 60) as f32;
+    assert!(
+        muted_gain > saturated_gain + 0.15,
+        "muted {muted_gain} must out-gain saturated {saturated_gain}; neutral {:?}/{:?} boosted {:?}/{:?}",
+        neutral.get_pixel(20, 20).0,
+        neutral.get_pixel(60, 20).0,
+        boosted.get_pixel(20, 20).0,
+        boosted.get_pixel(60, 20).0
+    );
+    let reduced = render_adjusted(dir.path(), "vibrant.png", &source, "v-down.png", |r| {
+        PhotoRecipe { vibrance: -1.0, ..r }
+    });
+    assert!(spread(&reduced, 20) < spread(&neutral, 20) - 10);
+}
+
+#[test]
+fn clarity_and_texture_add_local_contrast_at_edges_and_fine_pattern() {
+    let dir = tempfile::tempdir().unwrap();
+    let halves = RgbaImage::from_fn(128, 64, |x, _| {
+        let value = if x < 64 { 70 } else { 185 };
+        Rgba([value, value, value, 255])
+    });
+    let neutral = render_adjusted(dir.path(), "edge.png", &halves, "edge-neutral.png", |r| r);
+    let clarity = render_adjusted(dir.path(), "edge.png", &halves, "edge-clarity.png", |r| {
+        PhotoRecipe { clarity: 1.0, ..r }
+    });
+    // Pixels adjacent to the edge are pushed away from their neighbour.
+    assert!(
+        i16::from(clarity.get_pixel(63, 32)[0]) < i16::from(neutral.get_pixel(63, 32)[0]) - 5,
+        "{} vs {}",
+        clarity.get_pixel(63, 32)[0],
+        neutral.get_pixel(63, 32)[0]
+    );
+    assert!(
+        i16::from(clarity.get_pixel(64, 32)[0]) > i16::from(neutral.get_pixel(64, 32)[0]) + 5,
+        "{} vs {}",
+        clarity.get_pixel(64, 32)[0],
+        neutral.get_pixel(64, 32)[0]
+    );
+    // Deep inside one side nothing changes.
+    assert_eq!(clarity.get_pixel(8, 32)[0], neutral.get_pixel(8, 32)[0]);
+
+    let checker = RgbaImage::from_fn(64, 64, |x, y| {
+        let value = if (x + y) % 2 == 0 { 85 } else { 175 };
+        Rgba([value, value, value, 255])
+    });
+    let plain = render_adjusted(dir.path(), "tex.png", &checker, "tex-neutral.png", |r| r);
+    let textured = render_adjusted(dir.path(), "tex.png", &checker, "tex-up.png", |r| {
+        PhotoRecipe { texture: 1.0, ..r }
+    });
+    assert!(textured.get_pixel(20, 20)[0] < plain.get_pixel(20, 20)[0] - 5);
+    assert!(textured.get_pixel(21, 20)[0] > plain.get_pixel(21, 20)[0] + 5);
+    let smoothed = render_adjusted(dir.path(), "tex.png", &checker, "tex-down.png", |r| {
+        PhotoRecipe { texture: -1.0, ..r }
+    });
+    assert!(smoothed.get_pixel(20, 20)[0] > plain.get_pixel(20, 20)[0] + 3);
+}
+
+#[test]
+fn vignette_darkens_corners_and_negative_brightens_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = RgbaImage::from_pixel(160, 120, Rgba([140, 140, 140, 255]));
+    let neutral = render_adjusted(dir.path(), "vig.png", &source, "vig-neutral.png", |r| r);
+    let dark = render_adjusted(dir.path(), "vig.png", &source, "vig-dark.png", |r| {
+        PhotoRecipe { vignette: 1.0, ..r }
+    });
+    let bright = render_adjusted(dir.path(), "vig.png", &source, "vig-bright.png", |r| {
+        PhotoRecipe { vignette: -1.0, ..r }
+    });
+    assert!(dark.get_pixel(2, 2)[0] < neutral.get_pixel(2, 2)[0] - 40);
+    assert!(bright.get_pixel(2, 2)[0] > neutral.get_pixel(2, 2)[0] + 20);
+    // Centre is untouched either way.
+    assert_eq!(dark.get_pixel(80, 60)[0], neutral.get_pixel(80, 60)[0]);
+    assert_eq!(bright.get_pixel(80, 60)[0], neutral.get_pixel(80, 60)[0]);
+}
+
+#[test]
+fn grain_is_deterministic_monochrome_and_preserves_the_mean() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = RgbaImage::from_pixel(96, 96, Rgba([128, 128, 128, 255]));
+    let grainy = |name: &str| {
+        render_adjusted(dir.path(), "grain.png", &source, name, |r| PhotoRecipe {
+            grain: 0.7,
+            ..r
+        })
+    };
+    let first = grainy("grain-a.png");
+    let second = grainy("grain-b.png");
+    assert_eq!(first.as_raw(), second.as_raw(), "re-renders must be identical");
+    let neutral = render_adjusted(dir.path(), "grain.png", &source, "grain-neutral.png", |r| r);
+    let mean = |image: &RgbaImage| {
+        let total: u64 = image.pixels().map(|p| u64::from(p[0])).sum();
+        total as f64 / image.pixels().count() as f64
+    };
+    assert!((mean(&first) - mean(&neutral)).abs() < 3.0, "{} vs {}", mean(&first), mean(&neutral));
+    // Most pixels move, none gain colour speckle, neighbours differ.
+    let moved = first
+        .pixels()
+        .zip(neutral.pixels())
+        .filter(|(grainy, plain)| grainy[0] != plain[0])
+        .count();
+    assert!(moved > source.pixels().count() / 2, "{moved}");
+    for pixel in first.pixels() {
+        assert_eq!(pixel[0], pixel[1]);
+        assert_eq!(pixel[1], pixel[2]);
+    }
+    assert_ne!(first.get_pixel(10, 10)[0], first.get_pixel(11, 10)[0]);
+}
+
+#[test]
+fn tone_controls_match_between_preview_and_export() {
+    let dir = tempfile::tempdir().unwrap();
+    let source_path = dir.path().join("parity.png");
+    // Uniform halves: the preview downscale resamples each half to
+    // the same colour the export samples, so any preview/export gap
+    // is the tone pipeline's, not the thumbnail filter's. The sample
+    // points sit well inside the left half, beyond the clarity blur.
+    RgbaImage::from_fn(160, 90, |x, _| {
+        if x < 80 {
+            Rgba([100, 120, 155, 255])
+        } else {
+            Rgba([210, 30, 30, 255])
+        }
+    })
+    .save(&source_path)
+    .unwrap();
+    let recipe = PhotoRecipe {
+        highlights: 0.6,
+        shadows: 0.5,
+        whites: 0.2,
+        blacks: -0.3,
+        vibrance: 0.7,
+        clarity: 0.5,
+        texture: 0.4,
+        vignette: 0.6,
+        ..recipe()
+    };
+    let large = dir.path().join("export.png");
+    let small = dir.path().join("preview.png");
+    photo_lab::render(
+        source_path.to_str().unwrap(),
+        large.to_str().unwrap(),
+        recipe.clone(),
+        PhotoFormat::Png,
+        None,
+    )
+    .unwrap();
+    photo_lab::render(
+        source_path.to_str().unwrap(),
+        small.to_str().unwrap(),
+        recipe,
+        PhotoFormat::Png,
+        Some(80),
+    )
+    .unwrap();
+    let export = image::open(large).unwrap().into_rgba8();
+    let preview = image::open(small).unwrap().into_rgba8();
+    // Same relative position, well away from any edge blur reaches.
+    let (preview_pixel, export_pixel) = (preview.get_pixel(20, 22).0, export.get_pixel(40, 44).0);
+    for channel in 0..3 {
+        assert!(
+            (i16::from(preview_pixel[channel]) - i16::from(export_pixel[channel])).abs() <= 3,
+            "{preview_pixel:?} vs {export_pixel:?}"
+        );
+    }
+}
+
+#[test]
+fn legacy_recipe_json_loads_tone_controls_at_neutral_and_invalid_is_rejected() {
+    let legacy: PhotoRecipe = serde_json::from_value(serde_json::json!({
+        "crop": {"left": 0.0, "top": 0.0, "width": 1.0, "height": 1.0},
+        "quarter_turns": 0,
+        "flip_horizontal": false,
+        "flip_vertical": false,
+        "exposure": 0.0,
+        "contrast": 0.0,
+        "saturation": 0.0,
+        "warmth": 0.0
+    }))
+    .unwrap();
+    assert_eq!(legacy.highlights, 0.0);
+    assert_eq!(legacy.shadows, 0.0);
+    assert_eq!(legacy.grain, 0.0);
+
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("invalid-tone.png");
+    RgbaImage::from_pixel(8, 8, Rgba([10, 20, 30, 255])).save(&source).unwrap();
+    for invalid in [
+        PhotoRecipe { highlights: 1.5, ..recipe() },
+        PhotoRecipe { clarity: f32::NAN, ..recipe() },
+        PhotoRecipe { grain: -0.1, ..recipe() },
+        PhotoRecipe { grain: 1.1, ..recipe() },
+        PhotoRecipe { vignette: -2.0, ..recipe() },
+    ] {
+        let output = dir.path().join("invalid-out.png");
+        assert!(photo_lab::render(
+            source.to_str().unwrap(),
+            output.to_str().unwrap(),
+            invalid,
+            PhotoFormat::Png,
+            None
         )
         .is_err());
         assert!(!output.exists());

@@ -83,6 +83,65 @@ impl Default for LensCorrectionConfig {
     }
 }
 
+impl LensCorrectionConfig {
+    /// Construct a config from effect parameters (used by EffectsPipeline),
+    /// mirroring `ChromaKeyConfig::from_parameters`. Missing parameters fall
+    /// back to the neutral defaults, so a freshly added effect is identity.
+    pub fn from_parameters(params: &[super::EffectParameter]) -> Self {
+        fn param_value(params: &[super::EffectParameter], name: &str, default: f32) -> f32 {
+            params
+                .iter()
+                .find(|p| p.name == name)
+                .map(|p| p.value)
+                .unwrap_or(default)
+        }
+        Self {
+            enabled: true,
+            distortion: LensDistortionParams {
+                k1: param_value(params, "k1", 0.0) as f64,
+                k2: param_value(params, "k2", 0.0) as f64,
+                k3: param_value(params, "k3", 0.0) as f64,
+                p1: param_value(params, "p1", 0.0) as f64,
+                p2: param_value(params, "p2", 0.0) as f64,
+            },
+            ca: ChromaticAberrationParams {
+                red_offset_x: param_value(params, "ca_red_offset", 0.0),
+                red_offset_y: 0.0,
+                blue_offset_x: param_value(params, "ca_blue_offset", 0.0),
+                blue_offset_y: 0.0,
+                radial_factor: 1.0,
+            },
+            vignette: VignetteParams {
+                amount: param_value(params, "vignette_amount", 0.0),
+                midpoint: param_value(params, "vignette_midpoint", 0.5),
+                roundness: 1.0,
+            },
+            selected_profile: None,
+            crop_to_original: true,
+        }
+    }
+}
+
+/// Create a `LensCorrection` effect from a config, mirroring
+/// `create_chroma_key_effect`. Parameter ranges match the inspector panel.
+pub fn create_lens_correction_effect(config: &LensCorrectionConfig) -> super::Effect {
+    super::Effect::new(
+        "Lens Correction",
+        super::EffectType::LensCorrection,
+        vec![
+            super::EffectParameter::new("k1", "K1 (radial)", config.distortion.k1 as f32, -1.0, 1.0, 0.01),
+            super::EffectParameter::new("k2", "K2", config.distortion.k2 as f32, -1.0, 1.0, 0.01),
+            super::EffectParameter::new("k3", "K3", config.distortion.k3 as f32, -1.0, 1.0, 0.01),
+            super::EffectParameter::new("p1", "P1 (tangential)", config.distortion.p1 as f32, -0.5, 0.5, 0.01),
+            super::EffectParameter::new("p2", "P2", config.distortion.p2 as f32, -0.5, 0.5, 0.01),
+            super::EffectParameter::new("ca_red_offset", "CA red offset", config.ca.red_offset_x, -10.0, 10.0, 0.1),
+            super::EffectParameter::new("ca_blue_offset", "CA blue offset", config.ca.blue_offset_x, -10.0, 10.0, 0.1),
+            super::EffectParameter::new("vignette_amount", "Vignette amount", config.vignette.amount, 0.0, 1.0, 0.01),
+            super::EffectParameter::new("vignette_midpoint", "Vignette midpoint", config.vignette.midpoint, 0.0, 0.95, 0.01),
+        ],
+    )
+}
+
 /// 8 built-in lens profiles for common camera/lens combinations.
 pub fn builtin_profiles() -> Vec<LensProfile> {
     vec![
@@ -371,6 +430,38 @@ mod tests {
             ..Default::default()
         };
         apply_lens_correction(&mut frame, 20, 20, &config);
+    }
+
+    #[test]
+    fn test_config_from_parameters_defaults_neutral() {
+        let config = LensCorrectionConfig::from_parameters(&[]);
+        assert_eq!(config.distortion.k1, 0.0);
+        assert_eq!(config.ca.red_offset_x, 0.0);
+        assert_eq!(config.vignette.amount, 0.0);
+        assert!((config.vignette.midpoint - 0.5).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn test_config_from_parameters_reads_panel_params() {
+        let effect = create_lens_correction_effect(&LensCorrectionConfig::default());
+        // Simulate the inspector writing saved values through the effect.
+        let mut effect = effect;
+        effect.set_parameter("k1", -0.268).unwrap();
+        effect.set_parameter("vignette_amount", 0.4).unwrap();
+        effect.set_parameter("ca_red_offset", 2.5).unwrap();
+        let config = LensCorrectionConfig::from_parameters(&effect.parameters);
+        assert!((config.distortion.k1 + 0.268).abs() < 1e-6);
+        assert!((config.vignette.amount - 0.4).abs() < 1e-6);
+        assert!((config.ca.red_offset_x - 2.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_create_effect_is_lens_correction_type() {
+        let effect = create_lens_correction_effect(&LensCorrectionConfig::default());
+        assert_eq!(effect.effect_type, crate::effects::EffectType::LensCorrection);
+        assert_eq!(effect.name, "Lens Correction");
+        assert!(effect.parameters.iter().any(|p| p.name == "k1"));
+        assert!(effect.parameters.iter().any(|p| p.name == "vignette_midpoint"));
     }
 
     #[test]

@@ -208,6 +208,12 @@ impl ProjectRenderState {
     }
 }
 
+/// Default for `ProjectSettings::master_volume`; used for .epp files
+/// saved before the mixer master fader was persisted.
+fn default_master_volume() -> f32 {
+    1.0
+}
+
 /// Project-level settings
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProjectSettings {
@@ -219,9 +225,25 @@ pub struct ProjectSettings {
     pub auto_save_interval_ms: u64,
     pub proxy_enabled: bool,
     pub proxy_quality: ProxyQuality,
+    /// Mixer master fader gain (0.0–1.0), applied once to the final
+    /// timeline mix in preview and export. Missing in older .epp files,
+    /// where it defaults to full gain.
+    #[serde(default = "default_master_volume")]
+    pub master_volume: f32,
 }
 
 impl ProjectSettings {
+    /// Master fader gain safe to apply to a mix: finite values clamp to
+    /// 0.0–1.0, anything else (corrupt/hand-edited files) reads as full gain
+    /// instead of poisoning every sample with NaN.
+    pub fn sanitized_master_volume(&self) -> f32 {
+        if self.master_volume.is_finite() {
+            self.master_volume.clamp(0.0, 1.0)
+        } else {
+            1.0
+        }
+    }
+
     /// Project canvases can be smaller than encoded video, but allocation must stay bounded.
     pub fn validate_for_rendering(&self) -> Result<(), String> {
         if self.width == 0
@@ -253,6 +275,7 @@ impl Default for ProjectSettings {
             auto_save_interval_ms: 30000, // 30 seconds
             proxy_enabled: true,
             proxy_quality: ProxyQuality::Half,
+            master_volume: 1.0,
         }
     }
 }
