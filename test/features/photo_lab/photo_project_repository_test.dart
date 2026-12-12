@@ -46,6 +46,58 @@ void main() {
     );
   });
 
+  test('mask bounded adjustments round-trip and legacy masks load neutral', () {
+    // Neutral bounded adjustments are omitted, keeping legacy
+    // recipes byte-compatible.
+    const neutral = PhotoMask(shape: PhotoMaskShape.radial);
+    final neutralJson = neutral.toJson();
+    expect(neutralJson.containsKey('contrast'), isFalse);
+    expect(neutralJson.containsKey('saturation'), isFalse);
+    expect(neutralJson.containsKey('warmth'), isFalse);
+
+    // Legacy JSON (no bounded keys at all) loads at neutral.
+    final legacyLoaded =
+        PhotoMask.fromJson(Map<String, dynamic>.from(neutralJson));
+    expect(legacyLoaded.contrast, 0);
+    expect(legacyLoaded.saturation, 0);
+    expect(legacyLoaded.warmth, 0);
+    expect(legacyLoaded.toJson(), neutralJson);
+
+    // Non-neutral adjustments survive a round-trip exactly.
+    const adjusted = PhotoMask(
+      shape: PhotoMaskShape.linear,
+      contrast: 0.4,
+      saturation: -0.7,
+      warmth: 0.25,
+    );
+    final roundTripped =
+        PhotoMask.fromJson(Map<String, dynamic>.from(adjusted.toJson()));
+    expect(roundTripped.contrast, 0.4);
+    expect(roundTripped.saturation, -0.7);
+    expect(roundTripped.warmth, 0.25);
+    expect(roundTripped.toJson(), adjusted.toJson());
+
+    // Only non-neutral entries are written.
+    const partial = PhotoMask(shape: PhotoMaskShape.radial, saturation: 0.5);
+    expect(partial.toJson().keys, containsAll(<String>['saturation']));
+    expect(partial.toJson().containsKey('contrast'), isFalse);
+    expect(partial.toJson().containsKey('warmth'), isFalse);
+
+    // Out-of-range adjustments are rejected, through the recipe too.
+    expect(
+      () => PhotoMask.fromJson({...neutralJson, 'contrast': 1.5}),
+      throwsFormatException,
+    );
+    expect(
+        () => PhotoRecipe.fromJson({
+              ...const PhotoRecipe().toJson(),
+              'masks': [
+                {...adjusted.toJson(), 'warmth': -2}
+              ],
+            }),
+        throwsFormatException);
+  });
+
   test('save and reopen preserves the photo bytes and the edit recipe',
       () async {
     final original = File(p.join(directory.path, 'Handheld.png'));

@@ -80,6 +80,13 @@ PhotoCrop centeredCropForAspectRatio({
 enum PhotoMaskShape { radial, linear }
 
 /// Exposure applied around a point in the orientation-corrected original.
+///
+/// The bounded adjustments ([contrast], [saturation], [warmth], each
+/// -1..1 with neutral 0) were added after exposure-only masks. Neutral
+/// values are omitted from JSON, so pre-existing recipes serialize
+/// byte-identically and load with the new controls at neutral; the
+/// native renderer treats a mask whose adjustments are all neutral
+/// exactly like a legacy exposure-only mask.
 class PhotoMask {
   const PhotoMask({
     required this.shape,
@@ -90,17 +97,22 @@ class PhotoMask {
     this.feather = 0.5,
     this.exposure = 0.75,
     this.opacity = 1,
+    this.contrast = 0,
+    this.saturation = 0,
+    this.warmth = 0,
   });
 
   final PhotoMaskShape shape;
   final double centerX, centerY, size, angle, feather, exposure, opacity;
+  final double contrast, saturation, warmth;
 
   bool get isValid =>
       [centerX, centerY, feather, opacity].every((v) => v >= 0 && v <= 1) &&
       size >= 0.05 &&
       size <= 1 &&
       angle.abs() <= 180 &&
-      exposure.abs() <= 3;
+      exposure.abs() <= 3 &&
+      [contrast, saturation, warmth].every((v) => v.isFinite && v.abs() <= 1);
 
   PhotoMask copyWith({
     PhotoMaskShape? shape,
@@ -111,6 +123,9 @@ class PhotoMask {
     double? feather,
     double? exposure,
     double? opacity,
+    double? contrast,
+    double? saturation,
+    double? warmth,
   }) =>
       PhotoMask(
         shape: shape ?? this.shape,
@@ -121,6 +136,9 @@ class PhotoMask {
         feather: feather ?? this.feather,
         exposure: exposure ?? this.exposure,
         opacity: opacity ?? this.opacity,
+        contrast: contrast ?? this.contrast,
+        saturation: saturation ?? this.saturation,
+        warmth: warmth ?? this.warmth,
       );
 
   Map<String, Object> toJson() => {
@@ -132,6 +150,9 @@ class PhotoMask {
         'feather': feather,
         'exposure': exposure,
         'opacity': opacity,
+        if (contrast != 0) 'contrast': contrast,
+        if (saturation != 0) 'saturation': saturation,
+        if (warmth != 0) 'warmth': warmth,
       };
 
   factory PhotoMask.fromJson(Map<String, dynamic> json) {
@@ -151,6 +172,15 @@ class PhotoMask {
         'linear' => PhotoMaskShape.linear,
         _ => throw const FormatException('Unknown photo mask shape'),
       };
+      // Bounded adjustments are optional: legacy masks omit them and
+      // load at neutral.
+      double readAdjustment(String key) {
+        final value = json[key];
+        if (value == null) return 0;
+        if (value is num) return value.toDouble();
+        throw FormatException('Invalid photo mask adjustment: $key');
+      }
+
       final mask = PhotoMask(
         shape: shape,
         centerX: centerX.toDouble(),
@@ -160,6 +190,9 @@ class PhotoMask {
         feather: feather.toDouble(),
         exposure: exposure.toDouble(),
         opacity: opacity.toDouble(),
+        contrast: readAdjustment('contrast'),
+        saturation: readAdjustment('saturation'),
+        warmth: readAdjustment('warmth'),
       );
       if (mask.isValid) return mask;
     }

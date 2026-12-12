@@ -34,8 +34,8 @@ impl<T> StreamSinkTrait<T> for StreamSink<T> {
 
 use super::{
     ClipInfo, EditorsProEngine, EffectInfo, FilterPresetInfo, FilterTypeInfo,
-    FontInfo, MediaAssetInfo, ProjectInfo, SubtitleEntry, TimelineState, TrackInfo, TransitionInfo,
-    TransitionTypeInfo,
+    FontInfo, MediaAssetInfo, ProjectInfo, StabilizationAnalysisInfo, SubtitleEntry,
+    TimelineState, TrackInfo, TransitionInfo, TransitionTypeInfo,
 };
 use crate::audio::ducking::DuckingConfig;
 use crate::export_engine::{
@@ -1089,6 +1089,18 @@ impl EditorsProEngineApi {
     /// Toggle the enabled/disabled state of an effect on a clip.
     pub fn toggle_effect(&self, clip_id: String, effect_id: String) -> Result<(), String> {
         self.with_engine_recovery(|engine| engine.toggle_effect(&clip_id, &effect_id))
+    }
+
+    /// (Re)analyze a clip's stabilization motion track (decodes the trimmed
+    /// source range, estimates per-frame motion, persists the track on the
+    /// clip's Stabilization effect). The render path also runs this lazily
+    /// when a track is missing/stale; calling it explicitly surfaces
+    /// analysis errors (locked clip, still image, variable speed) to the UI.
+    pub fn analyze_stabilization(
+        &self,
+        clip_id: String,
+    ) -> Result<StabilizationAnalysisInfo, String> {
+        self.with_engine_recovery(|engine| engine.analyze_stabilization(&clip_id))
     }
 
     /// Add a chroma key effect to a clip with the specified parameters.

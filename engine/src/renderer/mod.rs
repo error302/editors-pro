@@ -231,12 +231,71 @@ impl PreviewRenderer {
     pub(crate) fn prepare_video_layer(
         &mut self, clip: &Clip, time_ms: u64, mut source: FrameData,
     ) -> CompositedLayer {
+        // Stabilization first (geometric, at decoded resolution, before
+        // clip transform keyframes): resample by the pre-analysis track's
+        // correction for this source timestamp. Preview and export share
+        // this path; a missing/stale track (trim/speed changed, analysis
+        // not run yet) is identity — the API layer re-analyzes lazily
+        // before calling us (see `decode_video_layer`).
+        self.apply_stabilization(&mut source, clip, time_ms);
         self.apply_effects(&mut source, &clip.effects);
         let mut frame = self.fit_to_canvas(source);
         if clip.has_keyframes() {
             frame = apply_clip_transform(&frame, &clip.interpolate_at(time_ms), self.width, self.height);
         }
         CompositedLayer { frame, opacity: clip.opacity.clamp(0.0, 1.0) }
+    }
+
+    /// Apply every enabled Stabilization effect's motion-track correction
+    /// to the decoded frame. Corrections are stored in analysis-frame
+    /// pixels and scaled to this frame's resolution (preview proxies and
+    /// export originals therefore stabilize identically); strength 0 is
+    /// exact identity, and a track whose key no longer matches the clip's
+    /// trim/speed/source is skipped.
+    fn apply_stabilization(&self, source: &mut FrameData, clip: &Clip, time_ms: u64) {
+        use crate::effects::stabilization::{apply_stabilization, StabilizationSettings};
+        if source.width == 0 || source.height == 0 {
+            return;
+        }
+        let Ok(speed) = clip.constant_speed_for_edit() else { return };
+        let source_duration_ms = clip.source_duration_ms();
+        let relative_ms = time_ms.saturating_sub(clip.start_ms);
+        // Mirror `decode_asset_frame`'s source-time computation.
+        let source_time_ms =
+            clip.trim_start_ms + (relative_ms as f32 * clip.speed_at(relative_ms)) as u64;
+        for effect in clip.enabled_effects() {
+            if effect.effect_type != crate::effects::EffectType::Stabilization {
+                continue;
+            }
+            let Some(track) = &effect.stabilization_track else { continue };
+            if !track.key_matches(
+                &clip.id,
+                &clip.asset_id,
+                clip.trim_start_ms,
+                clip.trim_end_ms,
+                speed,
+                source_duration_ms,
+            ) {
+                continue;
+            }
+            let settings = StabilizationSettings::from_parameters(&effect.parameters);
+            if settings.strength == 0.0 {
+                continue;
+            }
+            let mut correction =
+                track.correction_at(source_time_ms, settings.smoothing, settings.locked, settings.strength);
+            if track.analysis_width > 0 && track.analysis_height > 0 {
+                correction.dx *= source.width as f32 / track.analysis_width as f32;
+                correction.dy *= source.height as f32 / track.analysis_height as f32;
+            }
+            apply_stabilization(
+                &mut source.data,
+                source.width as usize,
+                source.height as usize,
+                correction,
+                settings.crop,
+            );
+        }
     }
 
     pub(crate) fn compose_canvas_layers(

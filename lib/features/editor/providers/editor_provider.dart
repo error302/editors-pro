@@ -1324,6 +1324,24 @@ class EditorNotifier extends StateNotifier<EditorState> {
     }
   }
 
+  /// Run (or re-run) the engine's stabilization pre-analysis for [clipId].
+  /// Returns a human-readable status: the engine's summary on success
+  /// (including the honest "no measurable motion" case) or its error
+  /// message on failure (locked clip, still image, variable speed…).
+  Future<String> analyzeStabilizationForClip(String clipId) async {
+    if (!_engineReady) return 'Editing engine is not ready';
+    try {
+      final info = await _api.analyzeStabilization(clipId: clipId);
+      if (info.maxCorrection == 0) {
+        return 'Analysis complete: no measurable camera motion in this clip.';
+      }
+      return 'Analysis complete: ${info.samples} samples, '
+          'max correction ${info.maxCorrection.toStringAsFixed(1)} px.';
+    } catch (e) {
+      return 'Stabilization analysis failed: $e';
+    }
+  }
+
   Future<List<FilterTypeInfo>> getFilterCatalog() async {
     if (!_engineReady) throw StateError('Editing engine is not ready');
     return _api.getFilterCatalog();

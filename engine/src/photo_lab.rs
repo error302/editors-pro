@@ -72,6 +72,17 @@ pub struct PhotoMask {
     pub feather: f32,
     pub exposure: f32,
     pub opacity: f32,
+    /// Bounded local adjustments (-1..=1, neutral 0), added after
+    /// exposure-only masks. `#[serde(default)]` keeps legacy mask
+    /// JSON (which omits them) loading at neutral, and Dart omits
+    /// neutral values when serializing, so old recipes round-trip
+    /// byte-identically.
+    #[serde(default)]
+    pub contrast: f32,
+    #[serde(default)]
+    pub saturation: f32,
+    #[serde(default)]
+    pub warmth: f32,
 }
 
 impl PhotoMask {
@@ -82,6 +93,21 @@ impl PhotoMask {
             && (0.05..=1.0).contains(&self.size)
             && (-180.0..=180.0).contains(&self.angle)
             && (-3.0..=3.0).contains(&self.exposure)
+            && (-1.0..=1.0).contains(&self.contrast)
+            && (-1.0..=1.0).contains(&self.saturation)
+            && (-1.0..=1.0).contains(&self.warmth)
+    }
+
+    /// Whether the mask moves any pixel at all: a mask with neutral
+    /// exposure *and* neutral bounded adjustments is a no-op and is
+    /// skipped entirely (keeping legacy exposure-only behaviour, and
+    /// its pixel output, unchanged).
+    fn is_active(self) -> bool {
+        self.opacity != 0.0
+            && (self.exposure != 0.0
+                || self.contrast != 0.0
+                || self.saturation != 0.0
+                || self.warmth != 0.0)
     }
 }
 
@@ -599,7 +625,7 @@ pub fn render(
     let masks = recipe
         .masks
         .iter()
-        .filter(|mask| mask.opacity != 0.0 && mask.exposure != 0.0)
+        .filter(|mask| mask.is_active())
         .map(|mask| (mask, mask.angle.to_radians().sin_cos()))
         .collect::<Vec<_>>();
     let short_edge = source_width.min(source_height) as f32;
@@ -612,13 +638,32 @@ pub fn render(
         curve_lut(&recipe.curves.blue),
     ];
     let hsl_neutral = recipe.hsl.is_neutral();
-    // Global exposure times the summed mask stops for one rendered
-    // pixel. Shared by the Clarity/Texture blur-map pre-pass and the
+    // Per-pixel mask field for one rendered pixel: the exposure gain
+    // plus the blended bounded adjustments (contrast, saturation,
+    // warmth). Shared by the Clarity/Texture blur-map pre-pass and the
     // main pass, so local detail is measured against the same gain
-    // the pixel is drawn with.
-    let pixel_gain = |index: usize| -> f32 {
+    // (and warmth) the pixel is drawn with.
+    //
+    // Formulation (identity-preserving by construction):
+    // - Each mask contributes `weight = smoothstep(position) * opacity`
+    //   (0..1) from the same radial/linear falloff as before.
+    // - Exposure keeps its legacy meaning exactly: stops are summed
+    //   (`Σ weight * exposure`) and exponentiated, so an exposure-only
+    //   mask renders pixel-identically to before this change.
+    // - Bounded parameters accumulate as a weighted sum
+    //   (`Σ weight * value`), clamped to [-1, 1]. No output-space mix
+    //   is applied afterwards: the weight is already folded into the
+    //   parameter (just as exposure folds it into the stops), so a
+    //   mix would apply the feather twice. Consequences:
+    //   * all-neutral parameters sum to exactly 0 -> identity;
+    //   * one mask at weight 1 contributes its raw value, so at
+    //     global-neutral it applies exactly the global formula below;
+    //   * two opposite masks at full weight cancel in the overlap
+    //     (mirroring the exposure-stop cancellation), and matching
+    //     masks saturate at the ±1 bound instead of compounding.
+    let pixel_mask = |index: usize| -> (f32, f32, f32, f32) {
         if masks.is_empty() {
-            gain
+            (gain, 0.0, 0.0, 0.0)
         } else {
             let mut u = ((index % width as usize) as f32 + 0.5) / width as f32;
             let mut v = ((index / width as usize) as f32 + 0.5) / height as f32;
@@ -636,32 +681,46 @@ pub fn render(
             };
             let x = left as f32 + u * (right - left) as f32;
             let y = top as f32 + v * (bottom - top) as f32;
-            let stops: f32 = masks
-                .iter()
-                .map(|(mask, (sin, cos))| {
-                    let dx = (x - mask.center_x * source_width as f32) / short_edge;
-                    let dy = (y - mask.center_y * source_height as f32) / short_edge;
-                    let edge = match mask.shape {
-                        PhotoMaskShape::Radial => mask.size - dx.hypot(dy),
-                        PhotoMaskShape::Linear => dx * cos + dy * sin,
-                    };
-                    let position = match mask.shape {
-                        PhotoMaskShape::Radial if mask.feather == 0.0 => {
-                            if edge >= 0.0 {
-                                1.0
-                            } else {
-                                0.0
-                            }
+            let mut stops = 0.0f32;
+            let mut contrast = 0.0f32;
+            let mut saturation = 0.0f32;
+            let mut warmth = 0.0f32;
+            for (mask, (sin, cos)) in &masks {
+                let dx = (x - mask.center_x * source_width as f32) / short_edge;
+                let dy = (y - mask.center_y * source_height as f32) / short_edge;
+                let edge = match mask.shape {
+                    PhotoMaskShape::Radial => mask.size - dx.hypot(dy),
+                    PhotoMaskShape::Linear => dx * cos + dy * sin,
+                };
+                let position = match mask.shape {
+                    PhotoMaskShape::Radial if mask.feather == 0.0 => {
+                        if edge >= 0.0 {
+                            1.0
+                        } else {
+                            0.0
                         }
-                        PhotoMaskShape::Radial => edge / (mask.size * mask.feather),
-                        PhotoMaskShape::Linear => 0.5 + edge / mask.size,
-                    };
-                    let t = position.clamp(0.0, 1.0);
-                    let weight = t * t * (3.0 - 2.0 * t);
-                    mask.exposure * mask.opacity * weight
-                })
-                .sum();
-            gain * stops.exp2()
+                    }
+                    PhotoMaskShape::Radial => edge / (mask.size * mask.feather),
+                    PhotoMaskShape::Linear => 0.5 + edge / mask.size,
+                };
+                let t = position.clamp(0.0, 1.0);
+                let smoothstep = t * t * (3.0 - 2.0 * t);
+                let weight = smoothstep * mask.opacity;
+                // Exposure keeps the legacy multiplication order
+                // (`exposure * opacity * weight`) so exposure-only
+                // masks stay pixel-identical; the bounded sums reuse
+                // the same combined weight.
+                stops += mask.exposure * mask.opacity * smoothstep;
+                contrast += mask.contrast * weight;
+                saturation += mask.saturation * weight;
+                warmth += mask.warmth * weight;
+            }
+            (
+                gain * stops.exp2(),
+                contrast.clamp(-1.0, 1.0),
+                saturation.clamp(-1.0, 1.0),
+                warmth.clamp(-1.0, 1.0),
+            )
         }
     };
     // Encoded (sRGB) sample -> linear light, scaled by `scale`.
@@ -686,11 +745,15 @@ pub fn render(
             let blur_height = height.div_ceil(BLUR_GRID_CELL) as usize;
             let mut grid = vec![0.0f32; blur_width * blur_height];
             for (index, pixel) in image.as_raw().chunks_exact(4).enumerate() {
-                let with_gain = pixel_gain(index);
+                let (with_gain, _, _, mask_warmth) = pixel_mask(index);
                 let [r, g, b] = [pixel[0], pixel[1], pixel[2]]
                     .map(|code| decode_linear(code, with_gain));
-                let r = r * (1.0 + recipe.warmth * 0.18);
-                let b = b * (1.0 - recipe.warmth * 0.18);
+                // Same effective warmth as the main pass: the global
+                // slider plus the blended mask warmth, clamped to the
+                // slider's range (see the mask-field comment above).
+                let warmth = (recipe.warmth + mask_warmth).clamp(-1.0, 1.0);
+                let r = r * (1.0 + warmth * 0.18);
+                let b = b * (1.0 - warmth * 0.18);
                 let luminance = r * 0.2126 + g * 0.7152 + b * 0.0722;
                 let cell_x = ((index % width as usize) as u32 / BLUR_GRID_CELL) as usize;
                 let cell_y = ((index / width as usize) as u32 / BLUR_GRID_CELL) as usize;
@@ -722,11 +785,22 @@ pub fn render(
             (Vec::new(), Vec::new(), 0, 0)
         };
     let adjust = |(index, pixel): (usize, &[u16])| -> [u8; 4] {
-        let with_gain = pixel_gain(index);
-        let [r, g, b] = [pixel[0], pixel[1], pixel[2]]
-            .map(|code| decode_linear(code, with_gain));
-        let r = r * (1.0 + recipe.warmth * 0.18);
-        let b = b * (1.0 - recipe.warmth * 0.18);
+        // Effective parameters: each bounded mask adjustment adds to
+        // its global counterpart and clamps back to the slider range,
+        // then runs through the exact global formula at the exact
+        // global stage. Application order is therefore: exposure gain
+        // (already in `with_gain`) -> warmth -> tone/clarity/vignette
+        // -> saturation+contrast -> HSL/curves/grain. At global
+        // neutral a full-weight mask value equals the same global
+        // slider value; at mask neutral the effective value is the
+        // global one bit-for-bit, so legacy recipes render unchanged.
+        let (with_gain, mask_contrast, mask_saturation, mask_warmth) = pixel_mask(index);
+        let effective_warmth = (recipe.warmth + mask_warmth).clamp(-1.0, 1.0);
+        let effective_saturation = (recipe.saturation + mask_saturation).clamp(-1.0, 1.0);
+        let effective_contrast = (recipe.contrast + mask_contrast).clamp(-1.0, 1.0);
+        let [r, g, b] = [pixel[0], pixel[1], pixel[2]].map(|code| decode_linear(code, with_gain));
+        let r = r * (1.0 + effective_warmth * 0.18);
+        let b = b * (1.0 - effective_warmth * 0.18);
         let luminance = r * 0.2126 + g * 0.7152 + b * 0.0722;
         // Highlights/Shadows/Whites/Blacks: one luminance-weighted
         // delta (see `tone_delta`) added to every channel, before
@@ -785,10 +859,10 @@ pub fn render(
             0.0
         };
         let saturation_factor =
-            (1.0 + recipe.saturation) * (1.0 + recipe.vibrance * (1.0 - current_saturation));
+            (1.0 + effective_saturation) * (1.0 + recipe.vibrance * (1.0 - current_saturation));
         let encoded = [r, g, b].map(|sample| {
             let saturated = luminance + (sample - luminance) * saturation_factor;
-            let contrasted = (saturated - 0.18) * (1.0 + recipe.contrast) + 0.18;
+            let contrasted = (saturated - 0.18) * (1.0 + effective_contrast) + 0.18;
             let linear = contrasted.clamp(0.0, 1.0);
             if linear <= 0.0031308 {
                 linear * 12.92

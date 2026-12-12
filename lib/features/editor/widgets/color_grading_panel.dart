@@ -11,14 +11,13 @@ import '../../../core/theme/app_theme.dart';
 /// - Master slider for overall brightness per wheel
 /// - Non-AI: pure CSS/canvas-based color math, no model inference
 ///
-/// NOT WIRED (restored for reference): no engine effect consumes
-/// lift/gamma/gain parameters today — `effects/preset.rs` stores
-/// `lift_r`/`gamma_r`/`gain_r` values but nothing applies them, and
-/// `effects/color_space.rs` handles transfer functions, not LGG wheels.
-/// Per-clip grading is currently covered by the Temperature/Hue/
-/// Saturation/Brightness/Contrast filters and looks. Surfacing this
-/// panel needs an engine lift/gamma/gain apply function plus a catalog
-/// effect type for it; do not wire the wheels to anything else.
+/// WIRED: applied by `color_grading::apply_color_grading` in the shared
+/// preview/export pipeline as ASC CDL slope/offset/power per channel in
+/// linear sRGB: `out = clamp((in * slope + offset) ^ power)` with
+/// slope = 1 + gain, offset = lift, power = 1 / (1 + gamma) — all deltas
+/// from neutral 0, matching the `preset.rs` parameter semantics. Wheel
+/// masters/tints map onto the nine `lift_*`/`gamma_*`/`gain_*` engine
+/// parameters with per-wheel scales (see `ColorGradeValues.toParameters`).
 class ColorGradingPanel extends StatefulWidget {
   const ColorGradingPanel({
     required this.onChanged,
@@ -26,10 +25,8 @@ class ColorGradingPanel extends StatefulWidget {
     this.initialValues = ColorGradeValues.neutral,
   });
 
-  /// Called whenever any wheel value changes. The three values are
-  /// RGB offsets in the range [-1.0, 1.0] for lift (additive),
-  /// multipliers in [0.5, 2.0] for gamma (power), and multipliers
-  /// in [0.0, 4.0] for gain (multiplicative).
+  /// Called whenever any wheel value changes. See
+  /// `ColorGradeValues.toParameters` for the exact engine ranges.
   final void Function(ColorGradeValues values) onChanged;
 
   /// Initial values for the three wheels. Defaults to neutral
@@ -47,6 +44,15 @@ class _ColorGradingPanelState extends State<ColorGradingPanel> {
   void initState() {
     super.initState();
     _values = widget.initialValues;
+  }
+
+  @override
+  void didUpdateWidget(covariant ColorGradingPanel oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.initialValues != oldWidget.initialValues &&
+        _values == oldWidget.initialValues) {
+      _values = widget.initialValues;
+    }
   }
 
   void _update(ColorGradeValues newValues) {
@@ -72,6 +78,8 @@ class _ColorGradingPanelState extends State<ColorGradingPanel> {
         ),
         const SizedBox(height: AppTheme.spacing16),
         _ColorWheel(
+          key: const ValueKey('grading-lift-wheel'),
+          sliderKey: const ValueKey('grading-lift-master'),
           label: 'Lift',
           subtitle: 'Shadows',
           hue: _values.liftHue,
@@ -91,6 +99,8 @@ class _ColorGradingPanelState extends State<ColorGradingPanel> {
         ),
         const SizedBox(height: AppTheme.spacing16),
         _ColorWheel(
+          key: const ValueKey('grading-gamma-wheel'),
+          sliderKey: const ValueKey('grading-gamma-master'),
           label: 'Gamma',
           subtitle: 'Midtones',
           hue: _values.gammaHue,
@@ -108,6 +118,8 @@ class _ColorGradingPanelState extends State<ColorGradingPanel> {
         ),
         const SizedBox(height: AppTheme.spacing16),
         _ColorWheel(
+          key: const ValueKey('grading-gain-wheel'),
+          sliderKey: const ValueKey('grading-gain-master'),
           label: 'Gain',
           subtitle: 'Highlights',
           hue: _values.gainHue,
@@ -161,12 +173,15 @@ class _ColorWheel extends StatelessWidget {
     required this.onHueChanged,
     required this.onSaturationChanged,
     required this.onMasterChanged,
+    super.key,
+    this.sliderKey,
   });
   final String label;
   final String subtitle;
   final double hue; // 0-360 degrees
   final double saturation; // 0.0-1.0
   final double master; // -1.0 to 1.0 (0 = neutral)
+  final Key? sliderKey;
   final ValueChanged<double> onHueChanged;
   final ValueChanged<double> onSaturationChanged;
   final ValueChanged<double> onMasterChanged;
@@ -234,6 +249,7 @@ class _ColorWheel extends StatelessWidget {
                 ),
               ),
               Slider(
+                key: sliderKey,
                 value: master,
                 min: -1.0,
                 max: 1.0,
@@ -371,26 +387,173 @@ class ColorGradeValues {
     );
   }
 
-  /// Convert the wheel values to an RGB tint color for each tonal range.
-  /// Useful for previewing the effect or applying it as a shader uniform.
+  // Per-wheel scales mapping the UI's unit master/tint space onto the
+  // engine's delta ranges (lift ±0.375 of ±0.5, gamma ±0.675 of
+  // [-0.9, 1.5], gain ±0.9 of [-0.9, 3.0]); see
+  // `engine/src/effects/color_grading.rs`.
+  static const _liftMasterScale = 0.25;
+  static const _liftTintScale = 0.25;
+  static const _gammaMasterScale = 0.45;
+  static const _gammaTintScale = 0.45;
+  static const _gainMasterScale = 0.6;
+  static const _gainTintScale = 0.6;
+
+  /// Convert the wheel values to per-channel engine deltas for each tonal
+  /// range: `lift` offsets, `gamma` deltas, `gain` deltas.
   Map<String, List<double>> toRgbOffsets() {
     return {
-      'lift': _hslToRgbOffset(liftHue, liftSaturation, liftMaster),
-      'gamma': _hslToRgbOffset(gammaHue, gammaSaturation, gammaMaster),
-      'gain': _hslToRgbOffset(gainHue, gainSaturation, gainMaster),
+      'lift': _wheelOffsets(
+          liftHue, liftSaturation, liftMaster, _liftMasterScale, _liftTintScale),
+      'gamma': _wheelOffsets(gammaHue, gammaSaturation, gammaMaster,
+          _gammaMasterScale, _gammaTintScale),
+      'gain': _wheelOffsets(
+          gainHue, gainSaturation, gainMaster, _gainMasterScale, _gainTintScale),
     };
   }
 
-  static List<double> _hslToRgbOffset(
+  /// HSL (lightness fixed at 0.5) → RGB in unquantized doubles. Going
+  /// through `Color` would round to 8-bit (128/255 ≠ 0.5) and break the
+  /// neutral-is-exactly-zero invariant the engine relies on.
+  static List<double> _hslToRgb(double hue, double saturation) {
+    final h = ((hue % 360) + 360) % 360;
+    final c = saturation; // (1 - |2*0.5 - 1|) * saturation
+    final x = c * (1 - (((h / 60) % 2) - 1).abs());
+    final m = 0.5 - c / 2;
+    final (r, g, b) = switch (h) {
+      < 60 => (c, x, 0.0),
+      < 120 => (x, c, 0.0),
+      < 180 => (0.0, c, x),
+      < 240 => (0.0, x, c),
+      < 300 => (x, 0.0, c),
+      _ => (c, 0.0, x),
+    };
+    return [r + m, g + m, b + m];
+  }
+
+  /// RGB → (hue, saturation) in unquantized doubles (inverse of [_hslToRgb]
+  /// for lightness-0.5 inputs).
+  static ({double hue, double saturation}) _rgbToHsl(List<double> rgb) {
+    final maxV = rgb.reduce(math.max);
+    final minV = rgb.reduce(math.min);
+    final delta = maxV - minV;
+    if (delta == 0) return (hue: 0.0, saturation: 0.0);
+    final lightness = (maxV + minV) / 2;
+    final saturation = delta / (1 - (2 * lightness - 1).abs());
+    final double hue;
+    if (maxV == rgb[0]) {
+      hue = 60 * (((rgb[1] - rgb[2]) / delta) % 6);
+    } else if (maxV == rgb[1]) {
+      hue = 60 * ((rgb[2] - rgb[0]) / delta + 2);
+    } else {
+      hue = 60 * ((rgb[0] - rgb[1]) / delta + 4);
+    }
+    return (hue: ((hue % 360) + 360) % 360, saturation: saturation.clamp(0.0, 1.0).toDouble());
+  }
+
+  static List<double> _wheelOffsets(
     double hue,
     double saturation,
     double master,
+    double masterScale,
+    double tintScale,
   ) {
-    final color = HSLColor.fromAHSL(1.0, hue, saturation, 0.5).toColor();
-    return [
-      (color.r - 0.5) * saturation + master,
-      (color.g - 0.5) * saturation + master,
-      (color.b - 0.5) * saturation + master,
-    ];
+    final rgb = _hslToRgb(hue, saturation);
+    double channel(double v) => (v - 0.5) * tintScale + master * masterScale;
+    return [channel(rgb[0]), channel(rgb[1]), channel(rgb[2])];
   }
+
+  /// Inverse of [_wheelOffsets]: recover hue/saturation/master from
+  /// per-channel deltas. The mean delta is the master (HSL tints at
+  /// lightness 0.5 have zero-mean channel deviations); the deviations
+  /// map back through RGB→HSL. Wheel-originated values round-trip
+  /// exactly; arbitrary saved triples outside the lightness-0.5 wheel
+  /// subspace are projected onto it (closest hue/saturation).
+  static ({double hue, double saturation, double master}) _wheelFromOffsets(
+    List<double> offsets,
+    double masterScale,
+    double tintScale,
+  ) {
+    final mean = (offsets[0] + offsets[1] + offsets[2]) / 3;
+    final master = (mean / masterScale).clamp(-1.0, 1.0).toDouble();
+    final tint = [
+      for (final v in offsets) ((v - mean) / tintScale + 0.5).clamp(0.0, 1.0).toDouble(),
+    ];
+    if (tint.every((v) => (v - 0.5).abs() < 1e-9)) {
+      return (hue: 0.0, saturation: 0.0, master: master);
+    }
+    final hsl = _rgbToHsl(tint);
+    return (hue: hsl.hue, saturation: hsl.saturation, master: master);
+  }
+
+  /// Hydrate from a saved effect's parameters (engine parameter names).
+  factory ColorGradeValues.fromParameters(Map<String, double> parameters) {
+    double pick(String name, double min, double max) =>
+        (parameters[name] ?? 0.0).clamp(min, max).toDouble();
+    List<double> wheel(String prefix, double min, double max) => [
+          pick('${prefix}_r', min, max),
+          pick('${prefix}_g', min, max),
+          pick('${prefix}_b', min, max),
+        ];
+    final lift = _wheelFromOffsets(
+        wheel('lift', -0.5, 0.5), _liftMasterScale, _liftTintScale);
+    final gamma = _wheelFromOffsets(
+        wheel('gamma', -0.9, 1.5), _gammaMasterScale, _gammaTintScale);
+    final gain = _wheelFromOffsets(
+        wheel('gain', -0.9, 3.0), _gainMasterScale, _gainTintScale);
+    return ColorGradeValues(
+      liftHue: lift.hue,
+      liftSaturation: lift.saturation,
+      liftMaster: lift.master,
+      gammaHue: gamma.hue,
+      gammaSaturation: gamma.saturation,
+      gammaMaster: gamma.master,
+      gainHue: gain.hue,
+      gainSaturation: gain.saturation,
+      gainMaster: gain.master,
+    );
+  }
+
+  /// Parameters to persist on the effect, keyed by engine parameter name.
+  Map<String, double> toParameters() {
+    final offsets = toRgbOffsets();
+    double clamped(List<double> rgb, int channel, double min, double max) =>
+        rgb[channel].clamp(min, max).toDouble();
+    return {
+      'lift_r': clamped(offsets['lift']!, 0, -0.5, 0.5),
+      'lift_g': clamped(offsets['lift']!, 1, -0.5, 0.5),
+      'lift_b': clamped(offsets['lift']!, 2, -0.5, 0.5),
+      'gamma_r': clamped(offsets['gamma']!, 0, -0.9, 1.5),
+      'gamma_g': clamped(offsets['gamma']!, 1, -0.9, 1.5),
+      'gamma_b': clamped(offsets['gamma']!, 2, -0.9, 1.5),
+      'gain_r': clamped(offsets['gain']!, 0, -0.9, 3.0),
+      'gain_g': clamped(offsets['gain']!, 1, -0.9, 3.0),
+      'gain_b': clamped(offsets['gain']!, 2, -0.9, 3.0),
+    };
+  }
+
+  @override
+  bool operator ==(Object other) =>
+      other is ColorGradeValues &&
+      other.liftHue == liftHue &&
+      other.liftSaturation == liftSaturation &&
+      other.liftMaster == liftMaster &&
+      other.gammaHue == gammaHue &&
+      other.gammaSaturation == gammaSaturation &&
+      other.gammaMaster == gammaMaster &&
+      other.gainHue == gainHue &&
+      other.gainSaturation == gainSaturation &&
+      other.gainMaster == gainMaster;
+
+  @override
+  int get hashCode => Object.hash(
+        liftHue,
+        liftSaturation,
+        liftMaster,
+        gammaHue,
+        gammaSaturation,
+        gammaMaster,
+        gainHue,
+        gainSaturation,
+        gainMaster,
+      );
 }

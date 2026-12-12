@@ -30,12 +30,12 @@
 //!   position, Y = luma value (0 at bottom, 255 at top for 8-bit).
 //! - **Vectorscope**: chroma distribution. Angle = hue, distance from
 //!   centre = saturation. Grid x = Cb (0 left = −128 … 255 right =
-//!   +127), grid y = Cr with **row 0 at the top = Cr −128**, so +Cr
-//!   points *downward* on screen in this orientation. The skin-tone
-//!   "I-line" direction in this orientation is
-//!   `atan2(Cr, Cb)` for a reference skin tone — for RGB(220,170,140)
-//!   the offsets are (Cb−128, Cr−128) = (−21, +26), i.e. ≈128.9°.
-//!   The Dart painter draws the line along exactly that axis.
+//!   +127), grid y = Cr with **row 0 = Cr −128** in the data. The Dart
+//!   painter mirrors the grid vertically to the broadcast convention
+//!   (+Cr/red up), so on screen the skin-tone "I-line" direction is
+//!   `atan2(−Cr, Cb)` for a reference skin tone — for RGB(220,170,140)
+//!   the offsets are (Cb−128, Cr−128) = (−21, +26), i.e. the canvas
+//!   direction (−21, −26) ≈ −128.9°.
 //! - **RGB Parade**: three separate waveforms for R, G, B (raw channel
 //!   codes 0–255, same full-range scale as Y above).
 //! - **Histogram**: distribution of luma values across the whole
@@ -58,8 +58,9 @@ pub struct Waveform {
 ///
 /// `grid[y][x]` is the count of pixels at chroma position (x, y).
 /// Grid is square, `size × size`. The center is (size/2, size/2).
-/// X axis = Cb (blue-yellow), Y axis = Cr (red-cyan); row 0 (top) is
-/// Cr = −128, so positive Cr offsets point down the grid.
+/// X axis = Cb (blue-yellow), Y axis = Cr (red-cyan); row 0 is
+/// Cr = −128 in the data (the Dart painter mirrors vertically so
+/// +Cr/red plots up, per broadcast convention).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Vectorscope {
     pub size: usize,

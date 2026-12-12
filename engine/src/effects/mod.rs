@@ -14,6 +14,7 @@
 //! respecting each effect's `enabled` flag and `order` field.
 
 pub mod chroma_key;
+pub mod color_grading;
 pub mod color_match;
 pub mod compositing;
 pub mod color_space;
@@ -59,6 +60,8 @@ pub enum EffectType {
     SpeedRamp,
     ColorSpace,
     FilmGrain,
+    Stabilization,
+    ColorGrading,
 }
 
 /// An effect that can be applied to a clip
@@ -70,6 +73,12 @@ pub struct Effect {
     pub enabled: bool,
     pub order: u32,
     pub parameters: Vec<EffectParameter>,
+    /// Clip-level motion track from stabilization pre-analysis. Only
+    /// populated on `Stabilization` effects; `#[serde(default)]` keeps
+    /// pre-existing project files loading with `None` (the render path
+    /// then re-analyzes lazily). Persisted inside `.epp` with the effect.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stabilization_track: Option<stabilization::StabilizationTrackData>,
 }
 
 impl Effect {
@@ -82,6 +91,7 @@ impl Effect {
             enabled: true,
             order: 0,
             parameters,
+            stabilization_track: None,
         }
     }
 
@@ -202,8 +212,12 @@ impl EffectsPipeline {
     /// one based on its type:
     /// - **Filter** effects use `FilterType::apply_to_frame()` with rayon
     /// - **ChromaKey** effects use `chroma_key::apply_chroma_key()` with rayon
-    /// - **LensCorrection** / **NoiseReduction** effects use their module
-    ///   `apply_*` functions (the same path serves preview and export)
+    /// - **LensCorrection** / **NoiseReduction** / **ColorGrading** effects
+    ///   use their module `apply_*` functions (the same path serves preview
+    ///   and export)
+    /// - **Stabilization** is applied in `prepare_video_layer` from the
+    ///   clip-level pre-analysis track (this stateless per-frame pass has
+    ///   no frame index / motion history)
     /// - **TextOverlay** and **Transition** effects are handled separately
     ///
     /// Non-filter effects (transitions, text overlays) are handled
@@ -263,6 +277,20 @@ impl EffectsPipeline {
                         }
                     }
                 }
+                EffectType::ColorGrading => {
+                    let params =
+                        color_grading::ColorGradingParams::from_parameters(&effect.parameters);
+                    color_grading::apply_color_grading(frame_data, width, height, &params);
+                }
+                EffectType::Stabilization => {
+                    // Handled in `prepare_video_layer` from the effect's
+                    // pre-analysis motion track; a single stateless frame
+                    // has no neighbouring frames to estimate motion from.
+                    log::debug!(
+                        "Stabilization effect {} applied in prepare_video_layer",
+                        effect.name
+                    );
+                }
                 _ => {
                     log::debug!("Effect type {:?} not handled in CPU apply loop", effect.effect_type);
                 }
@@ -310,8 +338,8 @@ mod tests {
 
     #[test]
     fn test_pipeline_ordering() {
-        let e1 = Effect { id: "1".into(), name: "Brightness".into(), effect_type: EffectType::Filter, enabled: true, order: 2, parameters: vec![] };
-        let e2 = Effect { id: "2".into(), name: "Contrast".into(), effect_type: EffectType::Filter, enabled: true, order: 1, parameters: vec![] };
+        let e1 = Effect { id: "1".into(), name: "Brightness".into(), effect_type: EffectType::Filter, enabled: true, order: 2, parameters: vec![], stabilization_track: None };
+        let e2 = Effect { id: "2".into(), name: "Contrast".into(), effect_type: EffectType::Filter, enabled: true, order: 1, parameters: vec![], stabilization_track: None };
         let pipeline = EffectsPipeline::new(vec![e1, e2]);
         let enabled = pipeline.enabled_effects();
         assert_eq!(enabled[0].name, "Contrast");

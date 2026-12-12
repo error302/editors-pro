@@ -1,5 +1,7 @@
 import 'dart:async';
+import 'dart:math' as math;
 import 'dart:typed_data';
+import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -12,6 +14,7 @@ import '../../../core/theme/studio_tokens.dart';
 import '../../../core/widgets/studio_motion.dart';
 import '../data/openai_photo_suggestions.dart';
 import '../data/photo_edit_plan.dart';
+import '../data/photo_histogram.dart';
 import '../data/photo_look_store.dart';
 import '../data/photo_project_repository.dart';
 import '../data/photo_recipe.dart';
@@ -92,6 +95,9 @@ class _PhotoWorkspaceState extends ConsumerState<_PhotoWorkspace> {
   bool _busy = false;
   Uint8List? _preview;
   Uint8List? _original;
+  PhotoHistogram? _histogram;
+  Timer? _histogramTimer;
+  int _histogramRequest = 0;
   String? _previewError;
   String? _status;
   final _request = TextEditingController();
@@ -108,6 +114,8 @@ class _PhotoWorkspaceState extends ConsumerState<_PhotoWorkspace> {
   @override
   void dispose() {
     _previewTimer?.cancel();
+    _histogramTimer?.cancel();
+    _histogramRequest++;
     _request.dispose();
     super.dispose();
   }
@@ -141,6 +149,7 @@ class _PhotoWorkspaceState extends ConsumerState<_PhotoWorkspace> {
           }
           _previewError = null;
         });
+        _scheduleHistogram(pixels);
       }
     } catch (_) {
       if (mounted && revision == _revision) {
@@ -150,6 +159,49 @@ class _PhotoWorkspaceState extends ConsumerState<_PhotoWorkspace> {
       _rendering = false;
       if (mounted && revision != _revision) unawaited(_renderPreview());
     }
+  }
+
+  /// Debounced histogram recomputation for freshly rendered preview
+  /// bytes: slider drags render previews continuously, so only the
+  /// latest bytes (after a short quiet period) are decoded. A decode
+  /// failure clears the histogram instead of showing stale or fake
+  /// data.
+  void _scheduleHistogram(Uint8List bytes) {
+    final request = ++_histogramRequest;
+    _histogramTimer?.cancel();
+    _histogramTimer = Timer(const Duration(milliseconds: 60), () {
+      unawaited(_computeHistogram(bytes, request));
+    });
+  }
+
+  Future<void> _computeHistogram(Uint8List bytes, int request) async {
+    PhotoHistogram? histogram;
+    try {
+      final codec = await ui.instantiateImageCodec(bytes);
+      try {
+        final frame = await codec.getNextFrame();
+        final image = frame.image;
+        try {
+          final data =
+              await image.toByteData(format: ui.ImageByteFormat.rawRgba);
+          if (data != null) {
+            histogram = computePhotoHistogram(
+              data.buffer.asUint8List(data.offsetInBytes, data.lengthInBytes),
+              width: image.width,
+              height: image.height,
+            );
+          }
+        } finally {
+          image.dispose();
+        }
+      } finally {
+        codec.dispose();
+      }
+    } catch (_) {
+      histogram = null;
+    }
+    if (!mounted || request != _histogramRequest) return;
+    setState(() => _histogram = histogram);
   }
 
   void _remember(PhotoRecipe recipe) {
@@ -425,6 +477,36 @@ class _PhotoWorkspaceState extends ConsumerState<_PhotoWorkspace> {
               ),
             ),
           ),
+          if (pixels != null)
+            // Histogram of the displayed preview, reserved at a fixed
+            // height so its arrival never shifts the photo or the
+            // bottom bar; empty (never fabricated) until a decode
+            // succeeds.
+            Padding(
+              padding: const EdgeInsets.fromLTRB(12, 0, 12, 8),
+              child: DecoratedBox(
+                decoration: BoxDecoration(
+                  color: StudioColors.surface,
+                  borderRadius: BorderRadius.circular(StudioRadius.control),
+                  border: Border.all(color: StudioColors.hairline),
+                ),
+                child: SizedBox(
+                  height: 56,
+                  width: double.infinity,
+                  child: _histogram == null
+                      ? const SizedBox.shrink()
+                      : Semantics(
+                          label: 'Photo histogram',
+                          child: ExcludeSemantics(
+                            child: CustomPaint(
+                              painter: _PhotoHistogramPainter(_histogram!),
+                              child: const SizedBox.expand(),
+                            ),
+                          ),
+                        ),
+                ),
+              ),
+            ),
           if (_busy ||
               (_proposal != null &&
                   _proposalPreview == null &&
@@ -1167,6 +1249,12 @@ class _PhotoWorkspaceState extends ConsumerState<_PhotoWorkspace> {
             (value) => _replaceActiveMask(mask.copyWith(exposure: value))),
         _slider('Mask opacity', mask.opacity, 0, 1,
             (value) => _replaceActiveMask(mask.copyWith(opacity: value))),
+        _slider('Mask contrast', mask.contrast, -1, 1,
+            (value) => _replaceActiveMask(mask.copyWith(contrast: value))),
+        _slider('Mask saturation', mask.saturation, -1, 1,
+            (value) => _replaceActiveMask(mask.copyWith(saturation: value))),
+        _slider('Mask warmth', mask.warmth, -1, 1,
+            (value) => _replaceActiveMask(mask.copyWith(warmth: value))),
         if (mask.shape == PhotoMaskShape.radial) ...[
           _slider('Radius', mask.size, 0.05, 1,
               (value) => _replaceActiveMask(mask.copyWith(size: value))),
@@ -1629,4 +1717,55 @@ class _PhotoWorkspaceState extends ConsumerState<_PhotoWorkspace> {
       ],
     );
   }
+}
+
+/// Lightroom-style histogram: translucent red/green/blue fills on a
+/// shared scale with the luma series stroked on top. Heights use a
+/// square-root scale so both the clipped-end spikes and midtone
+/// structure stay visible in the small display height.
+class _PhotoHistogramPainter extends CustomPainter {
+  const _PhotoHistogramPainter(this.histogram);
+
+  final PhotoHistogram histogram;
+
+  Path _area(Int32List bins, int peak, Size size) {
+    final binWidth = size.width / photoHistogramBins;
+    final path = Path()..moveTo(0, size.height);
+    for (var i = 0; i < photoHistogramBins; i++) {
+      final height = math.sqrt(bins[i] / peak) * size.height;
+      path.lineTo((i + 0.5) * binWidth, size.height - height);
+    }
+    return path
+      ..lineTo(size.width, size.height)
+      ..close();
+  }
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final peak = histogram.peak;
+    if (peak == 0 || size.width <= 0 || size.height <= 0) return;
+    void fill(Int32List bins, Color color) {
+      canvas.drawPath(
+        _area(bins, peak, size),
+        Paint()
+          ..style = PaintingStyle.fill
+          ..color = color,
+      );
+    }
+
+    fill(histogram.red, StudioColors.error.withValues(alpha: 0.45));
+    fill(histogram.green, StudioColors.success.withValues(alpha: 0.45));
+    fill(histogram.blue, StudioColors.blue.withValues(alpha: 0.45));
+    canvas.drawPath(
+      _area(histogram.luma, peak, size),
+      Paint()
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 1
+        ..color = StudioColors.textPrimary.withValues(alpha: 0.85),
+    );
+  }
+
+  @override
+  bool shouldRepaint(_PhotoHistogramPainter oldDelegate) =>
+      oldDelegate.histogram != histogram;
 }

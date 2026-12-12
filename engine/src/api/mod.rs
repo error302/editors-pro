@@ -197,6 +197,13 @@ pub struct EditorsProEngine {
     /// Monotonic counter stamped onto each stored meter reading so the UI can
     /// tell a fresh measurement from a repeated one (e.g. playback paused).
     meters_sequence: std::sync::atomic::AtomicU64,
+    /// Stabilization motion tracks keyed by
+    /// `clip|asset|trim_start|trim_end|speed_bits|source_duration`.
+    /// The persisted copy lives on the effect itself (see
+    /// `Effect::stabilization_track`); this cache lets the render path
+    /// reinstall a track after trim/speed changes without re-decoding,
+    /// and is cleared with the frame cache on project activation.
+    stabilization_cache: std::collections::HashMap<String, crate::effects::stabilization::StabilizationTrackData>,
 }
 
 /// Kept at the public API path for compatibility with existing native callers.
@@ -236,6 +243,7 @@ impl EditorsProEngine {
             last_loudness_analysis_ms: std::sync::atomic::AtomicU64::new(0),
             last_meters: std::sync::Mutex::new(None),
             meters_sequence: std::sync::atomic::AtomicU64::new(0),
+            stabilization_cache: std::collections::HashMap::new(),
         }
     }
 
@@ -840,7 +848,7 @@ impl EditorsProEngine {
 
     fn decode_video_layer(
         &mut self,
-        request: VideoFrameRequest,
+        mut request: VideoFrameRequest,
         cache_frames: bool,
     ) -> Result<CompositedLayer, EngineError> {
         let decoded = self.decode_asset_frame(
@@ -850,7 +858,288 @@ impl EditorsProEngine {
             request.time_ms,
             cache_frames,
         ).map_err(EngineError::DecoderError)?;
+        // Clip-level stabilization pre-analysis: if the clip has an enabled
+        // Stabilization effect whose motion track is missing/stale, analyze
+        // now (once — subsequent frames hit the cache) and refresh the
+        // request clip so `prepare_video_layer` sees the track. Analysis
+        // failure (still image, locked clip, variable speed) renders
+        // unstabilized rather than failing the frame; the explicit
+        // `analyze_stabilization` call surfaces the same errors to the UI.
+        // Export goes through this same path (`get_frame_internal`), so
+        // preview and export stabilize identically.
+        if request.clip.enabled_effects().iter().any(|e| {
+            e.effect_type == crate::effects::EffectType::Stabilization
+        }) {
+            if let Err(error) = self.ensure_stabilization_track(&request.clip.id) {
+                log::warn!("Stabilization analysis skipped for clip {}: {}", request.clip.id, error);
+            } else if let Some(project) = self.project.as_ref() {
+                if let Some((_, refreshed)) = project.timeline().find_clip(&request.clip.id) {
+                    request.clip = refreshed.clone();
+                }
+            }
+        }
         Ok(self.renderer.prepare_video_layer(&request.clip, request.time_ms, decoded))
+    }
+
+    fn stabilization_cache_key(
+        clip_id: &str,
+        asset_id: &str,
+        trim_start_ms: u64,
+        trim_end_ms: u64,
+        speed: f64,
+        source_duration_ms: u64,
+    ) -> String {
+        format!(
+            "{}|{}|{}|{}|{}|{}",
+            clip_id,
+            asset_id,
+            trim_start_ms,
+            trim_end_ms,
+            speed.to_bits(),
+            source_duration_ms
+        )
+    }
+
+    /// Make sure the clip's Stabilization effect carries a motion track for
+    /// its current trim/speed/source range, analyzing/re-baking as needed.
+    /// Returns `Ok(())` when the render path can proceed (possibly without
+    /// a track after a logged skip is handled by the caller).
+    fn ensure_stabilization_track(&mut self, clip_id: &str) -> Result<(), String> {
+        use crate::effects::stabilization::StabilizationSettings;
+
+        let (clip_snapshot, settings) = {
+            let project = self.project.as_ref().ok_or("No project open")?;
+            let (_, clip) = project
+                .timeline()
+                .find_clip(clip_id)
+                .ok_or_else(|| format!("Clip {} not found", clip_id))?;
+            let effect = clip
+                .effects
+                .iter()
+                .find(|e| e.effect_type == crate::effects::EffectType::Stabilization)
+                .ok_or("Clip has no Stabilization effect")?;
+            (clip.clone(), StabilizationSettings::from_parameters(&effect.parameters))
+        };
+        let speed = clip_snapshot.constant_speed_for_edit()?;
+        let source_duration_ms = clip_snapshot.source_duration_ms();
+        let key = Self::stabilization_cache_key(
+            &clip_snapshot.id,
+            &clip_snapshot.asset_id,
+            clip_snapshot.trim_start_ms,
+            clip_snapshot.trim_end_ms,
+            speed,
+            source_duration_ms,
+        );
+
+        // Fast path: persisted track on the effect already matches. Re-bake
+        // in place if only smoothing/mode changed (pure math, no decode).
+        let needs_analysis = {
+            let project = self.project.as_mut().ok_or("No project open")?;
+            let Some(clip) = project.timeline_mut().find_clip_mut(clip_id) else {
+                return Err(format!("Clip {} not found", clip_id));
+            };
+            let Some(effect) = clip
+                .effects
+                .iter_mut()
+                .find(|e| e.effect_type == crate::effects::EffectType::Stabilization)
+            else {
+                return Err("Clip has no Stabilization effect".to_string());
+            };
+            match &mut effect.stabilization_track {
+                Some(track) if track.key_matches(
+                    &clip_snapshot.id,
+                    &clip_snapshot.asset_id,
+                    clip_snapshot.trim_start_ms,
+                    clip_snapshot.trim_end_ms,
+                    speed,
+                    source_duration_ms,
+                ) => {
+                    if track.smoothing_bits != settings.smoothing.to_bits() || track.locked != settings.locked {
+                        track.rebake(settings.smoothing, settings.locked);
+                    }
+                    self.stabilization_cache.insert(key.clone(), track.clone());
+                    false
+                }
+                _ => true,
+            }
+        };
+        if !needs_analysis {
+            return Ok(());
+        }
+
+        // Cache path: a track analyzed for this exact key on another
+        // effect instance (e.g. after split) can be reused without decode.
+        if let Some(cached) = self.stabilization_cache.get(&key).cloned() {
+            let mut cached = cached;
+            if cached.smoothing_bits != settings.smoothing.to_bits() || cached.locked != settings.locked {
+                cached.rebake(settings.smoothing, settings.locked);
+            }
+            let project = self.project.as_mut().ok_or("No project open")?;
+            if let Some(clip) = project.timeline_mut().find_clip_mut(clip_id) {
+                if let Some(effect) = clip
+                    .effects
+                    .iter_mut()
+                    .find(|e| e.effect_type == crate::effects::EffectType::Stabilization)
+                {
+                    effect.stabilization_track = Some(cached);
+                }
+            }
+            return Ok(());
+        }
+
+        self.run_stabilization_analysis(clip_id).map(|_| ())
+    }
+
+    /// Decode the clip's source range and estimate its motion track.
+    ///
+    /// Samples the trimmed source range at `STAB_ANALYSIS_STEP_MS` (coarsened
+    /// to cap samples at `STAB_ANALYSIS_MAX_SAMPLES`), downsamples each
+    /// frame to ≤320px on the long side, runs block matching between
+    /// consecutive samples, and persists the raw deltas + baked cumulative
+    /// corrections on the clip's Stabilization effect. This is the
+    /// clip-level pre-analysis the stateless per-frame pipeline cannot do;
+    /// `prepare_video_layer` only applies the resulting track.
+    fn run_stabilization_analysis(
+        &mut self,
+        clip_id: &str,
+    ) -> Result<StabilizationAnalysisInfo, String> {
+        use crate::effects::stabilization::{
+            downsample_factor, downsample_nearest, estimate_deltas, StabilizationSettings,
+            StabilizationTrackData, STAB_ANALYSIS_MAX_SAMPLES, STAB_ANALYSIS_STEP_MS,
+        };
+
+        let (clip, asset_path, settings) = {
+            let project = self.project.as_ref().ok_or("No project open")?;
+            let (_, clip) = project
+                .timeline()
+                .find_clip(clip_id)
+                .ok_or_else(|| format!("Clip {} not found", clip_id))?;
+            if clip.is_edit_locked() {
+                return Err("Clip is locked — unlock it to analyze stabilization".to_string());
+            }
+            let asset = project
+                .find_media_asset(&clip.asset_id)
+                .ok_or_else(|| format!("Missing media for clip {}", clip.id))?;
+            if asset.media_type != MediaType::Video {
+                return Err("Stabilization requires a video clip — still images have no motion to analyze".to_string());
+            }
+            let effect = clip
+                .effects
+                .iter()
+                .find(|e| e.effect_type == crate::effects::EffectType::Stabilization)
+                .ok_or("Clip has no Stabilization effect")?;
+            (
+                clip.clone(),
+                asset.file_path.clone(),
+                StabilizationSettings::from_parameters(&effect.parameters),
+            )
+        };
+        let speed = clip.constant_speed_for_edit()?;
+        let source_duration_ms = clip.source_duration_ms();
+        if source_duration_ms == 0 {
+            return Err("Clip has no source duration to analyze".to_string());
+        }
+
+        let step_ms = STAB_ANALYSIS_STEP_MS.max(
+            (source_duration_ms + STAB_ANALYSIS_MAX_SAMPLES as u64 - 1) / STAB_ANALYSIS_MAX_SAMPLES as u64,
+        );
+        let sample_count = ((source_duration_ms + step_ms - 1) / step_ms).max(1);
+        let mut small_frames: Vec<Vec<u8>> = Vec::with_capacity(sample_count as usize);
+        let mut small_dims: Option<(usize, usize)> = None;
+        let mut analysis_dims: Option<(u32, u32)> = None;
+        let mut factor = 1usize;
+        for index in 0..sample_count {
+            let source_time = clip
+                .trim_start_ms
+                .saturating_add(index.saturating_mul(step_ms))
+                .min(clip.trim_start_ms.saturating_add(source_duration_ms.saturating_sub(1)));
+            let frame = self.decode_video_file(&asset_path, source_time)?;
+            let dims = (frame.width as usize, frame.height as usize);
+            match analysis_dims {
+                None => {
+                    factor = downsample_factor(frame.width, frame.height);
+                    analysis_dims = Some((frame.width, frame.height));
+                    small_dims = Some(((dims.0 + factor - 1) / factor, (dims.1 + factor - 1) / factor));
+                }
+                Some((aw, ah)) if aw as usize != dims.0 || ah as usize != dims.1 => continue,
+                _ => {}
+            }
+            let (small, _, _) = downsample_nearest(&frame.data, dims.0, dims.1, factor);
+            small_frames.push(small);
+        }
+        if small_frames.len() < 2 {
+            return Err("Clip is too short to analyze for stabilization (need at least two sampled frames)".to_string());
+        }
+        let (small_width, small_height) = small_dims.unwrap_or((0, 0));
+        let (analysis_width, analysis_height) = analysis_dims.unwrap_or((0, 0));
+        if small_width < 4 || small_height < 4 || analysis_width == 0 || analysis_height == 0 {
+            return Err("Clip frames are too small to analyze for stabilization".to_string());
+        }
+        let scale_x = analysis_width as f32 / small_width as f32;
+        let scale_y = analysis_height as f32 / small_height as f32;
+        let deltas = estimate_deltas(&small_frames, small_width, small_height, scale_x, scale_y);
+        let track = StabilizationTrackData::new(
+            clip.id.clone(),
+            clip.asset_id.clone(),
+            clip.trim_start_ms,
+            clip.trim_end_ms,
+            speed,
+            source_duration_ms,
+            step_ms,
+            analysis_width,
+            analysis_height,
+            deltas,
+            settings.smoothing,
+            settings.locked,
+        );
+        let max_correction = track
+            .cumulative
+            .iter()
+            .map(|c| c.dx.abs() + c.dy.abs())
+            .fold(0.0f32, f32::max);
+        let samples = track.cumulative.len() as u64;
+
+        let key = Self::stabilization_cache_key(
+            &clip.id,
+            &clip.asset_id,
+            clip.trim_start_ms,
+            clip.trim_end_ms,
+            speed,
+            source_duration_ms,
+        );
+        self.stabilization_cache.insert(key, track.clone());
+
+        let project = self.project.as_mut().ok_or("No project open")?;
+        let clip_mut = project
+            .timeline_mut()
+            .find_clip_mut(clip_id)
+            .ok_or_else(|| format!("Clip {} not found", clip_id))?;
+        let effect = clip_mut
+            .effects
+            .iter_mut()
+            .find(|e| e.effect_type == crate::effects::EffectType::Stabilization)
+            .ok_or("Clip has no Stabilization effect")?;
+        effect.stabilization_track = Some(track);
+
+        Ok(StabilizationAnalysisInfo {
+            clip_id: clip_id.to_string(),
+            samples,
+            step_ms,
+            max_correction,
+        })
+    }
+
+    /// Explicitly (re)analyze a clip's stabilization motion track.
+    ///
+    /// Called from the stabilization panel's Analyze action; the render
+    /// path also ensures a track lazily via `ensure_stabilization_track`.
+    /// Errors are surfaced verbatim so the panel can show them honestly
+    /// (locked clip, still image, variable-speed clip, decode failure).
+    pub fn analyze_stabilization(
+        &mut self,
+        clip_id: &str,
+    ) -> Result<StabilizationAnalysisInfo, String> {
+        self.run_stabilization_analysis(clip_id)
     }
 
     fn decode_asset_frame(
@@ -1274,6 +1563,7 @@ impl EditorsProEngine {
         self.audio_decoder.close();
         self.current_file_path = None;
         self.audio_cache.clear();
+        self.stabilization_cache.clear();
         self.frame_cache.clear();
         self.last_decode_source_time.clear();
         self.still_image_cache = None;
@@ -1377,6 +1667,17 @@ impl EditorsProEngine {
         } else if filter_type_name.eq_ignore_ascii_case("Noise Reduction") {
             let params = crate::effects::noise_reduction::interactive_defaults();
             crate::effects::noise_reduction::create_noise_reduction_effect(&params)
+        } else if filter_type_name.eq_ignore_ascii_case("Color Grading") {
+            let params = crate::effects::color_grading::ColorGradingParams::default();
+            crate::effects::color_grading::create_color_grading_effect(&params)
+        } else if filter_type_name.eq_ignore_ascii_case("Stabilization") {
+            // No motion track yet: the render path's lazy pre-analysis (or
+            // the panel's explicit Analyze) populates it on first use.
+            crate::effects::stabilization::create_stabilization_effect(
+                &crate::effects::stabilization::StabilizationParams::default(),
+                1.0,
+                false,
+            )
         } else {
             // Standard filter types
             let filter_type = crate::effects::filters::FilterType::all_filters()
@@ -1639,6 +1940,58 @@ impl EditorsProEngine {
             description: "Reduce sensor noise while preserving edges."
                 .to_string(),
             parameters: noise_effect
+                .parameters
+                .iter()
+                .map(|p| EffectParameterInfo {
+                    name: p.name.clone(),
+                    display_name: p.display_name.clone(),
+                    value: p.value,
+                    min_value: p.min_value,
+                    max_value: p.max_value,
+                    default_value: p.default_value,
+                    step: p.step,
+                })
+                .collect(),
+        });
+
+        // Lift/gamma/gain color grading (ASC CDL slope/offset/power).
+        let grading_effect = crate::effects::color_grading::create_color_grading_effect(
+            &crate::effects::color_grading::ColorGradingParams::default(),
+        );
+        catalog.push(FilterTypeInfo {
+            name: "Color Grading".to_string(),
+            icon: "color_grading".to_string(),
+            category: "Color".to_string(),
+            description: "Lift shadows, bend midtones and scale highlights per channel."
+                .to_string(),
+            parameters: grading_effect
+                .parameters
+                .iter()
+                .map(|p| EffectParameterInfo {
+                    name: p.name.clone(),
+                    display_name: p.display_name.clone(),
+                    value: p.value,
+                    min_value: p.min_value,
+                    max_value: p.max_value,
+                    default_value: p.default_value,
+                    step: p.step,
+                })
+                .collect(),
+        });
+
+        // 2D deshake from a clip-level motion pre-analysis track.
+        let stabilization_effect = crate::effects::stabilization::create_stabilization_effect(
+            &crate::effects::stabilization::StabilizationParams::default(),
+            1.0,
+            false,
+        );
+        catalog.push(FilterTypeInfo {
+            name: "Stabilization".to_string(),
+            icon: "stabilization".to_string(),
+            category: "Optics".to_string(),
+            description: "Smooth handheld camera shake (2D translation). Analysis runs on the clip range."
+                .to_string(),
+            parameters: stabilization_effect
                 .parameters
                 .iter()
                 .map(|p| EffectParameterInfo {
@@ -3541,6 +3894,19 @@ impl EffectInfo {
                 .collect(),
         }
     }
+}
+
+/// Result of a stabilization clip pre-analysis (`analyze_stabilization`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StabilizationAnalysisInfo {
+    pub clip_id: String,
+    /// Number of motion samples in the analyzed track.
+    pub samples: u64,
+    /// Source-millisecond spacing between analysis samples.
+    pub step_ms: u64,
+    /// Largest |dx|+|dy| correction (px, unit strength) over the track.
+    /// Zero means no measurable camera motion was found.
+    pub max_correction: f32,
 }
 
 /// Effect parameter info DTO

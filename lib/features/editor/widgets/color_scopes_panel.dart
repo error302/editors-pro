@@ -510,8 +510,10 @@ class _ScopePainter extends CustomPainter {
     // Bucket source cells into canvas pixel cells (max), like waveforms.
     final px = plot.width.floor().clamp(1, vs.size);
     for (var py = 0; py < px; py++) {
-      final y0 = (py * vs.size / px).floor();
-      final y1 = ((py + 1) * vs.size / px).ceil().clamp(y0 + 1, vs.size);
+      // The engine grid's row 0 is Cr=-128; broadcast vectorscopes plot
+      // +Cr (red) UP, so canvas rows mirror the grid vertically.
+      final y1 = vs.size - (py * vs.size / px).floor();
+      final y0 = vs.size - ((py + 1) * vs.size / px).ceil().clamp(1, vs.size);
       for (var px2 = 0; px2 < px; px2++) {
         final x0 = (px2 * vs.size / px).floor();
         final x1 = ((px2 + 1) * vs.size / px).ceil().clamp(x0 + 1, vs.size);
@@ -545,16 +547,15 @@ class _ScopePainter extends CustomPainter {
     // Skin-tone I-line direction, derived from the engine's own
     // full-range BT.709 transform (engine/src/analysis/scopes.rs):
     // reference skin RGB(220,170,140) maps to CbCr offsets
-    // (Cb−128, Cr−128) = (−21, +26). In this plot +Cb is right and
-    // +Cr is DOWN (grid row 0 at the top is Cr=−128), so the canvas
-    // direction to skin clusters is atan2(+26, −21) ≈ 128.9°.
-    // The previous angle (123°+90° = 213°) pointed ~84° away from
-    // where skin tones actually plot. The I-line is drawn as a full
-    // line through the centre along this axis.
+    // (Cb−128, Cr−128) = (−21, +26). The plot uses the broadcast
+    // convention (+Cb right, +Cr UP — the painter mirrors the
+    // engine grid vertically), so the canvas direction to skin
+    // clusters is atan2(−26, −21) ≈ −128.9° (up-left). The I-line
+    // is drawn as a full line through the centre along this axis.
     final plot = _vectorscopePlotRect(size);
     final center = plot.center;
     final radius = plot.shortestSide / 2;
-    const angle = 128.9 * math.pi / 180.0;
+    const angle = -128.9 * math.pi / 180.0;
     // Saturation graticule: 100% = plot radius (offset 128, the edge
     // midpoint the caption's chroma-peak % is measured against);
     // saturated colours legitimately plot outside the 100% circle.
@@ -564,6 +565,42 @@ class _ScopePainter extends CustomPainter {
       ..strokeWidth = 1.0;
     canvas.drawCircle(center, radius * 0.5, graticulePaint);
     canvas.drawCircle(center, radius, graticulePaint);
+    // Hue graticule labels at the standard vectorscope positions
+    // (math angles from +Cb, +Cr up; canvas y is flipped). Angles
+    // are the engine transform's pure-colour directions: R≈102.9°,
+    // Mg≈49.5°, B≈−5.4°, Cy≈−77.1°, G≈−130.5°, Yl≈174.6°.
+    const hueLabels = [
+      ('R', 102.9),
+      ('Mg', 49.5),
+      ('B', -5.4),
+      ('Cy', -77.1),
+      ('G', -130.5),
+      ('Yl', 174.6),
+    ];
+    final labelPaint = TextPainter(
+      textDirection: TextDirection.ltr,
+      textAlign: TextAlign.center,
+    );
+    for (final (label, degrees) in hueLabels) {
+      final radians = degrees * math.pi / 180.0;
+      final at = Offset(
+        center.dx + radius * 0.82 * math.cos(radians),
+        center.dy - radius * 0.82 * math.sin(radians),
+      );
+      labelPaint.text = TextSpan(
+        text: label,
+        style: const TextStyle(
+          color: Colors.white70,
+          fontSize: 9,
+          fontWeight: FontWeight.w600,
+        ),
+      );
+      labelPaint.layout();
+      labelPaint.paint(
+        canvas,
+        at - Offset(labelPaint.width / 2, labelPaint.height / 2),
+      );
+    }
     final paint = Paint()
       ..color = Colors.yellow.withValues(alpha: 0.5)
       ..style = PaintingStyle.stroke

@@ -304,6 +304,61 @@ void main() {
     });
   });
 
+  testWidgets('PhotoLab mask saturation slider reaches the previewed recipe',
+      (tester) async {
+    // Wide-and-tall viewport: the extra height keeps every mask
+    // slider built and visible, so no scrolling is needed to drive it.
+    tester.view.physicalSize = const Size(1000, 700);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    final repository = _Projects();
+    final renderer = _Render();
+    SharedPreferences.setMockInitialValues({});
+    final prefs = await SharedPreferences.getInstance();
+    await tester.pumpWidget(ProviderScope(
+      overrides: [
+        sharedPreferencesProvider.overrideWithValue(prefs),
+        photoProjectsProvider.overrideWithValue(repository),
+        photoRendererProvider.overrideWithValue(renderer),
+        photoLookStoreProvider.overrideWithValue(PhotoLookStore(prefs)),
+      ],
+      child: const MaterialApp(home: PhotoEditorScreen(id: 'test')),
+    ));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 150));
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.text('Masks').hitTestable());
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Add radial').hitTestable());
+    await tester.pump(const Duration(milliseconds: 150));
+    await tester.pumpAndSettle();
+    expect(renderer.previewedRecipe?.masks.single.saturation, 0);
+
+    // Drive the 'Mask saturation' slider the same way the existing
+    // editor test drives the exposure slider.
+    final saturation = find.descendant(
+      of: find.byWidgetPredicate(
+        (widget) =>
+            widget is Semantics && widget.properties.label == 'Mask saturation',
+      ),
+      matching: find.byType(Slider),
+    );
+    expect(saturation, findsOneWidget);
+    final slider = tester.widget<Slider>(saturation);
+    slider.onChangeStart!(0);
+    slider.onChanged!(0.5);
+    slider.onChangeEnd!(0.5);
+    await tester.pump(const Duration(milliseconds: 150));
+    await tester.pumpAndSettle();
+
+    expect(renderer.previewedRecipe?.masks.single.saturation, 0.5);
+    expect(renderer.previewedRecipe?.masks.single.toJson()['saturation'], 0.5);
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
   testWidgets('PhotoLab 3:2 crop chip yields a 3:2 pixel crop', (tester) async {
     tester.view.physicalSize = const Size(720, 360);
     tester.view.devicePixelRatio = 1;

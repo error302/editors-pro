@@ -848,6 +848,13 @@ fn dispatch_method(
             };
             to_json_string::<()>(api.toggle_effect(clip_id, effect_id))
         }
+        "analyze_stabilization" => {
+            let clip_id = match args.get("clip_id").and_then(|v| v.as_str()) {
+                Some(c) => c.to_string(),
+                None => return to_json_err("missing 'clip_id'"),
+            };
+            to_json_string(api.analyze_stabilization(clip_id))
+        }
         "add_chroma_key_effect" => {
             let clip_id = match args.get("clip_id").and_then(|v| v.as_str()) {
                 Some(c) => c.to_string(),

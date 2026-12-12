@@ -490,6 +490,33 @@ class EffectInfo {
       );
 }
 
+/// Result of a stabilization clip pre-analysis (`analyze_stabilization`).
+///
+/// Hand-mirrored pending the next `flutter_rust_bridge_codegen generate`
+/// (the Rust method lives in `engine/src/api/bridge_api.rs`); the JSON
+/// keys match `StabilizationAnalysisInfo` in `engine/src/api/mod.rs`.
+class StabilizationAnalysisInfo {
+  final String clipId;
+  final int samples;
+  final int stepMs;
+  final double maxCorrection;
+
+  const StabilizationAnalysisInfo({
+    required this.clipId,
+    required this.samples,
+    required this.stepMs,
+    required this.maxCorrection,
+  });
+
+  factory StabilizationAnalysisInfo.fromJson(Map<String, dynamic> json) =>
+      StabilizationAnalysisInfo(
+        clipId: json['clip_id'] as String? ?? '',
+        samples: (json['samples'] as num?)?.toInt() ?? 0,
+        stepMs: (json['step_ms'] as num?)?.toInt() ?? 0,
+        maxCorrection: (json['max_correction'] as num?)?.toDouble() ?? 0.0,
+      );
+}
+
 /// Parameter info for an effect
 class EffectParameterInfo {
   final String name;
@@ -1953,6 +1980,17 @@ class EditorsProEngineApi {
       'clip_id': clipId,
       'effect_id': effectId,
     });
+  }
+
+  /// (Re)analyze a clip's stabilization motion track. Decodes the trimmed
+  /// source range in the engine; throws with the engine's error message
+  /// (locked clip, still image, variable speed) on failure.
+  Future<StabilizationAnalysisInfo> analyzeStabilization({
+    required String clipId,
+  }) async {
+    final result =
+        await _call<dynamic>('analyze_stabilization', {'clip_id': clipId});
+    return StabilizationAnalysisInfo.fromJson(result as Map<String, dynamic>);
   }
 
   /// Get the catalog of all available filter types.

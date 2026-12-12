@@ -162,6 +162,7 @@ impl FilterType {
             enabled: true,
             order: 0,
             parameters: params,
+            stabilization_track: None,
         }
     }
 

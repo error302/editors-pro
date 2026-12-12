@@ -4,15 +4,16 @@ import '../../../core/theme/app_theme.dart';
 
 /// Phase F: Video Stabilization panel.
 ///
-/// NOT WIRED (restored for reference): `EffectsPipeline::apply` is a
-/// stateless single-frame pass, but stabilization needs motion estimation
-/// over the whole clip (`stabilization::estimate_motion` per frame pair,
-/// smoothed, then per-frame correction + crop). Surfacing this panel
-/// needs a clip-level pre-analysis stage in the engine (cache the motion
-/// track keyed by source range/speed/params, apply it in
-/// `prepare_video_layer`) — writing per-frame transform keyframes would
-/// clobber user animation and explode the undo stack. Do not surface
-/// until that stage exists.
+/// WIRED: stabilization is a clip-level pre-analysis in the engine
+/// (`EditorsProEngine::analyze_stabilization`): it decodes the trimmed
+/// source range, estimates per-frame translation with block matching at
+/// reduced resolution, smooths the trajectory, and persists the raw
+/// motion deltas on the effect. `prepare_video_layer` then applies the
+/// per-frame correction (before clip transform keyframes) in the shared
+/// preview/export path. Analysis runs lazily on first render — and again
+/// automatically after trim/speed/source changes — or explicitly via
+/// [onAnalyzeRequested]. Smoothing/mode/strength changes re-bake from
+/// the cached deltas without re-decoding.
 ///
 /// The amateur move is to crank smoothing to 100% and get jelly artifacts.
 /// The pro move is to smooth just enough, crop to hide edges, and upgrade
@@ -23,9 +24,15 @@ class StabilizationPanel extends StatefulWidget {
     required this.onChanged,
     super.key,
     this.initialValues = StabilizationValues.defaults,
+    this.onAnalyzeRequested,
   });
   final void Function(StabilizationValues values) onChanged;
   final StabilizationValues initialValues;
+
+  /// Runs the engine pre-analysis for the clip and returns a status
+  /// message (summary on success, the engine's error on failure).
+  /// Null hides the Analyze button (analysis still runs lazily on render).
+  final Future<String> Function()? onAnalyzeRequested;
 
   @override
   State<StabilizationPanel> createState() => _StabilizationPanelState();
@@ -33,6 +40,8 @@ class StabilizationPanel extends StatefulWidget {
 
 class _StabilizationPanelState extends State<StabilizationPanel> {
   late StabilizationValues _v;
+  bool _analyzing = false;
+  String? _analysisStatus;
 
   @override
   void initState() {
@@ -40,9 +49,33 @@ class _StabilizationPanelState extends State<StabilizationPanel> {
     _v = widget.initialValues;
   }
 
+  @override
+  void didUpdateWidget(covariant StabilizationPanel oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.initialValues != oldWidget.initialValues &&
+        _v == oldWidget.initialValues) {
+      _v = widget.initialValues;
+    }
+  }
+
   void _update(StabilizationValues newV) {
     setState(() => _v = newV);
     widget.onChanged(_v);
+  }
+
+  Future<void> _analyze() async {
+    final callback = widget.onAnalyzeRequested;
+    if (callback == null || _analyzing) return;
+    setState(() {
+      _analyzing = true;
+      _analysisStatus = null;
+    });
+    final status = await callback();
+    if (!mounted) return;
+    setState(() {
+      _analyzing = false;
+      _analysisStatus = status;
+    });
   }
 
   @override
@@ -56,12 +89,45 @@ class _StabilizationPanelState extends State<StabilizationPanel> {
         ),
         const SizedBox(height: AppTheme.spacing4),
         Text(
-          '2D deshake via block matching. Smooth 30–60%, crop 8–12% to hide '
-          'edge artifacts. Don\'t crank smoothing — jelly artifacts.',
+          '2D deshake via block matching over the whole clip. Analysis runs '
+          'automatically on first preview (and again after trim/speed '
+          'changes); use Analyze to re-run it now. Smooth 30–60%, crop '
+          '8–12% to hide edge artifacts. Don\'t crank smoothing — jelly '
+          'artifacts.',
           style: Theme.of(context).textTheme.bodySmall?.copyWith(
                 color: AppTheme.textSecondary,
               ),
         ),
+        const SizedBox(height: AppTheme.spacing8),
+        Row(
+          children: [
+            OutlinedButton.icon(
+              key: const ValueKey('stabilization-analyze'),
+              onPressed: widget.onAnalyzeRequested == null || _analyzing
+                  ? null
+                  : _analyze,
+              icon: _analyzing
+                  ? const SizedBox(
+                      width: 16,
+                      height: 16,
+                      child: CircularProgressIndicator(strokeWidth: 2),
+                    )
+                  : const Icon(Icons.analytics_outlined, size: 16),
+              label: Text(_analyzing ? 'Analyzing…' : 'Analyze clip'),
+            ),
+          ],
+        ),
+        if (_analysisStatus != null) ...[
+          const SizedBox(height: AppTheme.spacing4),
+          Text(
+            _analysisStatus!,
+            style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                  color: _analysisStatus!.contains('failed')
+                      ? AppTheme.error
+                      : AppTheme.textSecondary,
+                ),
+          ),
+        ],
         const SizedBox(height: AppTheme.spacing16),
         SwitchListTile(
           title: const Text('Enable stabilization'),
@@ -70,9 +136,27 @@ class _StabilizationPanelState extends State<StabilizationPanel> {
         ),
         if (_v.enabled) ...[
           const SizedBox(height: AppTheme.spacing8),
+          Text('Strength', style: Theme.of(context).textTheme.bodyMedium),
+          Slider(
+            key: const ValueKey('stabilization-strength'),
+            value: _v.strength,
+            min: 0.0,
+            max: 1.0,
+            divisions: 100,
+            label: '${(_v.strength * 100).round()}%',
+            onChanged: (v) => _update(_v.copyWith(strength: v)),
+          ),
+          Text(
+            'Correction amount. 0% is identity; 100% is the full smoothed path.',
+            style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                  color: AppTheme.textSecondary,
+                ),
+          ),
+          const SizedBox(height: AppTheme.spacing16),
           // Smoothing
           Text('Smoothing', style: Theme.of(context).textTheme.bodyMedium),
           Slider(
+            key: const ValueKey('stabilization-smoothing'),
             value: _v.smoothing,
             min: 0.0,
             max: 1.0,
@@ -90,6 +174,7 @@ class _StabilizationPanelState extends State<StabilizationPanel> {
           // Crop
           Text('Crop', style: Theme.of(context).textTheme.bodyMedium),
           Slider(
+            key: const ValueKey('stabilization-crop'),
             value: _v.crop,
             min: 0.0,
             max: 0.3,
@@ -158,29 +243,74 @@ enum StabilizationMotionMode { smooth, locked }
 
 class StabilizationValues {
   const StabilizationValues({
-    this.enabled = false,
+    this.enabled = true,
     this.smoothing = 0.5,
     this.crop = 0.1,
+    this.strength = 1.0,
     this.motionMode = StabilizationMotionMode.smooth,
   });
   final bool enabled;
   final double smoothing;
   final double crop;
+
+  /// Correction amount 0..1 (0 = identity). Persisted as `stab_strength`;
+  /// the panel switch gates it (off → strength 0), independently of the
+  /// effect card's own enabled toggle.
+  final double strength;
   final StabilizationMotionMode motionMode;
 
   static const defaults = StabilizationValues();
+
+  /// Hydrate from a saved effect's parameters (engine parameter names).
+  factory StabilizationValues.fromParameters(Map<String, double> parameters) {
+    double pick(String name, double fallback, double min, double max) =>
+        (parameters[name] ?? fallback).clamp(min, max).toDouble();
+    final strength = pick('stab_strength', 1.0, 0.0, 1.0);
+    return StabilizationValues(
+      enabled: strength > 0,
+      smoothing: pick('stab_smoothing', 0.5, 0.0, 1.0),
+      crop: pick('stab_crop', 0.1, 0.0, 0.3),
+      strength: strength == 0 ? 1.0 : strength,
+      motionMode: pick('stab_mode', 0.0, 0.0, 1.0).round() >= 1
+          ? StabilizationMotionMode.locked
+          : StabilizationMotionMode.smooth,
+    );
+  }
+
+  /// Parameters to persist on the effect, keyed by engine parameter name.
+  Map<String, double> toParameters() => {
+        'stab_smoothing': smoothing,
+        'stab_crop': crop,
+        'stab_strength': enabled ? strength : 0.0,
+        'stab_mode': motionMode == StabilizationMotionMode.locked ? 1.0 : 0.0,
+      };
 
   StabilizationValues copyWith({
     bool? enabled,
     double? smoothing,
     double? crop,
+    double? strength,
     StabilizationMotionMode? motionMode,
   }) {
     return StabilizationValues(
       enabled: enabled ?? this.enabled,
       smoothing: smoothing ?? this.smoothing,
       crop: crop ?? this.crop,
+      strength: strength ?? this.strength,
       motionMode: motionMode ?? this.motionMode,
     );
   }
+
+  @override
+  bool operator ==(Object other) =>
+      other is StabilizationValues &&
+      other.enabled == enabled &&
+      other.smoothing == smoothing &&
+      other.crop == crop &&
+      other.strength == strength &&
+      other.motionMode == motionMode;
+
+  @override
+  int get hashCode =>
+      Object.hash(enabled, smoothing, crop, strength, motionMode);
 }

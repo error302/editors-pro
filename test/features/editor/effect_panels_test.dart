@@ -5,10 +5,12 @@ import 'package:editors_pro/core/services/profiling_service.dart';
 import 'package:editors_pro/core/services/project_repository.dart';
 import 'package:editors_pro/data/models/project_model.dart';
 import 'package:editors_pro/features/editor/providers/editor_provider.dart';
+import 'package:editors_pro/features/editor/widgets/color_grading_panel.dart';
 import 'package:editors_pro/features/editor/widgets/film_grain_picker.dart';
 import 'package:editors_pro/features/editor/widgets/inspector_panel.dart';
 import 'package:editors_pro/features/editor/widgets/lens_correction_panel.dart';
 import 'package:editors_pro/features/editor/widgets/noise_reduction_panel.dart';
+import 'package:editors_pro/features/editor/widgets/stabilization_panel.dart';
 import 'package:editors_pro/features/editor/widgets/performance_overlay.dart';
 import 'package:editors_pro/features/editor/widgets/preview_viewport.dart';
 import 'package:editors_pro/features/projects/providers/project_provider.dart';
@@ -316,6 +318,262 @@ void main() {
     });
   });
 
+  group('ColorGradingPanel', () {
+    testWidgets('hydrates gray lift and edits write engine params',
+        (tester) async {
+      ColorGradeValues? captured;
+      await tester.pumpWidget(MaterialApp(
+        home: Scaffold(
+          body: SingleChildScrollView(
+            child: ColorGradingPanel(
+              initialValues: ColorGradeValues.fromParameters(const {
+                'lift_r': 0.1,
+                'lift_g': 0.1,
+                'lift_b': 0.1,
+              }),
+              onChanged: (v) => captured = v,
+            ),
+          ),
+        ),
+      ));
+
+      final liftMaster =
+          tester.widget<Slider>(find.byKey(const ValueKey('grading-lift-master')));
+      expect(liftMaster.value, closeTo(0.4, 1e-9),
+          reason: 'lift 0.1 / 0.25 scale = master 0.4');
+
+      liftMaster.onChanged!(0.8);
+      await tester.pump();
+      expect(captured, isNotNull);
+      expect(captured!.liftMaster, 0.8);
+      expect(captured!.toParameters()['lift_r'], closeTo(0.2, 1e-9));
+      expect(captured!.toParameters()['gamma_r'], 0.0);
+      expect(captured!.toParameters()['gain_r'], 0.0);
+    });
+
+    testWidgets('tinted gain round-trips through engine params', (tester) async {
+      final values = ColorGradeValues.fromParameters(const {
+        'gain_r': 0.3,
+        'gain_g': 0.0,
+        'gain_b': 0.0,
+      });
+      expect(values.gainMaster, closeTo(0.1 / 0.6, 1e-9));
+      expect(values.gainHue, closeTo(0.0, 1.0), reason: 'red tint');
+      expect(values.gainSaturation, greaterThan(0.3));
+      // Arbitrary per-channel triples are not all representable by a
+      // lightness-0.5 wheel, so hydration is a projection (wheel-originated
+      // values round-trip exactly; a hand-saved (0.3, 0, 0) grade comes
+      // back as the closest red wheel, ~0.02-0.08 off per channel).
+      final params = values.toParameters();
+      expect(params['gain_r'], closeTo(0.3, 0.03));
+      expect(params['gain_g'], closeTo(0.0, 0.09));
+      expect(params['gain_b'], closeTo(0.0, 0.09));
+    });
+
+    testWidgets('neutral values are exact engine identity params',
+        (tester) async {
+      expect(ColorGradeValues.neutral.toParameters().values,
+          everyElement(0.0));
+    });
+  });
+
+  group('StabilizationPanel', () {
+    testWidgets('hydrates smoothing/crop/strength/mode and edits write params',
+        (tester) async {
+      StabilizationValues? captured;
+      await tester.pumpWidget(MaterialApp(
+        home: Scaffold(
+          body: SingleChildScrollView(
+            child: StabilizationPanel(
+              initialValues: StabilizationValues.fromParameters(const {
+                'stab_smoothing': 0.7,
+                'stab_crop': 0.2,
+                'stab_strength': 0.8,
+                'stab_mode': 1.0,
+              }),
+              onChanged: (v) => captured = v,
+            ),
+          ),
+        ),
+      ));
+
+      final smoothing = tester
+          .widget<Slider>(find.byKey(const ValueKey('stabilization-smoothing')));
+      expect(smoothing.value, closeTo(0.7, 1e-9));
+      final strength = tester
+          .widget<Slider>(find.byKey(const ValueKey('stabilization-strength')));
+      expect(strength.value, closeTo(0.8, 1e-9));
+      final mode = tester.widget<SegmentedButton<StabilizationMotionMode>>(
+          find.byType(SegmentedButton<StabilizationMotionMode>));
+      expect(mode.selected, {StabilizationMotionMode.locked});
+
+      smoothing.onChanged!(0.3);
+      await tester.pump();
+      expect(captured, isNotNull);
+      expect(captured!.toParameters()['stab_smoothing'], 0.3);
+      expect(captured!.toParameters()['stab_strength'], 0.8);
+      expect(captured!.toParameters()['stab_mode'], 1.0);
+    });
+
+    testWidgets('analyze button runs the callback and shows its status',
+        (tester) async {
+      var calls = 0;
+      await tester.pumpWidget(MaterialApp(
+        home: Scaffold(
+          body: SingleChildScrollView(
+            child: StabilizationPanel(
+              onChanged: (_) {},
+              onAnalyzeRequested: () async {
+                calls++;
+                return 'Analysis complete: no measurable camera motion in this clip.';
+              },
+            ),
+          ),
+        ),
+      ));
+
+      await tester.ensureVisible(find.byKey(const ValueKey('stabilization-analyze')));
+      await tester.tap(find.byKey(const ValueKey('stabilization-analyze')));
+      await tester.pumpAndSettle();
+      expect(calls, 1);
+      expect(find.textContaining('no measurable camera motion'), findsOneWidget);
+    });
+  });
+
+  group('inspector grading/stabilization integration', () {
+    setUp(() {
+      EngineService.instance.dispose();
+    });
+
+    tearDown(() {
+      EngineService.instance.dispose();
+    });
+
+    testWidgets('saved Color Grading effect shows wheels and writes lift',
+        (tester) async {
+      final notifier = await _pumpInspector(tester, effects: const [
+        EffectModel(
+          id: 'fx-grade',
+          name: 'Color Grading',
+          effectType: 'ColorGrading',
+          parameters: [
+            EffectParameterModel(
+                name: 'lift_r',
+                displayName: 'Lift R',
+                value: 0.1,
+                minValue: -0.5,
+                maxValue: 0.5,
+                defaultValue: 0,
+                step: 0.01),
+            EffectParameterModel(
+                name: 'lift_g',
+                displayName: 'Lift G',
+                value: 0.1,
+                minValue: -0.5,
+                maxValue: 0.5,
+                defaultValue: 0,
+                step: 0.01),
+            EffectParameterModel(
+                name: 'lift_b',
+                displayName: 'Lift B',
+                value: 0.1,
+                minValue: -0.5,
+                maxValue: 0.5,
+                defaultValue: 0,
+                step: 0.01),
+          ],
+        ),
+      ]);
+
+      await tester.scrollUntilVisible(
+        find.byKey(const ValueKey('effect-fx-grade')),
+        180,
+        scrollable: find.byType(Scrollable).first,
+      );
+      expect(find.byType(ColorGradingPanel), findsOneWidget);
+
+      final liftMaster =
+          tester.widget<Slider>(find.byKey(const ValueKey('grading-lift-master')));
+      expect(liftMaster.value, closeTo(0.4, 1e-9));
+
+      liftMaster.onChanged!(0.8);
+      await tester.pump();
+      expect(
+        notifier.parameterWrites,
+        contains(const ('fx-grade', 'lift_r', 0.2)),
+        reason: 'wheel changes must reach setEffectParameter',
+      );
+    });
+
+    testWidgets('saved Stabilization effect shows panel and analyze reaches editor',
+        (tester) async {
+      final notifier = await _pumpInspector(tester, effects: const [
+        EffectModel(
+          id: 'fx-stab',
+          name: 'Stabilization',
+          effectType: 'Stabilization',
+          parameters: [
+            EffectParameterModel(
+                name: 'stab_smoothing',
+                displayName: 'Smoothing',
+                value: 0.7,
+                minValue: 0,
+                maxValue: 1,
+                defaultValue: 0.5,
+                step: 0.01),
+            EffectParameterModel(
+                name: 'stab_crop',
+                displayName: 'Crop',
+                value: 0.1,
+                minValue: 0,
+                maxValue: 0.3,
+                defaultValue: 0.1,
+                step: 0.01),
+            EffectParameterModel(
+                name: 'stab_strength',
+                displayName: 'Strength',
+                value: 1,
+                minValue: 0,
+                maxValue: 1,
+                defaultValue: 1,
+                step: 0.01),
+            EffectParameterModel(
+                name: 'stab_mode',
+                displayName: 'Mode',
+                value: 0,
+                minValue: 0,
+                maxValue: 1,
+                defaultValue: 0,
+                step: 1),
+          ],
+        ),
+      ]);
+
+      await tester.scrollUntilVisible(
+        find.byKey(const ValueKey('effect-fx-stab')),
+        180,
+        scrollable: find.byType(Scrollable).first,
+      );
+      expect(find.byType(StabilizationPanel), findsOneWidget);
+
+      final smoothing = tester
+          .widget<Slider>(find.byKey(const ValueKey('stabilization-smoothing')));
+      expect(smoothing.value, closeTo(0.7, 1e-9));
+      smoothing.onChanged!(0.4);
+      await tester.pump();
+      expect(
+        notifier.parameterWrites,
+        contains(const ('fx-stab', 'stab_smoothing', 0.4)),
+      );
+
+      await tester.ensureVisible(find.byKey(const ValueKey('stabilization-analyze')));
+      await tester.tap(find.byKey(const ValueKey('stabilization-analyze')));
+      await tester.pumpAndSettle();
+      expect(notifier.analysisCalls, ['clip1']);
+      expect(find.textContaining('no measurable camera motion'), findsOneWidget);
+    });
+  });
+
   group('performance overlay', () {
     setUp(() {
       PerformanceMonitor.instance.reset();
@@ -431,6 +689,7 @@ class _RecordingEditorNotifier extends EditorNotifier {
   }
 
   final parameterWrites = <(String, String, double)>[];
+  final analysisCalls = <String>[];
 
   @override
   Future<void> initialize() async {}
@@ -440,6 +699,12 @@ class _RecordingEditorNotifier extends EditorNotifier {
       String effectId, String paramName, double value) async {
     parameterWrites.add((effectId, paramName, value));
     return true;
+  }
+
+  @override
+  Future<String> analyzeStabilizationForClip(String clipId) async {
+    analysisCalls.add(clipId);
+    return 'Analysis complete: no measurable camera motion in this clip.';
   }
 }
 

@@ -11,10 +11,12 @@ import '../../../src/rust/api/bridge_api.dart' show KeyframeInfo;
 import '../../projects/providers/project_provider.dart';
 import '../providers/editor_provider.dart';
 import 'chroma_key_controls.dart';
+import 'color_grading_panel.dart';
 import 'film_grain_picker.dart';
 import 'keyframe_graph_editor.dart';
 import 'lens_correction_panel.dart';
 import 'noise_reduction_panel.dart';
+import 'stabilization_panel.dart';
 import 'transition_picker.dart';
 
 /// Inspector panel - Shows properties of the selected clip or track
@@ -1199,6 +1201,12 @@ class _AppliedEffectCard extends StatelessWidget {
     final isNoiseReduction = effectType == 'noise_reduction' ||
         effectType == 'NoiseReduction' ||
         name == 'Noise Reduction';
+    final isColorGrading = effectType == 'color_grading' ||
+        effectType == 'ColorGrading' ||
+        name == 'Color Grading';
+    final isStabilization = effectType == 'stabilization' ||
+        effectType == 'Stabilization' ||
+        name == 'Stabilization';
     final savedParameters = <String, double>{
       for (final param in parameters)
         if (param is Map &&
@@ -1298,6 +1306,39 @@ class _AppliedEffectCard extends StatelessWidget {
                     for (final entry in values.toParameters().entries) {
                       onParameterChanged(entry.key, entry.value);
                     }
+                  },
+                ),
+              ] else if (isColorGrading) ...[
+                ColorGradingPanel(
+                  key: ValueKey('color-grading-controls-$effectId'),
+                  initialValues:
+                      ColorGradeValues.fromParameters(savedParameters),
+                  onChanged: (values) {
+                    for (final entry in values.toParameters().entries) {
+                      onParameterChanged(entry.key, entry.value);
+                    }
+                  },
+                ),
+              ] else if (isStabilization) ...[
+                Consumer(
+                  builder: (context, ref, _) {
+                    final clipId =
+                        ref.watch(editorProvider).selectedClipId ?? '';
+                    return StabilizationPanel(
+                      key: ValueKey('stabilization-controls-$effectId'),
+                      initialValues: StabilizationValues.fromParameters(
+                          savedParameters),
+                      onChanged: (values) {
+                        for (final entry in values.toParameters().entries) {
+                          onParameterChanged(entry.key, entry.value);
+                        }
+                      },
+                      onAnalyzeRequested: clipId.isEmpty
+                          ? null
+                          : () => ref
+                              .read(editorProvider.notifier)
+                              .analyzeStabilizationForClip(clipId),
+                    );
                   },
                 ),
               ] else if (isChromaKey) ...[

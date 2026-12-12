@@ -113,6 +113,9 @@ fn radial_mask_follows_original_through_crop_rotation_and_flip() {
             feather: 0.5,
             exposure: 2.0,
             opacity: 1.0,
+            contrast: 0.0,
+            saturation: 0.0,
+            warmth: 0.0,
         }],
         ..recipe()
     };
@@ -152,6 +155,9 @@ fn linear_mask_feathers_between_unchanged_and_adjusted_pixels() {
         feather: 0.5,
         exposure: 2.0,
         opacity: 0.5,
+        contrast: 0.0,
+        saturation: 0.0,
+        warmth: 0.0,
     };
     photo_lab::render(
         source.to_str().unwrap(),
@@ -206,6 +212,9 @@ fn stacked_masks_adjust_separate_regions_and_cancel_in_overlap() {
         feather: 0.0,
         exposure: 1.0,
         opacity: 1.0,
+        contrast: 0.0,
+        saturation: 0.0,
+        warmth: 0.0,
     };
     let negative = PhotoMask {
         center_x: 0.65,
@@ -714,4 +723,155 @@ fn legacy_recipe_json_loads_tone_controls_at_neutral_and_invalid_is_rejected() {
         .is_err());
         assert!(!output.exists());
     }
+}
+
+/// A hard-edged radial mask centred at (25, 50) of a 100x100 frame,
+/// carrying only bounded adjustments (exposure neutral).
+fn bounded_mask(contrast: f32, saturation: f32, warmth: f32) -> PhotoMask {
+    PhotoMask {
+        shape: PhotoMaskShape::Radial,
+        center_x: 0.25,
+        center_y: 0.5,
+        size: 0.25,
+        angle: 0.0,
+        feather: 0.0,
+        exposure: 0.0,
+        opacity: 1.0,
+        contrast,
+        saturation,
+        warmth,
+    }
+}
+
+fn chroma(image: &RgbaImage, x: u32, y: u32) -> i16 {
+    let pixel = image.get_pixel(x, y).0;
+    let brightest = pixel[0].max(pixel[1]).max(pixel[2]);
+    let darkest = pixel[0].min(pixel[1]).min(pixel[2]);
+    i16::from(brightest) - i16::from(darkest)
+}
+
+#[test]
+fn mask_saturation_raises_chroma_inside_only_and_opposite_masks_cancel() {
+    let dir = tempfile::tempdir().unwrap();
+    // Muted blue-grey: saturation has headroom to grow.
+    let source = RgbaImage::from_pixel(100, 100, Rgba([100, 120, 155, 255]));
+    let neutral = render_adjusted(dir.path(), "msat.png", &source, "msat-neutral.png", |r| r);
+    let boosted = render_adjusted(dir.path(), "msat.png", &source, "msat-up.png", |r| {
+        PhotoRecipe {
+            masks: vec![bounded_mask(0.0, 1.0, 0.0)],
+            ..r
+        }
+    });
+    assert!(
+        chroma(&boosted, 25, 50) > chroma(&neutral, 25, 50) + 15,
+        "inside {:?} vs neutral {:?}",
+        boosted.get_pixel(25, 50).0,
+        neutral.get_pixel(25, 50).0
+    );
+    // Outside the mask the render is untouched.
+    assert_eq!(boosted.get_pixel(85, 50), neutral.get_pixel(85, 50));
+
+    // Two opposite saturations at full weight cancel in the overlap:
+    // the blended sum is 0, so the centre renders as neutral.
+    let cancelled = render_adjusted(dir.path(), "msat.png", &source, "msat-cancel.png", |r| {
+        PhotoRecipe {
+            masks: vec![
+                bounded_mask(0.0, 1.0, 0.0),
+                PhotoMask {
+                    center_x: 0.25,
+                    saturation: -1.0,
+                    ..bounded_mask(0.0, 1.0, 0.0)
+                },
+            ],
+            ..r
+        }
+    });
+    assert_eq!(cancelled.get_pixel(25, 50), neutral.get_pixel(25, 50));
+}
+
+#[test]
+fn mask_contrast_and_warmth_apply_inside_the_mask_only() {
+    let dir = tempfile::tempdir().unwrap();
+    // Bright grey: well above the 0.18 linear contrast pivot, so a
+    // +1 contrast moves it a lot, and warmth still separates R/B.
+    let source = RgbaImage::from_pixel(100, 100, Rgba([200, 200, 200, 255]));
+    let neutral = render_adjusted(dir.path(), "mcw.png", &source, "mcw-neutral.png", |r| r);
+
+    // Contrast +1 around the 0.18 pivot lifts this above-pivot grey
+    // inside the mask and leaves the outside pixel identical.
+    let contrasted = render_adjusted(dir.path(), "mcw.png", &source, "mcw-contrast.png", |r| {
+        PhotoRecipe {
+            masks: vec![bounded_mask(1.0, 0.0, 0.0)],
+            ..r
+        }
+    });
+    assert!(
+        i16::from(contrasted.get_pixel(25, 50)[0]) > i16::from(neutral.get_pixel(25, 50)[0]) + 15,
+        "{:?} vs {:?}",
+        contrasted.get_pixel(25, 50).0,
+        neutral.get_pixel(25, 50).0
+    );
+    assert_eq!(contrasted.get_pixel(85, 50), neutral.get_pixel(85, 50));
+
+    // Warmth +1 shifts R up and B down inside only.
+    let warmed = render_adjusted(dir.path(), "mcw.png", &source, "mcw-warmth.png", |r| {
+        PhotoRecipe {
+            masks: vec![bounded_mask(0.0, 0.0, 1.0)],
+            ..r
+        }
+    });
+    let inside = warmed.get_pixel(25, 50).0;
+    assert!(inside[0] > inside[2] + 5, "{inside:?}");
+    assert_eq!(warmed.get_pixel(85, 50), neutral.get_pixel(85, 50));
+}
+
+#[test]
+fn legacy_mask_json_loads_bounded_adjustments_at_neutral() {
+    let mask_json = |extra: serde_json::Value| {
+        serde_json::json!({
+            "crop": {"left": 0.0, "top": 0.0, "width": 1.0, "height": 1.0},
+            "quarter_turns": 0,
+            "flip_horizontal": false,
+            "flip_vertical": false,
+            "exposure": 0.0,
+            "contrast": 0.0,
+            "saturation": 0.0,
+            "warmth": 0.0,
+            "masks": [extra],
+        })
+    };
+    let legacy_mask = serde_json::json!({
+        "shape": "radial",
+        "center_x": 0.5, "center_y": 0.5, "size": 0.35, "angle": 0.0,
+        "feather": 0.5, "exposure": 0.75, "opacity": 1.0,
+    });
+    let legacy: PhotoRecipe = serde_json::from_value(mask_json(legacy_mask)).unwrap();
+    let mask = legacy.masks[0];
+    assert_eq!(
+        (mask.contrast, mask.saturation, mask.warmth),
+        (0.0, 0.0, 0.0)
+    );
+
+    // Out-of-range bounded adjustments are rejected at render time.
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("invalid-mask-adjustment.png");
+    RgbaImage::from_pixel(8, 8, Rgba([10, 20, 30, 255]))
+        .save(&source)
+        .unwrap();
+    let invalid: PhotoRecipe = serde_json::from_value(mask_json(serde_json::json!({
+        "shape": "radial",
+        "center_x": 0.5, "center_y": 0.5, "size": 0.35, "angle": 0.0,
+        "feather": 0.5, "exposure": 0.0, "opacity": 1.0, "saturation": 1.5,
+    })))
+    .unwrap();
+    let output = dir.path().join("invalid-mask-out.png");
+    assert!(photo_lab::render(
+        source.to_str().unwrap(),
+        output.to_str().unwrap(),
+        invalid,
+        PhotoFormat::Png,
+        None
+    )
+    .is_err());
+    assert!(!output.exists());
 }
