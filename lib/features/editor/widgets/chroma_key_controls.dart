@@ -5,7 +5,6 @@
 /// - Tolerance sliders (hue, saturation)
 /// - Edge softness slider
 /// - Spill suppression slider
-/// - Preview toggle (show/hide removed areas with red overlay)
 library;
 
 import 'package:flutter/material.dart';
@@ -21,6 +20,7 @@ class ChromaKeyControls extends ConsumerStatefulWidget {
   const ChromaKeyControls({
     required this.effectId,
     required this.clipId,
+    this.initialParameters = const {},
     super.key,
   });
 
@@ -29,6 +29,11 @@ class ChromaKeyControls extends ConsumerStatefulWidget {
 
   /// The clip ID that owns this effect
   final String clipId;
+
+  /// Saved parameter values (name → value) used to hydrate the sliders
+  /// so reopening a tuned effect shows its real settings instead of
+  /// factory defaults that would overwrite them on first touch.
+  final Map<String, double> initialParameters;
 
   @override
   ConsumerState<ChromaKeyControls> createState() => _ChromaKeyControlsState();
@@ -40,7 +45,20 @@ class _ChromaKeyControlsState extends ConsumerState<ChromaKeyControls> {
   double _saturationTolerance = 0.4;
   double _softness = 0.15;
   double _spillSuppression = 0.5;
-  bool _showMatteOverlay = false;
+
+  @override
+  void initState() {
+    super.initState();
+    final saved = widget.initialParameters;
+    double pick(String name, double fallback, double min, double max) =>
+        (saved[name] ?? fallback).clamp(min, max).toDouble();
+    _targetHue = pick('target_hue', _targetHue, 0, 360);
+    _hueTolerance = pick('hue_tolerance', _hueTolerance, 0, 180);
+    _saturationTolerance =
+        pick('saturation_tolerance', _saturationTolerance, 0, 1);
+    _softness = pick('softness', _softness, 0, 1);
+    _spillSuppression = pick('spill_suppression', _spillSuppression, 0, 1);
+  }
 
   Future<void> _updateParameter(String name, double value) async {
     final notifier = ref.read(editorProvider.notifier);
@@ -193,29 +211,6 @@ class _ChromaKeyControlsState extends ConsumerState<ChromaKeyControls> {
             setState(() => _spillSuppression = v);
             _updateParameter('spill_suppression', v);
           },
-        ),
-
-        const SizedBox(height: 16),
-
-        // ─── Preview Toggle ────────────────────────────────────
-        SwitchListTile(
-          title: Text(
-            'Show Matte Overlay',
-            style: context.textTheme.bodyMedium,
-          ),
-          subtitle: Text(
-            'Highlight removed areas in red',
-            style: context.textTheme.bodySmall,
-          ),
-          value: _showMatteOverlay,
-          onChanged: (v) {
-            setState(() => _showMatteOverlay = v);
-            // In production, this would toggle a visual overlay on the
-            // preview viewport showing which areas are keyed out.
-          },
-          activeThumbColor: AppTheme.primary,
-          contentPadding: EdgeInsets.zero,
-          dense: true,
         ),
       ],
     );

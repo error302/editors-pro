@@ -100,7 +100,7 @@ class _ExportScreenState extends ConsumerState<ExportScreen>
     } catch (_) {
       if (mounted)
         setState(() => _defaultsError =
-            'Could not load export defaults. Reopen this screen to try again.');
+            'Could not load export defaults. Tap Retry to try again.');
     }
   }
 
@@ -229,7 +229,21 @@ class _ExportScreenState extends ConsumerState<ExportScreen>
               const SizedBox(height: 24),
               _buildExportSummary(context),
               const SizedBox(height: 28),
-              if (_defaultsError != null) Text(_defaultsError!),
+              if (_defaultsError != null) ...[
+                Text(_defaultsError!),
+                const SizedBox(height: 8),
+                Align(
+                  alignment: Alignment.centerLeft,
+                  child: TextButton.icon(
+                    onPressed: () {
+                      setState(() => _defaultsError = null);
+                      unawaited(_loadDefaults());
+                    },
+                    icon: const Icon(Icons.refresh, size: 18),
+                    label: const Text('Retry loading defaults'),
+                  ),
+                ),
+              ],
             ],
 
             // ── Status section ───────────────────────────────────────
@@ -565,35 +579,37 @@ class _ExportScreenState extends ConsumerState<ExportScreen>
   // ── Export Button (initial state) ───────────────────────────────
 
   Widget _buildExportButton(BuildContext context) {
-    return SizedBox(
+    final enabled = _defaultsLoaded;
+    final button = SizedBox(
       width: double.infinity,
       height: 56,
       child: DecoratedBox(
         decoration: BoxDecoration(
-          gradient: AppTheme.accentGradient,
+          gradient: enabled ? AppTheme.accentGradient : null,
+          color: enabled ? null : AppTheme.surfaceVariant,
           borderRadius: BorderRadius.circular(AppTheme.radiusLarge),
-          boxShadow: AppTheme.accentGlow(),
+          boxShadow: enabled ? AppTheme.accentGlow() : null,
         ),
         child: Material(
           color: Colors.transparent,
           child: InkWell(
             key: const ValueKey('export-submit'),
-            onTap: _defaultsLoaded ? _startExport : null,
+            onTap: enabled ? _startExport : null,
             borderRadius: BorderRadius.circular(AppTheme.radiusLarge),
-            child: const Center(
+            child: Center(
               child: Row(
                 mainAxisSize: MainAxisSize.min,
                 children: [
                   AppIcon(
                     AppIcons.exportIcon,
                     size: 22,
-                    color: Colors.white,
+                    color: enabled ? Colors.white : AppTheme.textDisabled,
                   ),
-                  SizedBox(width: 10),
+                  const SizedBox(width: 10),
                   Text(
-                    'Export Video',
+                    enabled ? 'Export Video' : 'Loading defaults…',
                     style: TextStyle(
-                      color: Colors.white,
+                      color: enabled ? Colors.white : AppTheme.textDisabled,
                       fontSize: 16,
                       fontWeight: FontWeight.w700,
                       letterSpacing: 0.3,
@@ -605,7 +621,9 @@ class _ExportScreenState extends ConsumerState<ExportScreen>
           ),
         ),
       ),
-    )
+    );
+    if (!enabled) return button;
+    return button
         .animate(
           onPlay: (c) => c.repeat(reverse: true),
         )

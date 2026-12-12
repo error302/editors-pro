@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
 
@@ -109,6 +110,78 @@ void main() {
       // The placeholder shows a movie icon and "Preview" text.
       expect(find.byIcon(Icons.movie_creation_outlined), findsOneWidget);
       expect(find.text('Preview'), findsOneWidget);
+    });
+
+    testWidgets('retries once when the first decode throws', (tester) async {
+      final frame = base64Decode(
+        'iVBORw0KGgoAAAANSUhEUgAAAAQAAAAECAYAAACp8Z5+AAAAD0lEQVR4nGNg+I8GSRcAACxQH+H81I9XAAAAAElFTkSuQmCC',
+      );
+      var calls = 0;
+      await pumpViewport(
+        tester,
+        editorState: const EditorState(durationMs: 10000),
+        frameLoader: (timeMs) async {
+          calls++;
+          if (calls == 1) throw StateError('transient decode failure');
+          return frame;
+        },
+      );
+      await tester.pumpAndSettle();
+      expect(calls, 2, reason: 'a failed decode must be retried once');
+      final image = tester.widget<Image>(find.byType(Image));
+      expect((image.image as MemoryImage).bytes, frame);
+      expect(find.text('Frame unavailable'), findsNothing);
+    });
+
+    testWidgets(
+        'playback with unknown fps recovers after an in-flight frame is '
+        'discarded for a far seek', (tester) async {
+      final first = Completer<Uint8List>();
+      final frame = base64Decode(
+        'iVBORw0KGgoAAAANSUhEUgAAAAQAAAAECAYAAACp8Z5+AAAAD0lEQVR4nGNg+I8GSRcAACxQH+H81I9XAAAAAElFTkSuQmCC',
+      );
+      final requested = <int>[];
+      const project = ProjectModel(
+        id: 'unknown-fps',
+        name: 'Unknown fps',
+        createdAt: 0,
+        updatedAt: 0,
+        width: 1280,
+        height: 720,
+        fps: 0,
+      );
+      await pumpViewport(
+        tester,
+        project: project,
+        editorState: const EditorState(isPlaying: true, durationMs: 10000),
+        frameLoader: (timeMs) {
+          requested.add(timeMs);
+          return requested.length == 1
+              ? first.future
+              : Future.value(frame);
+        },
+      );
+      expect(
+        requested,
+        contains(0),
+        reason: 'the playback timer issues a first frame',
+      );
+      final container = ProviderScope.containerOf(
+        tester.element(find.byType(PreviewViewport)),
+      );
+      container.read(editorProvider.notifier).seekTo(5000);
+      await tester.pump(const Duration(milliseconds: 20));
+      first.complete(frame);
+      await tester.pump(const Duration(milliseconds: 40));
+      await tester.pump();
+      expect(
+        requested,
+        contains(5000),
+        reason: 'a discarded in-flight frame must not strand the '
+            'placeholder when nothing was queued',
+      );
+      final image = tester.widget<Image>(find.byType(Image));
+      expect((image.image as MemoryImage).bytes, frame);
     });
 
     testWidgets('shows the composed engine frame for an active still image',

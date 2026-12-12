@@ -23,7 +23,10 @@ class MarkersPanel extends StatefulWidget {
     super.key,
   });
   final List<Marker> markers;
-  final void Function(MarkerType type, MarkerColor color, String note)
+
+  /// Returns true when the marker was added; the note is only cleared
+  /// on success so a failed add doesn't discard what the user typed.
+  final Future<bool> Function(MarkerType type, MarkerColor color, String note)
       onAddMarker;
   final void Function(String markerId) onDeleteMarker;
   final void Function(String markerId) onJumpToMarker;
@@ -171,8 +174,10 @@ class _MarkersPanelState extends State<MarkersPanel> {
     );
   }
 
-  void _add() {
-    widget.onAddMarker(_selectedType, _selectedColor, _noteController.text);
+  Future<void> _add() async {
+    final added = await widget.onAddMarker(
+        _selectedType, _selectedColor, _noteController.text);
+    if (!mounted || !added) return;
     _noteController.clear();
   }
 

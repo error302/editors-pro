@@ -91,6 +91,7 @@ class TrackInfo {
   final String trackType;
   final bool locked;
   final bool visible;
+  final bool muted;
   final double volume;
   final bool isOverlay;
 
@@ -104,6 +105,7 @@ class TrackInfo {
     required this.trackType,
     this.locked = false,
     this.visible = true,
+    this.muted = false,
     this.volume = 1.0,
     this.isOverlay = false,
     this.clips = const [],
@@ -115,6 +117,7 @@ class TrackInfo {
         trackType: json['track_type'] as String,
         locked: json['locked'] as bool? ?? false,
         visible: json['visible'] as bool? ?? true,
+        muted: json['muted'] as bool? ?? false,
         volume: (json['volume'] as num?)?.toDouble() ?? 1.0,
         isOverlay: json['is_overlay'] as bool? ?? false,
         clips: (json['clips'] as List?)
@@ -1785,6 +1788,28 @@ class EditorsProEngineApi {
     return await _call<void>('set_track_volume', {
       'track_id': trackId,
       'volume': volume,
+    });
+  }
+
+  /// Set a track's muted flag (independent of visibility).
+  Future<void> setTrackMuted({
+    required String trackId,
+    required bool muted,
+  }) async {
+    return await _call<void>('set_track_muted', {
+      'track_id': trackId,
+      'muted': muted,
+    });
+  }
+
+  /// Set a track's locked flag.
+  Future<void> setTrackLocked({
+    required String trackId,
+    required bool locked,
+  }) async {
+    return await _call<void>('set_track_locked', {
+      'track_id': trackId,
+      'locked': locked,
     });
   }
 

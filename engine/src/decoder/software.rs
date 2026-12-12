@@ -19,6 +19,12 @@ pub struct SoftwareDecoder {
     current_position_ms: u64,
     /// Preserve lookahead when selecting the frame active at a timestamp.
     pending_frame: Option<FrameData>,
+    /// Last selected frame, kept for nearby forward requests (mirrors
+    /// the hardware decoder's streaming cursor): sequential export and
+    /// playback requests decode forward instead of reseeking to a
+    /// keyframe and discarding up to a whole GOP per frame.
+    selected_frame: Option<FrameData>,
+    last_frame_request: Option<u64>,
     /// Phase B fix: cache the FFmpeg scaler so we don't recreate it on
     /// every `decode_next_frame()` call. Recreating a scaler per frame
     /// at 30fps = 30 scaler constructions/sec, which is wasteful.
@@ -41,6 +47,8 @@ impl SoftwareDecoder {
             is_open: false,
             current_position_ms: 0,
             pending_frame: None,
+            selected_frame: None,
+            last_frame_request: None,
             scaler: None,
             scaler_src_format: None,
             scaler_src_width: 0,
@@ -139,6 +147,8 @@ impl SoftwareDecoder {
         self.video_info = Some(video_info);
         self.is_open = true;
         self.pending_frame = None;
+        self.selected_frame = None;
+        self.last_frame_request = None;
         // Invalidate any cached scaler from a previously-opened file.
         self.scaler = None;
         self.scaler_src_format = None;
@@ -195,6 +205,8 @@ impl SoftwareDecoder {
 
         self.current_position_ms = time_ms;
         self.pending_frame = None;
+        self.selected_frame = None;
+        self.last_frame_request = None;
         // Flush the decoder after seeking
         if let Some(decoder) = &mut self.decoder {
             decoder.flush();
@@ -278,26 +290,36 @@ impl SoftwareDecoder {
         Ok(Some(frame))
     }
 
-    /// Decode a frame at a specific timestamp
+    /// Decode a frame at a specific timestamp. Nearby forward
+    /// requests continue from the streaming cursor (like the hardware
+    /// decoder) instead of reseeking to a keyframe and discarding up
+    /// to a GOP of frames — the dominant cost when exporting
+    /// sequentially. Backward or large jumps reseek.
     pub fn decode_frame_at(&mut self, time_ms: u64) -> Result<FrameData, String> {
-        self.seek_to(time_ms)?;
+        let previous_request = self.last_frame_request.take();
+        let continue_forward = previous_request
+            .is_some_and(|previous| time_ms >= previous && time_ms - previous <= 1000);
+        if !continue_forward {
+            self.selected_frame = None;
+            self.seek_to(time_ms)?;
+        }
 
-        let mut selected: Option<FrameData> = None;
-        while let Some(frame) = self.decode_next_frame()? {
-            if frame.timestamp_ms > time_ms {
-                if let Some(previous) = selected {
-                    self.pending_frame = Some(frame);
-                    self.current_position_ms = previous.timestamp_ms;
-                    return Ok(previous);
-                }
-                return Ok(frame);
-            }
-            if frame.timestamp_ms == time_ms {
-                return Ok(frame);
+        let mut selected = self.selected_frame.take();
+        while selected.as_ref().is_none_or(|f| f.timestamp_ms < time_ms) {
+            let Some(frame) = self.decode_next_frame()? else {
+                break;
+            };
+            if frame.timestamp_ms > time_ms && selected.is_some() {
+                self.pending_frame = Some(frame);
+                break;
             }
             selected = Some(frame);
         }
-        selected.ok_or_else(|| format!("No frame found at {}ms", time_ms))
+        let frame = selected.ok_or_else(|| format!("No frame found at {}ms", time_ms))?;
+        self.current_position_ms = frame.timestamp_ms;
+        self.selected_frame = Some(frame.clone());
+        self.last_frame_request = Some(time_ms);
+        Ok(frame)
     }
 
     /// Get the current position in milliseconds

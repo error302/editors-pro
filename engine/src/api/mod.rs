@@ -18,6 +18,8 @@ mod bridge_api_tests;
 mod commands_tests;
 #[cfg(test)]
 mod proxy_async_tests;
+#[cfg(test)]
+mod still_cache_tests;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -45,7 +47,7 @@ use crate::timeline::clip::Clip;
 use crate::timeline::command::{
     AddClipCommand, AddEffectCommand, AddKeyframeCommand, AddOverlayCommand, Command,
     CommandHistory, MoveClipCommand, RemoveClipCommand, RemoveEffectCommand, RemoveKeyframeCommand,
-    SetEffectParameterCommand, SetSpeedCurveCommand, SetTrackVolumeCommand, SetTransitionBoundary, SplitClipCommand,
+    SetEffectParameterCommand, SetSpeedCurveCommand, SetTrackLockedCommand, SetTrackMutedCommand, SetTrackVolumeCommand, SetTransitionBoundary, SplitClipCommand,
     ToggleTrackVisibilityCommand, TrimClipCommand, UpdateKeyframeCommand,
 };
 use crate::timeline::edit::{
@@ -151,6 +153,15 @@ pub struct EditorsProEngine {
     /// never reused, and cloning multi-megabyte RGBA frames at 30–60 fps is
     /// pure overhead on the preview hot path.
     last_decode_source_time: std::collections::HashMap<String, u64>,
+    /// Single-entry cache of the last decoded still image, keyed by file
+    /// path. Export renders with `cache_frames = false`, so without this
+    /// every exported frame of an image clip re-decodes the full-res photo
+    /// from disk (tens of ms each) and closes/reopens the video decoder.
+    /// One entry covers the common case (many consecutive frames of the
+    /// same photo); alternating photos simply miss and re-decode as before.
+    /// Cleared with the frame cache on timeline invalidation/project switch,
+    /// matching the frame cache's existing staleness semantics.
+    still_image_cache: Option<(String, crate::decoder::FrameData)>,
     /// Phase F.3: timeline markers. Persisted in-memory; future versions
     /// should serialize to the .epp project file alongside tracks + clips.
     /// See engine/src/effects/markers.rs and persona/skills/.../SKILL.md.
@@ -215,6 +226,7 @@ impl EditorsProEngine {
             pending_proxy_assets: std::collections::HashSet::new(),
             frame_cache: crate::storage::lru_cache::LruCache::with_budget_mb(256),
             last_decode_source_time: std::collections::HashMap::new(),
+            still_image_cache: None,
             marker_manager: crate::effects::markers::MarkerManager::new(),
             track_mixer_state: std::collections::HashMap::new(),
             track_eq_settings: std::collections::HashMap::new(),
@@ -236,6 +248,7 @@ impl EditorsProEngine {
     /// this automatically.
     pub fn invalidate_frame_cache(&mut self) {
         self.frame_cache.clear();
+        self.still_image_cache = None;
     }
 
     /// Initialize the engine (must be called before any other operations)
@@ -855,10 +868,14 @@ impl EditorsProEngine {
             clip.trim_start_ms + (relative_time as f32 * clip.speed_at(relative_time)) as u64
         };
         // Original and proxy frames must never share a cache entry.
-        let cache_key = format!("{}:{}:{}", clip.asset_id, source_time, file_path);
+        // Only build the key when caching is on: export passes
+        // cache_frames=false and would otherwise allocate it per frame
+        // only to drop it unused.
+        let mut cache_key =
+            cache_frames.then(|| format!("{}:{}:{}", clip.asset_id, source_time, file_path));
 
-        if cache_frames {
-            if let Some(cached) = self.frame_cache.get(&cache_key) {
+        if let Some(cache_key) = &cache_key {
+            if let Some(cached) = self.frame_cache.get(cache_key) {
                 log::trace!(
                     "frame_cache HIT for asset {} @ {}ms",
                     clip.asset_id,
@@ -869,18 +886,74 @@ impl EditorsProEngine {
         }
 
         let decoded = if media_type == MediaType::Image {
+            // Export path (cache_frames=false): reuse the last decoded
+            // still instead of re-decoding the photo for every frame.
+            // A hit also leaves the video decoder open, avoiding a
+            // close/reopen cycle per frame for image-over-video layouts.
+            if !cache_frames {
+                if let Some((cached_path, cached)) = &self.still_image_cache {
+                    if cached_path == file_path {
+                        return Ok(cached.clone());
+                    }
+                }
+            }
             if self.current_file_path.take().is_some() {
                 self.decoder.close();
             }
-            crate::decoder::still_image::decode(file_path)?
-        } else {
-            if self.current_file_path.as_deref() != Some(file_path) {
-                self.decoder.close();
-                self.current_file_path = None;
-                self.decoder.open(file_path)?;
-                self.current_file_path = Some(file_path.to_string());
+            let frame = crate::decoder::still_image::decode(file_path)?;
+            if !cache_frames {
+                self.still_image_cache = Some((file_path.to_string(), frame.clone()));
             }
-            self.decoder.decode_frame_at(source_time)?
+            frame
+        } else {
+            match self.decode_video_file(file_path, source_time) {
+                Ok(frame) => frame,
+                Err(error) => {
+                    // A registered proxy is only an optimization: reopen
+                    // adopts any non-empty file at the deterministic proxy
+                    // path, and a corrupt/stale proxy would otherwise fail
+                    // every preview frame (the Dart retry re-asks the same
+                    // proxy and fails again, stranding the placeholder).
+                    // Unregister it and decode the original once instead.
+                    let Some(original_path) =
+                        self.proxy_fallback_path(&clip.asset_id, file_path)
+                    else {
+                        return Err(error);
+                    };
+                    log::warn!(
+                        "Proxy decode failed for asset {} ({}); \
+                         unregistering proxy and retrying with original {}",
+                        clip.asset_id,
+                        error,
+                        original_path
+                    );
+                    self.proxy_manager.remove_proxy(&clip.asset_id);
+                    if let Some(stale_key) = &cache_key {
+                        self.frame_cache.remove(stale_key);
+                    }
+                    cache_key = cache_frames.then(|| {
+                        format!("{}:{}:{}", clip.asset_id, source_time, original_path)
+                    });
+                    if let Some(cache_key) = &cache_key {
+                        if let Some(cached) = self.frame_cache.get(cache_key) {
+                            return Ok(cached);
+                        }
+                    }
+                    // The failed attempt may have left the decoder
+                    // half-open on the bad proxy; reset before retrying.
+                    self.decoder.close();
+                    self.current_file_path = None;
+                    match self.decode_video_file(&original_path, source_time) {
+                        Ok(frame) => frame,
+                        Err(fallback_error) => {
+                            return Err(format!(
+                                "proxy decode failed: {error}; \
+                                 original decode failed: {fallback_error}"
+                            ));
+                        }
+                    }
+                }
+            }
         };
 
         if cache_frames {
@@ -896,8 +969,10 @@ impl EditorsProEngine {
             if !sequential {
                 let frame_size_bytes =
                     u64::from(decoded.width) * u64::from(decoded.height) * 4;
-                self.frame_cache
-                    .put(&cache_key, decoded.clone(), frame_size_bytes);
+                if let Some(cache_key) = &cache_key {
+                    self.frame_cache
+                        .put(cache_key, decoded.clone(), frame_size_bytes);
+                }
                 log::trace!(
                     "frame_cache MISS for asset {} @ {}ms ({} bytes)",
                     clip.asset_id,
@@ -907,6 +982,38 @@ impl EditorsProEngine {
             }
         }
         Ok(decoded)
+    }
+
+    /// Decode one video frame, opening the file first when the decoder is
+    /// currently positioned on a different path.
+    fn decode_video_file(
+        &mut self,
+        file_path: &str,
+        source_time: u64,
+    ) -> Result<crate::decoder::FrameData, String> {
+        if self.current_file_path.as_deref() != Some(file_path) {
+            self.decoder.close();
+            self.current_file_path = None;
+            self.decoder.open(file_path)?;
+            self.current_file_path = Some(file_path.to_string());
+        }
+        self.decoder.decode_frame_at(source_time)
+    }
+
+    /// The asset's original path when `attempted_path` is its registered
+    /// proxy; `None` for original-path decodes (export) and unknown assets,
+    /// so those failures propagate unchanged.
+    fn proxy_fallback_path(&self, asset_id: &str, attempted_path: &str) -> Option<String> {
+        if self.proxy_manager.get_proxy_path(asset_id)? != attempted_path {
+            return None;
+        }
+        let original = self
+            .project
+            .as_ref()?
+            .find_media_asset(asset_id)?
+            .file_path
+            .clone();
+        (original != attempted_path).then_some(original)
     }
 
     /// Export the project as a video file with real FFmpeg encoding.
@@ -1169,6 +1276,7 @@ impl EditorsProEngine {
         self.audio_cache.clear();
         self.frame_cache.clear();
         self.last_decode_source_time.clear();
+        self.still_image_cache = None;
         self.proxy_manager.clear();
         self.pending_proxy_assets.clear();
         // Completed workers are filtered against the newly active project in
@@ -1843,6 +1951,27 @@ impl EditorsProEngine {
         Ok(())
     }
 
+    /// Set a track's muted flag. Independent of visibility: muting
+    /// silences the track in the mix while it stays visible/editable.
+    pub fn set_track_muted(&mut self, track_id: &str, muted: bool) -> Result<(), String> {
+        let project = self.project.as_mut().ok_or("No project open")?;
+        let command = SetTrackMutedCommand::new(track_id.to_string(), muted);
+        self.command_history
+            .execute(Box::new(command), project.timeline_mut())?;
+        log::info!("Set track {} muted={}", track_id, muted);
+        Ok(())
+    }
+
+    /// Set a track's locked flag (persisted; locked tracks reject edits).
+    pub fn set_track_locked(&mut self, track_id: &str, locked: bool) -> Result<(), String> {
+        let project = self.project.as_mut().ok_or("No project open")?;
+        let command = SetTrackLockedCommand::new(track_id.to_string(), locked);
+        self.command_history
+            .execute(Box::new(command), project.timeline_mut())?;
+        log::info!("Set track {} locked={}", track_id, locked);
+        Ok(())
+    }
+
     /// Toggle track visibility (mute/unmute for audio tracks)
     pub fn toggle_track_visibility(&mut self, track_id: &str) -> Result<(), String> {
         let project = self.project.as_mut().ok_or("No project open")?;
@@ -1975,7 +2104,10 @@ impl EditorsProEngine {
                     clips.push((
                         track.id.clone(),
                         track.volume,
-                        track.visible,
+                        // Audible = visible AND not muted. Mute is its
+                        // own flag now; visibility alone no longer
+                        // doubles as the mixer mute switch.
+                        track.visible && !track.muted,
                         track.track_type == TrackType::Audio,
                         clip.clone(),
                     ));
@@ -1987,8 +2119,8 @@ impl EditorsProEngine {
         let mixer = AudioMixer::new(sample_rate, channels);
         let mut source_tracks = Vec::new();
         let mut sources = Vec::new();
-        for (track_id, volume, visible, is_audio, clip) in clips {
-            match self.timeline_audio_source(&track_id, volume, visible, &clip, start_ms, end_ms) {
+        for (track_id, volume, audible, is_audio, clip) in clips {
+            match self.timeline_audio_source(&track_id, volume, audible, &clip, start_ms, end_ms) {
                 Ok(mut source) => {
                     if source.buffer.sample_rate != sample_rate {
                         source.buffer = mixer.resample(&source.buffer, sample_rate);
@@ -2055,7 +2187,7 @@ impl EditorsProEngine {
         &mut self,
         track_id: &str,
         volume: f32,
-        visible: bool,
+        audible: bool,
         clip: &Clip,
         start_ms: u64,
         end_ms: u64,
@@ -2063,7 +2195,7 @@ impl EditorsProEngine {
         let overlap_start = start_ms.max(clip.start_ms);
         let overlap_end = end_ms.min(clip.end_ms());
         let volume = volume * clip.volume;
-        let muted = !visible || clip.muted;
+        let muted = !audible || clip.muted;
         let mut buffer = if muted || volume <= 0.0 {
             AudioBuffer::new(44_100, 2, 0)
         } else {
@@ -2129,7 +2261,7 @@ impl EditorsProEngine {
             let (volume, clips) = {
                 let project = self.project.as_ref().ok_or("No project open")?;
                 let Some(track) = project.timeline().find_track(&id) else { continue };
-                if !track.visible || track.volume <= 0.0 {
+                if !track.visible || track.muted || track.volume <= 0.0 {
                     continue;
                 }
                 let clips: Vec<_> = track.clips.iter()
@@ -2279,6 +2411,7 @@ impl EditorsProEngine {
                     clips,
                     locked: t.locked,
                     visible: t.visible,
+                    muted: t.muted,
                     volume: t.volume,
                 }
             })
@@ -3117,6 +3250,8 @@ pub struct TrackInfo {
     pub clip_count: usize,
     pub locked: bool,
     pub visible: bool,
+    #[serde(default)]
+    pub muted: bool,
     pub volume: f32,
 }
 
@@ -3130,6 +3265,7 @@ impl TrackInfo {
             clip_count: track.clips.len(),
             locked: track.locked,
             visible: track.visible,
+            muted: track.muted,
             volume: track.volume,
         }
     }
@@ -3243,6 +3379,8 @@ pub struct TrackStateDto {
     pub clips: Vec<ClipStateDto>,
     pub locked: bool,
     pub visible: bool,
+    #[serde(default)]
+    pub muted: bool,
     pub volume: f32,
 }
 

@@ -339,28 +339,32 @@ class ProxyNotifier extends StateNotifier<ProxyState> {
     }
   }
 
-  /// Clear all proxy files from the cache.
-  Future<void> clearProxyCache() async {
+  /// Clear all proxy files from the cache. Returns false when the
+  /// engine is unavailable or the clear failed, so callers only
+  /// report success when it actually happened.
+  Future<bool> clearProxyCache() async {
     try {
       final engine = EngineService.instance;
-      if (!engine.isInitialized) return;
+      if (!engine.isInitialized) return false;
 
       await engine.clearProxyCache();
 
-      if (!mounted) return;
+      if (!mounted) return true;
       state = state.copyWith(
         activeProxyCount: 0,
         pendingProxyCount: 0,
         cacheSizeBytes: 0,
         proxyInfo: {},
       );
+      return true;
     } catch (e) {
       developer.log(
         'clearProxyCache failed: $e',
         name: 'ProxyNotifier',
       );
-      if (!mounted) return;
+      if (!mounted) return false;
       state = state.copyWith(errorMessage: 'Failed to clear cache: $e');
+      return false;
     }
   }
 

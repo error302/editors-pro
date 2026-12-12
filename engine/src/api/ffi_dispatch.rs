@@ -663,6 +663,22 @@ fn dispatch_method(
             let volume = parse_f32(args, "volume");
             to_json_string::<()>(api.set_track_volume(track_id, volume))
         }
+        "set_track_muted" => {
+            let track_id = match args.get("track_id").and_then(|v| v.as_str()) {
+                Some(t) => t.to_string(),
+                None => return to_json_err("missing 'track_id'"),
+            };
+            let muted = args.get("muted").and_then(|v| v.as_bool()).unwrap_or(false);
+            to_json_string::<()>(api.set_track_muted(track_id, muted))
+        }
+        "set_track_locked" => {
+            let track_id = match args.get("track_id").and_then(|v| v.as_str()) {
+                Some(t) => t.to_string(),
+                None => return to_json_err("missing 'track_id'"),
+            };
+            let locked = args.get("locked").and_then(|v| v.as_bool()).unwrap_or(false);
+            to_json_string::<()>(api.set_track_locked(track_id, locked))
+        }
         "toggle_track_visibility" => {
             let track_id = match args.get("track_id").and_then(|v| v.as_str()) {
                 Some(t) => t.to_string(),
@@ -1729,6 +1745,8 @@ fn parse_marker_type(s: &str) -> crate::effects::markers::MarkerType {
         "error" => MarkerType::Error,
         "musicbeat" | "music_beat" | "beat" => MarkerType::MusicBeat,
         "custom" => MarkerType::Custom,
+        "sync" => MarkerType::Sync,
+        "edit" => MarkerType::Edit,
         _ => MarkerType::Standard,
     }
 }

@@ -821,6 +821,71 @@ mod tests {
         assert_eq!(s16[1], 32767, "f32 2.0 clamped → s16 32767");
     }
 
+    #[test]
+    fn pending_samples_fifo_order_and_remainder() {
+        let mut pending = PendingSamples::new();
+        assert!(pending.is_empty());
+        assert_eq!(pending.len(), 0);
+
+        pending.push(&[1.0, 2.0, 3.0]);
+        pending.push(&[4.0, 5.0]);
+        assert_eq!(pending.len(), 5);
+        assert_eq!(pending.peek(3), &[1.0, 2.0, 3.0]);
+
+        pending.consume(3);
+        assert_eq!(pending.len(), 2);
+        assert_eq!(pending.as_slice(), &[4.0, 5.0]);
+
+        pending.consume(2);
+        assert!(pending.is_empty());
+        assert_eq!(pending.as_slice(), &[] as &[f32]);
+    }
+
+    #[test]
+    fn pending_samples_aac_framing_across_compaction() {
+        // Simulate the AudioEncoder loop: push 100 ms stereo chunks
+        // (8820 samples at 44.1 kHz) and consume 2048-sample frames,
+        // verifying sample order survives the >= 8192-sample compaction.
+        let mut pending = PendingSamples::new();
+        let mut next_value = 0.0f32;
+        let mut consumed: Vec<f32> = Vec::new();
+        for _chunk in 0..5 {
+            let chunk: Vec<f32> = (0..8820)
+                .map(|_| {
+                    let value = next_value;
+                    next_value += 1.0;
+                    value
+                })
+                .collect();
+            pending.push(&chunk);
+            while pending.len() >= 2048 {
+                consumed.extend_from_slice(pending.peek(2048));
+                pending.consume(2048);
+            }
+        }
+        // Consumed samples are the exact prefix of the pushed stream.
+        assert_eq!(consumed.len() % 2048, 0);
+        assert!((consumed.len() as f32) <= next_value);
+        for (index, value) in consumed.iter().enumerate() {
+            assert_eq!(*value, index as f32);
+        }
+        assert_eq!(pending.len(), (next_value as usize) - consumed.len());
+        // Remainder starts where consumption stopped.
+        assert_eq!(pending.as_slice()[0], consumed.len() as f32);
+    }
+
+    #[test]
+    fn pending_samples_clear_resets() {
+        let mut pending = PendingSamples::new();
+        pending.push(&[1.0, 2.0, 3.0]);
+        pending.consume(1);
+        pending.clear();
+        assert!(pending.is_empty());
+        assert_eq!(pending.len(), 0);
+        pending.push(&[9.0]);
+        assert_eq!(pending.as_slice(), &[9.0]);
+    }
+
     /// Test AudioEncoder rejects invalid parameters
     #[cfg(feature = "ffmpeg")]
     #[test]
@@ -901,6 +966,76 @@ pub fn convert_f32_to_s16(samples: &[f32]) -> Vec<i16> {
 }
 
 // ──────────────────────────────────────────────────────────────────
+// PendingSamples — cursor-based FIFO for encoder input
+// ──────────────────────────────────────────────────────────────────
+
+/// FIFO of not-yet-encoded f32 samples backed by a Vec plus a read
+/// cursor.
+///
+/// The previous implementation called `Vec::drain(..n).collect()` per
+/// AAC frame, which allocates a fresh Vec for every frame and shifts
+/// all remaining samples left on every drain (quadratic in the buffered
+/// amount). With a cursor, consuming a frame is O(1) amortized: the
+/// consumed prefix is only physically dropped when the buffer empties
+/// or the dead prefix grows large.
+#[derive(Debug, Default)]
+#[cfg_attr(not(feature = "ffmpeg"), allow(dead_code))]
+struct PendingSamples {
+    buf: Vec<f32>,
+    start: usize,
+}
+
+impl PendingSamples {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn push(&mut self, samples: &[f32]) {
+        self.buf.extend_from_slice(samples);
+    }
+
+    /// Number of samples not yet consumed.
+    fn len(&self) -> usize {
+        self.buf.len() - self.start
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// All not-yet-consumed samples.
+    fn as_slice(&self) -> &[f32] {
+        &self.buf[self.start..]
+    }
+
+    /// The next `n` unconsumed samples. Caller must ensure `n <= len()`.
+    fn peek(&self, n: usize) -> &[f32] {
+        debug_assert!(n <= self.len());
+        &self.buf[self.start..self.start + n]
+    }
+
+    /// Mark the next `n` samples as consumed.
+    fn consume(&mut self, n: usize) {
+        debug_assert!(n <= self.len());
+        self.start += n;
+        if self.start == self.buf.len() {
+            self.buf.clear();
+            self.start = 0;
+        } else if self.start >= 8192 {
+            // Amortized compaction: only pay the memmove once the dead
+            // prefix is large, instead of on every frame.
+            self.buf.drain(..self.start);
+            self.start = 0;
+        }
+    }
+
+    fn clear(&mut self) {
+        self.buf.clear();
+        self.start = 0;
+    }
+}
+
+// ──────────────────────────────────────────────────────────────────
 // AudioEncoder
 // ──────────────────────────────────────────────────────────────────
 
@@ -931,7 +1066,7 @@ pub struct AudioEncoder {
     time_base: ffmpeg::Rational,
     next_pts: i64,
     /// Buffer for partial audio frames (f32 interleaved).
-    sample_buffer: Vec<f32>,
+    sample_buffer: PendingSamples,
     /// Number of samples per channel per AAC frame (typically 1024).
     frame_size: usize,
 }
@@ -961,7 +1096,7 @@ impl AudioEncoder {
             bitrate_kbps,
             time_base: ffmpeg::Rational::new(1, sample_rate as i32),
             next_pts: 0,
-            sample_buffer: Vec::new(),
+            sample_buffer: PendingSamples::new(),
             frame_size: 1024, // AAC standard frame size
         })
     }
@@ -1064,14 +1199,19 @@ impl AudioEncoder {
             return Err("Audio input contains a non-finite sample".into());
         }
         // Append new samples to buffer
-        self.sample_buffer.extend_from_slice(samples);
+        self.sample_buffer.push(samples);
 
         // Encode full frames from the buffer
         let samples_per_frame = self.frame_size * self.channels as usize;
 
         while self.sample_buffer.len() >= samples_per_frame {
-            let frame_data: Vec<f32> = self.sample_buffer.drain(..samples_per_frame).collect();
-            let frame = self.build_audio_frame(&frame_data)?;
+            // Build the AVFrame from the buffered slice in place — no
+            // per-frame Vec allocation or memmove of the remainder.
+            let frame = {
+                let frame_data = self.sample_buffer.peek(samples_per_frame);
+                self.build_audio_frame(frame_data)?
+            };
+            self.sample_buffer.consume(samples_per_frame);
 
             {
                 let encoder = self
@@ -1099,14 +1239,13 @@ impl AudioEncoder {
         if self.sample_buffer.len() % self.channels as usize != 0 {
             return Err("Audio input ends with an incomplete channel frame".into());
         }
-        // Encode any remaining partial frame (padded with silence)
-        let samples_per_frame = self.frame_size * self.channels as usize;
+        // Encode any remaining partial frame (`build_audio_frame` pads
+        // missing samples with silence). `encode_samples` invariantly
+        // leaves fewer than one full frame buffered, so the remainder
+        // always fits in a single frame.
         if !self.sample_buffer.is_empty() {
-            let mut padded = self.sample_buffer.clone();
-            padded.resize(samples_per_frame, 0.0f32);
+            let frame = self.build_audio_frame(self.sample_buffer.as_slice())?;
             self.sample_buffer.clear();
-
-            let frame = self.build_audio_frame(&padded)?;
             {
                 let encoder = self
                     .encoder

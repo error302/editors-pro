@@ -7,7 +7,7 @@ import '../../../core/theme/app_theme.dart';
 /// Phase F.2: Audio Mixer panel.
 ///
 /// Per-track mixer with volume fader, pan, mute, solo, and a master
-/// fader. Calls `setTrackVolume` and `toggleTrackVisibility` (mute)
+/// fader. Calls `setTrackVolume` and `setTrackMuted` (mute)
 /// on the engine.
 ///
 /// The amateur move is to mix by eye on phone speakers. The pro move
@@ -346,6 +346,21 @@ class MixerTrack {
   final double pan; // -1 (L) to +1 (R)
   final bool muted;
   final bool solo;
+
+  MixerTrack copyWith({
+    double? volume,
+    double? pan,
+    bool? muted,
+    bool? solo,
+  }) =>
+      MixerTrack(
+        id: id,
+        name: name,
+        volume: volume ?? this.volume,
+        pan: pan ?? this.pan,
+        muted: muted ?? this.muted,
+        solo: solo ?? this.solo,
+      );
 }
 
 class MixerMaster {

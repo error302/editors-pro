@@ -809,6 +809,16 @@ impl EditorsProEngineApi {
         self.with_engine_recovery(|engine| engine.set_track_volume(&track_id, volume))
     }
 
+    /// Set a track's muted flag (independent of visibility).
+    pub fn set_track_muted(&self, track_id: String, muted: bool) -> Result<(), String> {
+        self.with_engine_recovery(|engine| engine.set_track_muted(&track_id, muted))
+    }
+
+    /// Set a track's locked flag.
+    pub fn set_track_locked(&self, track_id: String, locked: bool) -> Result<(), String> {
+        self.with_engine_recovery(|engine| engine.set_track_locked(&track_id, locked))
+    }
+
     /// Toggle track visibility (mute/unmute for audio).
     pub fn toggle_track_visibility(&self, track_id: String) -> Result<(), String> {
         self.with_engine_recovery(|engine| engine.toggle_track_visibility(&track_id))

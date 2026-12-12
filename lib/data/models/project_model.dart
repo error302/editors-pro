@@ -108,6 +108,7 @@ class TrackModel {
     this.clips = const [],
     this.locked = false,
     this.visible = true,
+    this.muted = false,
     this.volume = 1.0,
     this.orderIndex = 0,
     this.isOverlay = false,
@@ -119,6 +120,9 @@ class TrackModel {
   final bool locked;
 
   final bool visible;
+
+  /// Mixer mute, independent of [visible] (eye toggle stays separate).
+  final bool muted;
   final double volume;
   final int orderIndex;
   final bool isOverlay;
@@ -130,6 +134,7 @@ class TrackModel {
     List<ClipModel>? clips,
     bool? locked,
     bool? visible,
+    bool? muted,
     double? volume,
     int? orderIndex,
   }) {
@@ -140,6 +145,7 @@ class TrackModel {
       clips: clips ?? this.clips,
       locked: locked ?? this.locked,
       visible: visible ?? this.visible,
+      muted: muted ?? this.muted,
       volume: volume ?? this.volume,
       orderIndex: orderIndex ?? this.orderIndex,
       isOverlay: isOverlay,

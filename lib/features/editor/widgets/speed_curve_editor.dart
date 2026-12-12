@@ -386,7 +386,16 @@ class _SpeedCurveEditorState extends ConsumerState<SpeedCurveEditor> {
                       }).toList(),
                       onChanged: (value) {
                         if (value != null) {
-                          setState(() => _selectedEasing = value);
+                          // Rewrite every segment's easing so the change
+                          // visibly affects the existing curve, not only
+                          // segments created afterwards.
+                          setState(() {
+                            _selectedEasing = value;
+                            for (var i = 0; i < _segments.length; i++) {
+                              _segments[i] =
+                                  _segments[i].copyWith(easingName: value);
+                            }
+                          });
                           unawaited(_applyCurve());
                         }
                       },

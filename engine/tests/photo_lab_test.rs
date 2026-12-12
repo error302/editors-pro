@@ -1,5 +1,6 @@
 use editors_pro_engine::photo_lab::{
-    self, PhotoCloneSpot, PhotoCrop, PhotoFormat, PhotoMask, PhotoMaskShape, PhotoRecipe,
+    self, PhotoCloneSpot, PhotoCrop, PhotoCurves, PhotoFormat, PhotoHsl, PhotoMask,
+    PhotoMaskShape, PhotoRecipe,
 };
 use image::{GenericImageView, Rgba, RgbaImage};
 
@@ -20,6 +21,8 @@ fn recipe() -> PhotoRecipe {
         warmth: 0.0,
         masks: vec![],
         clone_spots: vec![],
+        curves: PhotoCurves::default(),
+        hsl: PhotoHsl::default(),
     }
 }
 
@@ -312,4 +315,98 @@ fn fails_closed_on_invalid_recipe_or_existing_output() {
     )
     .is_err());
     assert!(!missing.exists());
+}
+
+#[test]
+fn curves_and_hsl_mixer_match_between_preview_and_export() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("source.png");
+    // Left half neutral grey (curve target), right half pure blue (HSL target).
+    RgbaImage::from_fn(64, 32, |x, _| {
+        if x < 32 {
+            Rgba([128, 128, 128, 255])
+        } else {
+            Rgba([0, 0, 255, 255])
+        }
+    })
+    .save(&source)
+    .unwrap();
+    let source = source.to_str().unwrap();
+    let recipe = PhotoRecipe {
+        curves: PhotoCurves {
+            // Pull midtones down hard: 0.5 input -> 0.25 output.
+            master: vec![[0.0, 0.0], [0.5, 0.25], [1.0, 1.0]],
+            ..Default::default()
+        },
+        hsl: PhotoHsl {
+            // Blue band (index 5, centre 240 deg) shifted +60 deg -> magenta.
+            hue: [0.0, 0.0, 0.0, 0.0, 0.0, 60.0, 0.0, 0.0],
+            ..Default::default()
+        },
+        ..recipe()
+    };
+    for (name, size, grey_x, blue_x) in [
+        ("edited.png", None, 16, 48),
+        ("preview.png", Some(32), 8, 24),
+    ] {
+        let output = dir.path().join(name);
+        let rendered = photo_lab::render(
+            source,
+            output.to_str().unwrap(),
+            recipe.clone(),
+            PhotoFormat::Png,
+            size,
+        )
+        .unwrap();
+        let image = image::open(&output).unwrap().into_rgba8();
+        assert_eq!(image.dimensions(), (rendered.width, rendered.height));
+        let grey = image.get_pixel(grey_x, rendered.height / 2).0;
+        assert!(
+            grey[0] > 40 && grey[0] < 100,
+            "master curve must darken mid grey, got {grey:?}"
+        );
+        let blue = image.get_pixel(blue_x, rendered.height / 2).0;
+        assert!(
+            blue[0] > 80 && blue[1] < 80 && blue[2] > 150,
+            "blue hue shift must move blue toward magenta, got {blue:?}"
+        );
+    }
+
+    // Invalid curves/HSL are rejected without creating output.
+    for invalid in [
+        PhotoRecipe {
+            curves: PhotoCurves {
+                // x not strictly increasing.
+                master: vec![[0.0, 0.0], [0.7, 0.5], [0.4, 0.8], [1.0, 1.0]],
+                ..Default::default()
+            },
+            ..recipe.clone()
+        },
+        PhotoRecipe {
+            curves: PhotoCurves {
+                // Missing x=1 endpoint.
+                red: vec![[0.0, 0.0], [0.5, 0.9]],
+                ..Default::default()
+            },
+            ..recipe.clone()
+        },
+        PhotoRecipe {
+            hsl: PhotoHsl {
+                saturation: [0.0, 0.0, 0.0, 0.0, 0.0, 1.5, 0.0, 0.0],
+                ..Default::default()
+            },
+            ..recipe.clone()
+        },
+    ] {
+        let output = dir.path().join("invalid.png");
+        assert!(photo_lab::render(
+            source,
+            output.to_str().unwrap(),
+            invalid,
+            PhotoFormat::Png,
+            None,
+        )
+        .is_err());
+        assert!(!output.exists());
+    }
 }

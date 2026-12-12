@@ -26,6 +26,7 @@ import '../../templates/presentation/template_browser.dart';
 import '../providers/project_provider.dart';
 import '../../settings/providers/settings_provider.dart';
 import 'project_preview_dialog.dart';
+import 'snapshot_browser_dialog.dart';
 
 /// Home screen showing project list, templates, and create button.
 class ProjectHomeScreen extends ConsumerStatefulWidget {
@@ -1025,6 +1026,11 @@ class _ProjectHomeScreenState extends ConsumerState<ProjectHomeScreen> {
           icon: Icons.ios_share_rounded,
         ),
         StudioAction(
+          value: 'history',
+          label: 'Version history',
+          icon: Icons.history_rounded,
+        ),
+        StudioAction(
           value: 'delete',
           label: 'Delete project',
           icon: Icons.delete_outline_rounded,
@@ -1048,6 +1054,32 @@ class _ProjectHomeScreenState extends ConsumerState<ProjectHomeScreen> {
         if (!context.mounted) return;
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(content: Text('Duplicate failed: $error')),
+        );
+      }
+    } else if (choice == 'history') {
+      // Snapshots belong to the currently open project; open this one
+      // in the engine (without navigating away) then show history.
+      try {
+        final opened =
+            await ref.read(projectProvider.notifier).openProject(project);
+        if (!context.mounted) return;
+        if (!opened) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(
+              content: Text(ref.read(projectProvider).error ??
+                  'Could not open project for version history.'),
+            ),
+          );
+          return;
+        }
+        await showDialog<bool>(
+          context: context,
+          builder: (_) => const SnapshotBrowserDialog(),
+        );
+      } catch (error) {
+        if (!context.mounted) return;
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Could not open version history: $error')),
         );
       }
     } else if (choice == 'share') {

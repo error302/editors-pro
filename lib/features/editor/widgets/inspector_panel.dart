@@ -7,6 +7,7 @@ import '../../../core/extensions/context_extensions.dart';
 import '../../../core/services/engine_service.dart';
 import '../../../core/theme/app_theme.dart';
 import '../../../data/models/project_model.dart';
+import '../../../src/rust/api/bridge_api.dart' show KeyframeInfo;
 import '../../projects/providers/project_provider.dart';
 import '../providers/editor_provider.dart';
 import 'chroma_key_controls.dart';
@@ -152,6 +153,8 @@ class InspectorPanel extends ConsumerWidget {
           const _SectionHeader(title: 'Opacity'),
           const SizedBox(height: 8),
           _OpacityControl(
+            key: ValueKey(clip.id),
+            clipId: clip.id,
             opacity: clip.opacity,
             onChanged: (value) {
               ref.read(editorProvider.notifier).addKeyframe(
@@ -200,7 +203,7 @@ class InspectorPanel extends ConsumerWidget {
             const SizedBox(height: 8),
             _VolumeControl(
               volume: track.volume,
-              isMuted: !track.visible,
+              isMuted: track.muted,
               onVolumeChanged: (value) {
                 ref
                     .read(editorProvider.notifier)
@@ -209,7 +212,7 @@ class InspectorPanel extends ConsumerWidget {
               onMuteToggled: () {
                 ref
                     .read(editorProvider.notifier)
-                    .toggleTrackVisibility(track.id);
+                    .setTrackMuted(track.id, !track.muted);
               },
             ),
             const SizedBox(height: 16),
@@ -236,7 +239,7 @@ class InspectorPanel extends ConsumerWidget {
             iconColor: Colors.teal,
           ),
           const SizedBox(height: 8),
-          _CropTransformSection(clipId: clip.id),
+          _CropTransformSection(key: ValueKey(clip.id), clipId: clip.id),
           const SizedBox(height: 16),
 
           // Chroma Key section (show when a ChromaKey effect is applied to the clip)
@@ -348,12 +351,14 @@ class InspectorPanel extends ConsumerWidget {
           const SizedBox(height: 8),
           _VolumeControl(
             volume: track.volume,
-            isMuted: !track.visible,
+            isMuted: track.muted,
             onVolumeChanged: (value) {
               ref.read(editorProvider.notifier).setTrackVolume(track.id, value);
             },
             onMuteToggled: () {
-              ref.read(editorProvider.notifier).toggleTrackVisibility(track.id);
+              ref
+                  .read(editorProvider.notifier)
+                  .setTrackMuted(track.id, !track.muted);
             },
           ),
           const SizedBox(height: 16),
@@ -652,10 +657,80 @@ class _SettingsRow extends StatelessWidget {
   }
 }
 
-class _OpacityControl extends StatelessWidget {
-  const _OpacityControl({required this.opacity, required this.onChanged});
+/// Linear interpolation of keyframed values at [timeMs] for display
+/// hydration (rendering uses eased interpolation; this is only for
+/// seeding controls with the clip's current values).
+double _interpolateKeyframesAt(
+    List<KeyframeInfo> points, int timeMs, double fallback) {
+  if (points.isEmpty) return fallback;
+  final sorted = [...points]..sort((a, b) => a.timeMs.compareTo(b.timeMs));
+  if (timeMs <= sorted.first.timeMs) return sorted.first.value;
+  if (timeMs >= sorted.last.timeMs) return sorted.last.value;
+  for (var i = 0; i < sorted.length - 1; i++) {
+    final a = sorted[i];
+    final b = sorted[i + 1];
+    if (timeMs >= a.timeMs && timeMs <= b.timeMs) {
+      final span = b.timeMs - a.timeMs;
+      if (span <= 0) return b.value;
+      final t = (timeMs - a.timeMs) / span;
+      return a.value + (b.value - a.value) * t;
+    }
+  }
+  return fallback;
+}
+
+/// Opacity slider with drag state: the thumb follows the finger while
+/// dragging and the value commits once on release (one keyframe at the
+/// playhead via the parent callback) instead of firing an FFI keyframe
+/// write per tick and snapping back to the clip's base opacity — the
+/// render interpolates keyframes, so the base value alone never moved.
+class _OpacityControl extends ConsumerStatefulWidget {
+  const _OpacityControl({
+    required this.clipId,
+    required this.opacity,
+    required this.onChanged,
+    super.key,
+  });
+  final String clipId;
   final double opacity;
   final ValueChanged<double> onChanged;
+
+  @override
+  ConsumerState<_OpacityControl> createState() => _OpacityControlState();
+}
+
+class _OpacityControlState extends ConsumerState<_OpacityControl> {
+  late double _value;
+  bool _dragging = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _value = widget.opacity;
+    unawaited(_hydrate());
+  }
+
+  Future<void> _hydrate() async {
+    if (!EngineService.instance.isInitialized) return;
+    try {
+      final points = await EngineService.instance.api.getKeyframes(
+          clipId: widget.clipId, property: 'opacity');
+      if (!mounted || _dragging || points.isEmpty) return;
+      final at = ref.read(editorProvider).currentTimeMs;
+      setState(() => _value =
+          _interpolateKeyframesAt(points, at, widget.opacity).clamp(0, 1).toDouble());
+    } catch (_) {
+      // Keep the base opacity when keyframes can't be read.
+    }
+  }
+
+  @override
+  void didUpdateWidget(_OpacityControl oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!_dragging && widget.opacity != oldWidget.opacity) {
+      _value = widget.opacity;
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -665,16 +740,23 @@ class _OpacityControl extends StatelessWidget {
           mainAxisAlignment: MainAxisAlignment.spaceBetween,
           children: [
             Text(
-              '${(opacity * 100).round()}%',
+              '${(_value * 100).round()}%',
               style: context.textTheme.titleSmall,
             ),
           ],
         ),
         Slider(
-          value: opacity,
+          value: _value.clamp(0, 1).toDouble(),
           min: 0.0,
           max: 1.0,
-          onChanged: onChanged,
+          onChanged: (value) {
+            _dragging = true;
+            setState(() => _value = value);
+          },
+          onChangeEnd: (value) {
+            _dragging = false;
+            widget.onChanged(value);
+          },
         ),
       ],
     );
@@ -1176,6 +1258,14 @@ class _AppliedEffectCard extends StatelessWidget {
                     return ChromaKeyControls(
                       effectId: effectId,
                       clipId: clipId,
+                      initialParameters: {
+                        for (final param in parameters)
+                          if (param is Map &&
+                              param['name'] is String &&
+                              param['value'] is num)
+                            param['name'] as String:
+                                (param['value'] as num).toDouble(),
+                      },
                     );
                   },
                 ),
@@ -2115,7 +2205,7 @@ class _KeyframePropertyConfig {
 /// Each operation applies a keyframe at the current playhead time so
 /// the transform can be animated over time.
 class _CropTransformSection extends ConsumerStatefulWidget {
-  const _CropTransformSection({required this.clipId});
+  const _CropTransformSection({required this.clipId, super.key});
   final String clipId;
 
   @override
@@ -2130,6 +2220,37 @@ class _CropTransformSectionState extends ConsumerState<_CropTransformSection> {
   /// Flip state: -1.0 = flipped, 1.0 = normal.
   double _scaleX = 1.0;
   double _scaleY = 1.0;
+
+  @override
+  void initState() {
+    super.initState();
+    unawaited(_hydrate());
+  }
+
+  /// Seed the cumulative values from this clip's saved keyframes at the
+  /// playhead, so Rotate/Flip write correct absolute values for this
+  /// clip instead of starting from another clip's leftovers.
+  Future<void> _hydrate() async {
+    if (!EngineService.instance.isInitialized) return;
+    try {
+      final api = EngineService.instance.api;
+      final at = ref.read(editorProvider).currentTimeMs;
+      final rotation = await api.getKeyframes(
+          clipId: widget.clipId, property: 'rotation');
+      final scaleX = await api.getKeyframes(
+          clipId: widget.clipId, property: 'scale_x');
+      final scaleY = await api.getKeyframes(
+          clipId: widget.clipId, property: 'scale_y');
+      if (!mounted) return;
+      setState(() {
+        _rotation = _interpolateKeyframesAt(rotation, at, _rotation);
+        _scaleX = _interpolateKeyframesAt(scaleX, at, _scaleX);
+        _scaleY = _interpolateKeyframesAt(scaleY, at, _scaleY);
+      });
+    } catch (_) {
+      // Keep neutral defaults when keyframes can't be read.
+    }
+  }
 
   @override
   Widget build(BuildContext context) {

@@ -74,6 +74,7 @@ class _CloudScreenState extends ConsumerState<CloudScreen> {
           if (syncState.isAuthenticated) ...[
             _SyncActionsCard(
               isSyncing: syncState.isSyncing,
+              hasSynced: syncState.hasSynced,
               pendingConflicts: syncState.pendingConflicts,
               onSyncAll: () => _handleSyncAll(syncNotifier),
             ),
@@ -97,8 +98,6 @@ class _CloudScreenState extends ConsumerState<CloudScreen> {
             isSyncing: syncState.isSyncing,
             onSyncProject: (projectId) =>
                 _handleSyncProject(syncNotifier, projectId),
-            onResolveConflict: (projectId) =>
-                _showConflictDialog(context, syncNotifier, projectId),
           ),
 
           const SizedBox(height: 24),
@@ -187,45 +186,10 @@ class _CloudScreenState extends ConsumerState<CloudScreen> {
     );
   }
 
-  void _showConflictDialog(
-    BuildContext context,
-    CloudSyncNotifier notifier,
-    String projectId,
-  ) {
-    showDialog(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('Resolve Conflict'),
-        content: const Text(
-          'This project has been modified both locally and in the cloud. '
-          'Choose how to resolve the conflict:',
-        ),
-        actions: [
-          TextButton(
-            onPressed: () {
-              Navigator.pop(ctx);
-              notifier.resolveConflict(projectId, 'KeepLocal');
-            },
-            child: const Text('Keep Local'),
-          ),
-          TextButton(
-            onPressed: () {
-              Navigator.pop(ctx);
-              notifier.resolveConflict(projectId, 'KeepCloud');
-            },
-            child: const Text('Keep Cloud'),
-          ),
-          ElevatedButton(
-            onPressed: () {
-              Navigator.pop(ctx);
-              notifier.resolveConflict(projectId, 'KeepBoth');
-            },
-            child: const Text('Keep Both'),
-          ),
-        ],
-      ),
-    );
-  }
+  // Conflict resolution is intentionally not offered here: the engine
+  // has no implemented conflict strategy yet (`resolveSyncConflict`
+  // errors), and `pendingConflicts` is never populated, so a dialog
+  // would be unreachable dead UI. Re-add it with the engine feature.
 }
 
 // ─── Reusable Widgets ──────────────────────────────────────────────
@@ -366,10 +330,12 @@ class _ProviderStatusCard extends StatelessWidget {
 class _SyncActionsCard extends StatelessWidget {
   const _SyncActionsCard({
     required this.isSyncing,
+    required this.hasSynced,
     required this.pendingConflicts,
     required this.onSyncAll,
   });
   final bool isSyncing;
+  final bool hasSynced;
   final int pendingConflicts;
   final VoidCallback onSyncAll;
 
@@ -397,7 +363,11 @@ class _SyncActionsCard extends StatelessWidget {
                 const SizedBox(width: 12),
                 Expanded(
                   child: Text(
-                    isSyncing ? 'Syncing…' : 'All projects synced',
+                    isSyncing
+                        ? 'Syncing…'
+                        : hasSynced
+                            ? 'All projects synced'
+                            : 'Not synced yet',
                     style: context.textTheme.bodyMedium,
                   ),
                 ),
@@ -489,12 +459,10 @@ class _CloudProjectsList extends StatelessWidget {
     required this.projects,
     required this.isSyncing,
     required this.onSyncProject,
-    required this.onResolveConflict,
   });
   final List<CloudProjectEntry> projects;
   final bool isSyncing;
   final ValueChanged<String> onSyncProject;
-  final ValueChanged<String> onResolveConflict;
 
   @override
   Widget build(BuildContext context) {

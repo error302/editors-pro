@@ -28,6 +28,7 @@ class CloudSyncState {
     this.providerName = 'None',
     this.isSyncing = false,
     this.pendingConflicts = 0,
+    this.hasSynced = false,
     this.lastError,
     this.cloudProjects = const [],
   });
@@ -47,6 +48,10 @@ class CloudSyncState {
   /// Number of conflicts requiring resolution.
   final int pendingConflicts;
 
+  /// Whether any sync has succeeded this session. The status card must
+  /// not claim "All projects synced" before the first successful sync.
+  final bool hasSynced;
+
   /// Error message from the last failed operation, if any.
   final String? lastError;
 
@@ -59,6 +64,7 @@ class CloudSyncState {
     String? providerName,
     bool? isSyncing,
     int? pendingConflicts,
+    bool? hasSynced,
     String? lastError,
     bool clearError = false,
     bool clearAccount = false,
@@ -70,6 +76,7 @@ class CloudSyncState {
       providerName: providerName ?? this.providerName,
       isSyncing: isSyncing ?? this.isSyncing,
       pendingConflicts: pendingConflicts ?? this.pendingConflicts,
+      hasSynced: hasSynced ?? this.hasSynced,
       lastError: clearError ? null : (lastError ?? this.lastError),
       cloudProjects: cloudProjects ?? this.cloudProjects,
     );
@@ -249,6 +256,17 @@ class CloudSyncNotifier extends StateNotifier<CloudSyncState> {
           );
           return false;
         }
+        // The Drive path saves the *open* engine project; uploading it
+        // under a different project's identity would corrupt both.
+        // Refuse unless the requested project is the open one.
+        if (projectInfo.id != projectId) {
+          state = state.copyWith(
+            isSyncing: false,
+            lastError:
+                'Open this project in the editor before syncing it to Drive.',
+          );
+          return false;
+        }
 
         // Save the project to a temp file, then upload it.
         // The saveProject call writes the .epp file to the engine's
@@ -274,6 +292,7 @@ class CloudSyncNotifier extends StateNotifier<CloudSyncState> {
 
         state = state.copyWith(
           isSyncing: false,
+          hasSynced: true,
           lastError: null,
         );
 
@@ -289,6 +308,7 @@ class CloudSyncNotifier extends StateNotifier<CloudSyncState> {
 
         state = state.copyWith(
           isSyncing: false,
+          hasSynced: result.success ? true : state.hasSynced,
           lastError: result.success ? null : result.message,
         );
 
@@ -397,7 +417,9 @@ class CloudSyncNotifier extends StateNotifier<CloudSyncState> {
         name: 'CloudSyncNotifier',
         error: e,
       );
-      // Keep the existing project list on error
+      // Keep the existing project list, but surface the failure instead
+      // of silently showing stale/empty data as if it were current.
+      state = state.copyWith(lastError: 'Could not load cloud projects: $e');
     }
   }
 

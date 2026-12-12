@@ -78,6 +78,7 @@ class _PreviewViewportState extends ConsumerState<PreviewViewport> {
   bool _fetchingFrame = false;
   int? _queuedFrameTime;
   int _frameGeneration = 0;
+  String? _lastFrameError;
 
   /// Timer for continuous frame fetching during playback.
   Timer? _playbackDecodeTimer;
@@ -102,7 +103,12 @@ class _PreviewViewportState extends ConsumerState<PreviewViewport> {
       _invalidateFrames();
     });
     ref.listenManual(currentProjectProvider, (previous, next) {
-      if (previous?.id != next?.id) setState(() => _currentFrameBytes = null);
+      if (previous?.id != next?.id) {
+        setState(() {
+          _currentFrameBytes = null;
+          _lastFrameError = null;
+        });
+      }
       _invalidateFrames();
     });
 
@@ -170,11 +176,16 @@ class _PreviewViewportState extends ConsumerState<PreviewViewport> {
       final fps = ref.read(currentProjectProvider)?.fps ?? 0;
       final effectiveFps = fps > 60 ? 60.0 : fps;
       final frameInterval = effectiveFps > 0 ? 1000 / effectiveFps : 0;
-      final frameIndex = frameInterval > 0
-          ? (state.currentTimeMs / frameInterval).floor()
-          : -1;
-      if (frameIndex == _lastDecodedFrameIndex) return;
-      _lastDecodedFrameIndex = frameIndex;
+      // Without a known frame rate there is no bucket to dedup on: the old
+      // frameIndex == -1 check meant exactly one frame was ever requested
+      // during playback, stranding the preview if that frame was discarded
+      // (far seek) or failed. Request every tick and let _fetchingFrame
+      // suppression throttle instead.
+      if (frameInterval > 0) {
+        final frameIndex = (state.currentTimeMs / frameInterval).floor();
+        if (frameIndex == _lastDecodedFrameIndex) return;
+        _lastDecodedFrameIndex = frameIndex;
+      }
       _requestFrame(state.currentTimeMs);
     });
   }
@@ -185,7 +196,7 @@ class _PreviewViewportState extends ConsumerState<PreviewViewport> {
     _playbackDecodeTimer = null;
   }
 
-  Future<void> _requestFrame(int timeMs) async {
+  Future<void> _requestFrame(int timeMs, {bool isRetry = false}) async {
     if (widget.frameLoader == null && !EngineService.instance.isInitialized)
       return;
     if (_fetchingFrame) {
@@ -212,12 +223,14 @@ class _PreviewViewportState extends ConsumerState<PreviewViewport> {
       if (mounted) {
         setState(() {
           _currentFrameBytes = cached;
+          _lastFrameError = null;
         });
       }
       return;
     }
 
     _fetchingFrame = true;
+    var failed = false;
     try {
       final apiTime = BigInt.from(timeMs);
       final bytes = await (widget.frameLoader?.call(timeMs) ??
@@ -235,21 +248,32 @@ class _PreviewViewportState extends ConsumerState<PreviewViewport> {
       }
 
       // Only apply if the user hasn't moved on to a very different position.
+      // Paused, require the exact playhead: a preview-width (720) JPEG
+      // issued just before pause must not be discarded for its width —
+      // showing it beats the placeholder, and the pause-triggered request
+      // (queued behind this one) replaces it with the full-size frame.
+      // The cache key still records the issue width, so the full-size
+      // slot is never poisoned by a preview-width entry.
       final currentTimeMs = ref.read(editorProvider).currentTimeMs;
       if (bytes.isNotEmpty &&
           (ref.read(editorProvider).isPlaying
               ? (currentTimeMs - timeMs).abs() < 500
-              : currentTimeMs == timeMs && previewWidth == 0)) {
+              : currentTimeMs == timeMs)) {
         _frameCache.put(cacheKey, bytes);
         setState(() {
           _currentFrameBytes = bytes;
+          _lastFrameError = null;
         });
       }
     } catch (e) {
+      failed = true;
       developer.log(
         'getFrame failed at ${timeMs}ms: $e',
         name: 'PreviewViewport',
       );
+      if (mounted) {
+        setState(() => _lastFrameError = '$e');
+      }
       // Leave the previous frame (or placeholder) in place.
     } finally {
       _fetchingFrame = false;
@@ -259,7 +283,23 @@ class _PreviewViewportState extends ConsumerState<PreviewViewport> {
       if (mounted && _currentFrameBytes == null) setState(() {});
       final queued = _queuedFrameTime;
       _queuedFrameTime = null;
-      if (mounted && queued != null) unawaited(_requestFrame(queued));
+      if (mounted && queued != null) {
+        unawaited(_requestFrame(queued));
+      } else if (mounted && failed && !isRetry) {
+        // A thrown decode (e.g. decoder not ready yet on the first
+        // request after a seek) with nothing queued would leave the
+        // placeholder stuck until the next seek, so retry the current
+        // position once. Empty results are legitimate placeholders
+        // (gaps) and intentionally not retried — the next seek,
+        // revision change, or play re-requests them. Retry the CURRENT
+        // position rather than requiring now == timeMs: if the playhead
+        // advanced a few ms during the failed decode (playback) the
+        // exact-equality guard silently stranded the placeholder, and
+        // a real seek/revision change would have queued a request
+        // (handled above) instead of reaching this branch.
+        final now = ref.read(editorProvider).currentTimeMs;
+        unawaited(_requestFrame(now, isRetry: true));
+      }
     }
   }
 
@@ -724,6 +764,15 @@ class _PreviewViewportState extends ConsumerState<PreviewViewport> {
                   color: AppTheme.textSecondary,
                 ),
               ),
+              if (_lastFrameError != null) ...[
+                const SizedBox(height: 8),
+                Text(
+                  'Frame unavailable',
+                  style: context.textTheme.bodySmall?.copyWith(
+                    color: AppTheme.textSecondary,
+                  ),
+                ),
+              ],
             ],
           ),
         ),

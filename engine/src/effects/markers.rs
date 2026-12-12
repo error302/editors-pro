@@ -44,6 +44,10 @@ pub enum MarkerType {
     Error,
     MusicBeat,
     Custom,
+    /// Sync reference point for audio/video alignment.
+    Sync,
+    /// Edit decision point.
+    Edit,
 }
 
 /// A timeline marker.

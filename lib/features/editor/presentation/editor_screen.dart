@@ -134,6 +134,10 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
   /// Phase F.6: cached Future for mixer tracks. Avoids re-fetching on every
   /// widget rebuild. Set to null to invalidate (e.g., when tracks change).
   Future<List<MixerTrack>>? _mixerTracksFuture;
+  String? _mixerProjectId;
+  List<MixerTrack> _mixerSnapshot = const [];
+  final Map<String, MixerTrack> _mixerOverrides = {};
+  Timer? _mixerReloadTimer;
 
   /// Phase F.6: cached Future for markers. Invalidated on add/delete.
   Future<List<Marker>>? _markersFuture;
@@ -236,6 +240,7 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
   @override
   void dispose() {
     _autoSaveTimer?.cancel();
+    _mixerReloadTimer?.cancel();
     _thumbnailJobs.clear();
     WidgetsBinding.instance.removeObserver(this);
     super.dispose();
@@ -1035,70 +1040,80 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
   ///
   /// Phase F.3: pulls the real audio track list from the engine via
   /// `getTimelineState()`. The Future is cached in _mixerTracksFuture to
-  /// avoid re-fetching on every widget rebuild. Call _invalidateMixerCache()
-  /// when tracks are added/removed to force a refresh.
+  /// avoid re-fetching on every widget rebuild; [_invalidateMixerCache]
+  /// clears it (debounced) after a successful change so reopening or
+  /// reconciling shows engine truth. Optimistic per-track overrides
+  /// keep faders/buttons responsive during a drag instead of snapping
+  /// back to the cached snapshot; failures revert the override and
+  /// surface a snackbar.
   Widget _buildMixerPanel(BuildContext context, EditorState state) {
+    if (_mixerProjectId != widget.projectId) {
+      _mixerProjectId = widget.projectId;
+      _mixerTracksFuture = null;
+      _mixerOverrides.clear();
+    }
     _mixerTracksFuture ??= _loadMixerTracks();
     return FutureBuilder<List<MixerTrack>>(
       future: _mixerTracksFuture,
       builder: (context, snapshot) {
-        final tracks = snapshot.data ?? const <MixerTrack>[];
-        if (snapshot.connectionState == ConnectionState.waiting) {
-          return const Center(child: CircularProgressIndicator());
+        if (snapshot.data != null) {
+          _mixerSnapshot = snapshot.data!;
         }
-        if (snapshot.hasError) {
-          developer.log(
-            'Mixer track load failed: ${snapshot.error}',
-            name: 'MixerPanel',
+        final tracks = [
+          for (final track in _mixerSnapshot)
+            _mixerOverrides[track.id] ?? track,
+        ];
+        if (snapshot.data == null && snapshot.hasError) {
+          return Center(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                const Text('Could not load mixer tracks.'),
+                const SizedBox(height: 8),
+                TextButton(
+                  onPressed: () => _invalidateMixerCache(immediate: true),
+                  child: const Text('Retry'),
+                ),
+              ],
+            ),
           );
+        }
+        if (snapshot.data == null) {
+          return const Center(child: CircularProgressIndicator());
         }
         return AudioMixerPanel(
           tracks: tracks,
           master: MixerMaster(volume: state.masterVolume),
-          onVolumeChanged: (trackId, volume) {
-            if (!EngineService.instance.isInitialized) return;
-            unawaited(
-              EngineService.instance.api
-                  .setTrackVolume(
-                trackId: trackId,
-                volume: volume,
-              )
-                  .catchError((e) {
-                developer.log('setTrackVolume failed: $e', name: 'MixerPanel');
-              }),
-            );
-          },
-          onPanChanged: (trackId, pan) {
-            if (!EngineService.instance.isInitialized) return;
-            unawaited(
-              setTrackPan(trackId: trackId, pan: pan).catchError((e) {
-                developer.log('setTrackPan failed: $e', name: 'MixerPanel');
-              }),
-            );
-          },
-          onMuteToggled: (trackId, muted) {
-            if (!EngineService.instance.isInitialized) return;
-            unawaited(
-              EngineService.instance.api
-                  .toggleTrackVisibility(
-                trackId: trackId,
-              )
-                  .catchError((e) {
-                developer.log(
-                  'toggleTrackVisibility failed: $e',
-                  name: 'MixerPanel',
-                );
-              }),
-            );
-          },
-          onSoloToggled: (trackId, solo) {
-            if (!EngineService.instance.isInitialized) return;
-            unawaited(
-              setTrackSolo(trackId: trackId, solo: solo).catchError((e) {
-                developer.log('setTrackSolo failed: $e', name: 'MixerPanel');
-              }),
-            );
-          },
+          onVolumeChanged: (trackId, volume) => _mixerChange(
+            context,
+            trackId,
+            (track) => track.copyWith(volume: volume),
+            () => EngineService.instance.api
+                .setTrackVolume(trackId: trackId, volume: volume),
+            'volume',
+          ),
+          onPanChanged: (trackId, pan) => _mixerChange(
+            context,
+            trackId,
+            (track) => track.copyWith(pan: pan),
+            () => setTrackPan(trackId: trackId, pan: pan),
+            'pan',
+          ),
+          onMuteToggled: (trackId, muted) => _mixerChange(
+            context,
+            trackId,
+            (track) => track.copyWith(muted: muted),
+            () => EngineService.instance.api
+                .setTrackMuted(trackId: trackId, muted: muted),
+            'mute',
+          ),
+          onSoloToggled: (trackId, solo) => _mixerChange(
+            context,
+            trackId,
+            (track) => track.copyWith(solo: solo),
+            () => setTrackSolo(trackId: trackId, solo: solo),
+            'solo',
+          ),
           onMasterVolumeChanged: (volume) {
             ref.read(editorProvider.notifier).setMasterVolume(volume);
           },
@@ -1108,12 +1123,73 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
     );
   }
 
+  void _invalidateMixerCache({bool immediate = false}) {
+    _mixerReloadTimer?.cancel();
+    if (immediate) {
+      _mixerTracksFuture = null;
+      _mixerOverrides.clear();
+      if (mounted) setState(() {});
+      return;
+    }
+    // Debounce: reconciling refetch waits until fader drags pause.
+    _mixerReloadTimer = Timer(const Duration(milliseconds: 500), () {
+      _mixerTracksFuture = null;
+      if (mounted) setState(() {});
+    });
+  }
+
+  void _mixerChange(
+    BuildContext context,
+    String trackId,
+    MixerTrack Function(MixerTrack) update,
+    Future<void> Function() apply,
+    String label,
+  ) {
+    MixerTrack? current;
+    for (final track in _mixerSnapshot) {
+      if (track.id == trackId) {
+        current = _mixerOverrides[trackId] ?? track;
+        break;
+      }
+    }
+    if (current == null) return;
+    if (!EngineService.instance.isInitialized) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Audio engine unavailable — $label not applied.')),
+      );
+      return;
+    }
+    final previous = _mixerOverrides[trackId];
+    setState(() => _mixerOverrides[trackId] = update(current!));
+    unawaited(
+      apply().then((_) {
+        // Keep the override until the reconciling refetch lands.
+        _invalidateMixerCache();
+      }).catchError((Object e) {
+        developer.log('Mixer $label failed: $e', name: 'MixerPanel');
+        if (!mounted) return;
+        setState(() {
+          if (previous == null) {
+            _mixerOverrides.remove(trackId);
+          } else {
+            _mixerOverrides[trackId] = previous;
+          }
+        });
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Could not apply mixer $label: $e')),
+        );
+      }),
+    );
+  }
+
   /// Phase F.3 + F.4: fetch the timeline state from the engine and convert
   /// the audio tracks into MixerTrack objects. Also fetches per-track pan
   /// and solo via the new setTrackPan/setTrackSolo FFIs.
   Future<List<MixerTrack>> _loadMixerTracks() async {
     if (!EngineService.instance.isInitialized) return const [];
-    try {
+    // Errors propagate to the FutureBuilder, which shows a Retry state
+    // instead of a bogus "No audio tracks yet".
+    {
       final timeline = await EngineService.instance.api.getTimelineState();
       if (timeline == null) return const [];
       final audioTracks =
@@ -1137,14 +1213,11 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
           name: t.name,
           volume: t.volume,
           pan: pan,
-          muted: !t.visible,
+          muted: t.muted,
           solo: solo,
         );
       });
       return await Future.wait(futures);
-    } catch (e) {
-      developer.log('_loadMixerTracks failed: $e', name: 'MixerPanel');
-      return const [];
     }
   }
 
@@ -1274,9 +1347,8 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
         final markers = snapshot.data ?? const <Marker>[];
         return MarkersPanel(
           markers: markers,
-          onAddMarker: (type, color, note) async {
-            await _addMarker(state.currentTimeMs, type, color, note);
-          },
+          onAddMarker: (type, color, note) =>
+              _addMarker(state.currentTimeMs, type, color, note),
           onDeleteMarker: (markerId) async {
             await _deleteMarker(markerId);
           },
@@ -1304,13 +1376,18 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
   }
 
   /// Phase F.3: add a marker via the engine FFI and refresh the local list.
-  Future<void> _addMarker(
+  /// Returns false (and surfaces the failure) instead of silently
+  /// dropping the marker, so the panel keeps the typed note.
+  Future<bool> _addMarker(
     int timeMs,
     MarkerType type,
     MarkerColor color,
     String note,
   ) async {
-    if (!EngineService.instance.isInitialized) return;
+    if (!EngineService.instance.isInitialized) {
+      _showMarkerError('Audio engine unavailable — marker not added.');
+      return false;
+    }
     try {
       await markersAdd(
         name: note.isEmpty ? type.label : note,
@@ -1321,21 +1398,35 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
       );
       // Invalidate cache + rebuild so the FutureBuilder re-fetches.
       _markersFuture = null;
-      setState(() {});
+      if (mounted) setState(() {});
+      return true;
     } catch (e) {
       developer.log('_addMarker failed: $e', name: 'MarkersPanel');
+      _showMarkerError('Could not add marker: $e');
+      return false;
     }
+  }
+
+  void _showMarkerError(String message) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text(message)),
+    );
   }
 
   /// Phase F.3: remove a marker via the engine FFI and refresh the local list.
   Future<void> _deleteMarker(String markerId) async {
-    if (!EngineService.instance.isInitialized) return;
+    if (!EngineService.instance.isInitialized) {
+      _showMarkerError('Audio engine unavailable — marker not deleted.');
+      return;
+    }
     try {
       await markersRemove(id: markerId);
       _markersFuture = null;
-      setState(() {});
+      if (mounted) setState(() {});
     } catch (e) {
       developer.log('_deleteMarker failed: $e', name: 'MarkersPanel');
+      _showMarkerError('Could not delete marker: $e');
     }
   }
 
@@ -1401,13 +1492,13 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
       case MarkerType.note:
         return 'comment';
       case MarkerType.sync:
-        return 'standard';
+        return 'sync';
       case MarkerType.qc:
         return 'error';
       case MarkerType.edit:
-        return 'standard';
+        return 'edit';
       case MarkerType.audio:
-        return 'standard';
+        return 'musicbeat';
       case MarkerType.vfx:
         return 'custom';
     }
@@ -1429,6 +1520,10 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
         return MarkerType.audio;
       case 'custom':
         return MarkerType.vfx;
+      case 'sync':
+        return MarkerType.sync;
+      case 'edit':
+        return MarkerType.edit;
       case 'standard':
       default:
         return MarkerType.note;

@@ -8,6 +8,10 @@ use std::io::{BufWriter, Write};
 const MAX_PHOTO_PIXELS: u64 = 24_000_000;
 const MAX_PHOTO_MASKS: usize = 8;
 const MAX_CLONE_SPOTS: usize = 12;
+const MAX_CURVE_POINTS: usize = 8;
+/// Centre hue (degrees) of each HSL mixer band, in recipe order:
+/// red, orange, yellow, green, aqua, blue, purple, magenta.
+const HSL_BAND_CENTERS: [f32; 8] = [0.0, 30.0, 60.0, 120.0, 180.0, 240.0, 270.0, 300.0];
 
 #[derive(Debug, Clone, Copy, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -66,6 +70,190 @@ impl PhotoMask {
     }
 }
 
+/// Per-channel tone curves. Each channel is a list of `[x, y]` control
+/// points in `0..=1`; an empty channel is the identity. Non-empty
+/// channels must start at x=0, end at x=1 and increase strictly in x.
+/// The master curve applies to every channel first, then the
+/// red/green/blue curves apply to their own channel.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct PhotoCurves {
+    pub master: Vec<[f32; 2]>,
+    pub red: Vec<[f32; 2]>,
+    pub green: Vec<[f32; 2]>,
+    pub blue: Vec<[f32; 2]>,
+}
+
+fn curve_is_valid(points: &[[f32; 2]]) -> bool {
+    points.is_empty()
+        || ((2..=MAX_CURVE_POINTS).contains(&points.len())
+            && points.first().is_some_and(|point| point[0] == 0.0)
+            && points.last().is_some_and(|point| point[0] == 1.0)
+            && points
+                .iter()
+                .all(|point| (0.0..=1.0).contains(&point[0]) && (0.0..=1.0).contains(&point[1]))
+            && points.windows(2).all(|pair| pair[1][0] > pair[0][0]))
+}
+
+impl PhotoCurves {
+    fn is_valid(&self) -> bool {
+        curve_is_valid(&self.master)
+            && curve_is_valid(&self.red)
+            && curve_is_valid(&self.green)
+            && curve_is_valid(&self.blue)
+    }
+}
+
+/// HSL mixer with eight colour bands. `hue` is a shift in degrees
+/// (-180..=180); `saturation` (-1..=1) scales that band's saturation
+/// by `1 + value`; `luminance` (-1..=1) shifts lightness by `0.35 * value`.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct PhotoHsl {
+    pub hue: [f32; 8],
+    pub saturation: [f32; 8],
+    pub luminance: [f32; 8],
+}
+
+impl PhotoHsl {
+    fn is_valid(&self) -> bool {
+        self.hue.iter().all(|value| (-180.0..=180.0).contains(value))
+            && self
+                .saturation
+                .iter()
+                .all(|value| (-1.0..=1.0).contains(value))
+            && self
+                .luminance
+                .iter()
+                .all(|value| (-1.0..=1.0).contains(value))
+    }
+
+    fn is_neutral(&self) -> bool {
+        self.hue.iter().all(|value| *value == 0.0)
+            && self.saturation.iter().all(|value| *value == 0.0)
+            && self.luminance.iter().all(|value| *value == 0.0)
+    }
+}
+
+/// Evaluate a curve at `x` with Catmull-Rom interpolation through the
+/// control points. The Flutter editor draws the identical sampling.
+fn evaluate_curve(points: &[[f32; 2]], x: f32) -> f32 {
+    if points.is_empty() {
+        return x;
+    }
+    let x = x.clamp(0.0, 1.0);
+    let segment = points
+        .windows(2)
+        .position(|pair| x <= pair[1][0])
+        .unwrap_or(points.len() - 2);
+    let (p1, p2) = (points[segment], points[segment + 1]);
+    if p2[0] <= p1[0] {
+        return p1[1];
+    }
+    // Phantom points are mirrored copies of the end segments, so a
+    // two-point curve stays exactly linear instead of easing.
+    let p0 = if segment == 0 {
+        [2.0 * p1[0] - p2[0], 2.0 * p1[1] - p2[1]]
+    } else {
+        points[segment - 1]
+    };
+    let p3 = if segment + 2 >= points.len() {
+        [2.0 * p2[0] - p1[0], 2.0 * p2[1] - p1[1]]
+    } else {
+        points[segment + 2]
+    };
+    let t = (x - p1[0]) / (p2[0] - p1[0]);
+    let t2 = t * t;
+    let t3 = t2 * t;
+    (0.5
+        * (2.0 * p1[1] + (-p0[1] + p2[1]) * t
+            + (2.0 * p0[1] - 5.0 * p1[1] + 4.0 * p2[1] - p3[1]) * t2
+            + (-p0[1] + 3.0 * p1[1] - 3.0 * p2[1] + p3[1]) * t3))
+        .clamp(0.0, 1.0)
+}
+
+fn curve_lut(points: &[[f32; 2]]) -> [f32; 256] {
+    let mut lut = [0.0; 256];
+    for (index, entry) in lut.iter_mut().enumerate() {
+        *entry = evaluate_curve(points, index as f32 / 255.0);
+    }
+    lut
+}
+
+fn sample_lut(lut: &[f32; 256], value: f32) -> f32 {
+    let scaled = value.clamp(0.0, 1.0) * 255.0;
+    let lower = scaled.floor() as usize;
+    if lower >= 255 {
+        return lut[255];
+    }
+    let fraction = scaled - lower as f32;
+    lut[lower] + (lut[lower + 1] - lut[lower]) * fraction
+}
+
+fn rgb_to_hsl([r, g, b]: [f32; 3]) -> [f32; 3] {
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    let lightness = (max + min) / 2.0;
+    let delta = max - min;
+    if delta == 0.0 {
+        return [0.0, 0.0, lightness];
+    }
+    let saturation = if lightness > 0.5 {
+        delta / (2.0 - max - min)
+    } else {
+        delta / (max + min)
+    };
+    let hue = if max == r {
+        60.0 * (((g - b) / delta) % 6.0)
+    } else if max == g {
+        60.0 * ((b - r) / delta + 2.0)
+    } else {
+        60.0 * ((r - g) / delta + 4.0)
+    };
+    [hue.rem_euclid(360.0), saturation, lightness]
+}
+
+fn hsl_to_rgb([hue, saturation, lightness]: [f32; 3]) -> [f32; 3] {
+    let chroma = (1.0 - (2.0 * lightness - 1.0).abs()) * saturation;
+    let sector = (hue.rem_euclid(360.0) / 60.0) % 6.0;
+    let x = chroma * (1.0 - (sector % 2.0 - 1.0).abs());
+    let offset = lightness - chroma / 2.0;
+    let (r, g, b) = match sector as u8 {
+        0 => (chroma, x, 0.0),
+        1 => (x, chroma, 0.0),
+        2 => (0.0, chroma, x),
+        3 => (0.0, x, chroma),
+        4 => (x, 0.0, chroma),
+        _ => (chroma, 0.0, x),
+    };
+    [r + offset, g + offset, b + offset]
+}
+
+fn apply_hsl(rgb: [f32; 3], hsl: &PhotoHsl) -> [f32; 3] {
+    let [hue, saturation, lightness] = rgb_to_hsl(rgb);
+    let mut weight_sum = 0.0;
+    let mut hue_shift = 0.0;
+    let mut saturation_shift = 0.0;
+    let mut luminance_shift = 0.0;
+    for band in 0..8 {
+        let distance = (hue - HSL_BAND_CENTERS[band] + 540.0)
+            .rem_euclid(360.0)
+            - 180.0;
+        let weight = (1.0 - distance.abs() / 60.0).max(0.0);
+        weight_sum += weight;
+        hue_shift += weight * hsl.hue[band];
+        saturation_shift += weight * hsl.saturation[band];
+        luminance_shift += weight * hsl.luminance[band];
+    }
+    if weight_sum == 0.0 {
+        return rgb;
+    }
+    let hue = hue + hue_shift / weight_sum;
+    let saturation = (saturation * (1.0 + saturation_shift / weight_sum)).clamp(0.0, 1.0);
+    let lightness = (lightness + luminance_shift / weight_sum * 0.35).clamp(0.0, 1.0);
+    hsl_to_rgb([hue, saturation, lightness])
+}
+
 fn deserialize_masks<'de, D>(deserializer: D) -> Result<Vec<PhotoMask>, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -97,6 +285,10 @@ pub struct PhotoRecipe {
     pub masks: Vec<PhotoMask>,
     #[serde(default)]
     pub clone_spots: Vec<PhotoCloneSpot>,
+    #[serde(default)]
+    pub curves: PhotoCurves,
+    #[serde(default)]
+    pub hsl: PhotoHsl,
 }
 
 impl PhotoRecipe {
@@ -123,6 +315,8 @@ impl PhotoRecipe {
             || self.masks.iter().any(|mask| !mask.is_valid())
             || self.clone_spots.len() > MAX_CLONE_SPOTS
             || self.clone_spots.iter().any(|spot| !spot.is_valid())
+            || !self.curves.is_valid()
+            || !self.hsl.is_valid()
         {
             return Err("Invalid photo edit recipe".into());
         }
@@ -255,6 +449,15 @@ pub fn render(
         .map(|mask| (mask, mask.angle.to_radians().sin_cos()))
         .collect::<Vec<_>>();
     let short_edge = source_width.min(source_height) as f32;
+    // Curves and the HSL mixer run on the encoded (sRGB) values after
+    // exposure/contrast, shared by preview and export renders alike.
+    let master_lut = curve_lut(&recipe.curves.master);
+    let channel_luts = [
+        curve_lut(&recipe.curves.red),
+        curve_lut(&recipe.curves.green),
+        curve_lut(&recipe.curves.blue),
+    ];
+    let hsl_neutral = recipe.hsl.is_neutral();
     let adjust = |(index, pixel): (usize, &[u16])| -> [u8; 4] {
         let gain = if masks.is_empty() {
             gain
@@ -314,17 +517,28 @@ pub fn render(
         let r = r * (1.0 + recipe.warmth * 0.18);
         let b = b * (1.0 - recipe.warmth * 0.18);
         let luminance = r * 0.2126 + g * 0.7152 + b * 0.0722;
-        let [r, g, b] = [r, g, b].map(|sample| {
+        let encoded = [r, g, b].map(|sample| {
             let saturated = luminance + (sample - luminance) * (1.0 + recipe.saturation);
             let contrasted = (saturated - 0.18) * (1.0 + recipe.contrast) + 0.18;
             let linear = contrasted.clamp(0.0, 1.0);
-            let encoded = if linear <= 0.0031308 {
+            if linear <= 0.0031308 {
                 linear * 12.92
             } else {
                 1.055 * linear.powf(1.0 / 2.4) - 0.055
-            };
-            (encoded * 255.0).round() as u8
+            }
         });
+        let encoded = if hsl_neutral {
+            encoded
+        } else {
+            apply_hsl(encoded, &recipe.hsl)
+        };
+        let mut curved = encoded;
+        for channel in 0..3 {
+            curved[channel] =
+                sample_lut(&channel_luts[channel], sample_lut(&master_lut, encoded[channel]));
+        }
+        let [r, g, b] =
+            curved.map(|sample| (sample.clamp(0.0, 1.0) * 255.0).round() as u8);
         [r, g, b, ((u32::from(pixel[3]) + 128) / 257) as u8]
     };
 

@@ -559,6 +559,108 @@ impl Command for ToggleTrackVisibilityCommand {
     }
 }
 
+/// Command to set a track's muted flag (independent of visibility:
+/// muting silences the track's audio without hiding it).
+#[derive(Debug, Clone)]
+pub struct SetTrackMutedCommand {
+    pub track_id: String,
+    pub new_muted: bool,
+    pub old_muted: Option<bool>,
+}
+
+impl SetTrackMutedCommand {
+    pub fn new(track_id: String, muted: bool) -> Self {
+        Self {
+            track_id,
+            new_muted: muted,
+            old_muted: None,
+        }
+    }
+}
+
+impl Command for SetTrackMutedCommand {
+    fn execute(&mut self, timeline: &mut Timeline) -> Result<CommandResult, String> {
+        let track = timeline
+            .find_track_mut(&self.track_id)
+            .ok_or_else(|| format!("Track {} not found", self.track_id))?;
+        self.old_muted = Some(track.muted);
+        track.muted = self.new_muted;
+        Ok(CommandResult {
+            success: true,
+            message: "Track mute set".to_string(),
+            affected_clip_ids: vec![],
+        })
+    }
+
+    fn undo(&mut self, timeline: &mut Timeline) -> Result<CommandResult, String> {
+        let old_muted = self.old_muted.ok_or("No old mute state stored")?;
+        let track = timeline
+            .find_track_mut(&self.track_id)
+            .ok_or_else(|| format!("Track {} not found", self.track_id))?;
+        track.muted = old_muted;
+        Ok(CommandResult {
+            success: true,
+            message: "Track mute undone".to_string(),
+            affected_clip_ids: vec![],
+        })
+    }
+
+    fn description(&self) -> String {
+        "Set track mute".to_string()
+    }
+}
+
+/// Command to set a track's locked flag (persisted with the project;
+/// locked tracks reject edits in the editor).
+#[derive(Debug, Clone)]
+pub struct SetTrackLockedCommand {
+    pub track_id: String,
+    pub new_locked: bool,
+    pub old_locked: Option<bool>,
+}
+
+impl SetTrackLockedCommand {
+    pub fn new(track_id: String, locked: bool) -> Self {
+        Self {
+            track_id,
+            new_locked: locked,
+            old_locked: None,
+        }
+    }
+}
+
+impl Command for SetTrackLockedCommand {
+    fn execute(&mut self, timeline: &mut Timeline) -> Result<CommandResult, String> {
+        let track = timeline
+            .find_track_mut(&self.track_id)
+            .ok_or_else(|| format!("Track {} not found", self.track_id))?;
+        self.old_locked = Some(track.locked);
+        track.locked = self.new_locked;
+        Ok(CommandResult {
+            success: true,
+            message: "Track lock set".to_string(),
+            affected_clip_ids: vec![],
+        })
+    }
+
+    fn undo(&mut self, timeline: &mut Timeline) -> Result<CommandResult, String> {
+        let old_locked = self.old_locked.ok_or("No old lock state stored")?;
+        let track = timeline
+            .find_track_mut(&self.track_id)
+            .ok_or_else(|| format!("Track {} not found", self.track_id))?;
+        track.locked = old_locked;
+        Ok(CommandResult {
+            success: true,
+            message: "Track lock undone".to_string(),
+            affected_clip_ids: vec![],
+        })
+    }
+
+    fn description(&self) -> String {
+        "Set track lock".to_string()
+    }
+}
+
 /// Atomically replace a clip's effects, retaining the complete stack for undo.
 #[derive(Debug, Clone)]
 pub struct ReplaceClipEffectsCommand {

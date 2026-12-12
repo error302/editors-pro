@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:collection';
 import 'dart:io';
 import 'dart:math' as math;
@@ -54,6 +55,7 @@ class _TimelinePanelState extends ConsumerState<TimelinePanel> {
   /// Reflect successful engine solo changes; never indicate an unaccepted edit.
   final Set<String> _soloedTrackIds = <String>{};
   final Set<String> _pendingSoloTrackIds = <String>{};
+  final Set<String> _soloHydratedTrackIds = <String>{};
   double _gestureZoom = 1;
 
   /// Phone timelines auto-fit once per mount/project. At the old default
@@ -76,24 +78,24 @@ class _TimelinePanelState extends ConsumerState<TimelinePanel> {
     super.dispose();
   }
 
+  // Track-header toggles go through the engine (and sync back via the
+  // provider), so they affect preview/export and survive save/reopen.
+  // Dart-only edits here were overwritten by the next engine sync.
   void _toggleVisibility(TrackModel track) {
-    ref
-        .read(projectProvider.notifier)
-        .updateTrack(track.id, track.copyWith(visible: !track.visible));
+    unawaited(
+        ref.read(editorProvider.notifier).toggleTrackVisibility(track.id));
   }
 
   void _toggleLock(TrackModel track) {
-    ref
-        .read(projectProvider.notifier)
-        .updateTrack(track.id, track.copyWith(locked: !track.locked));
+    unawaited(ref
+        .read(editorProvider.notifier)
+        .setTrackLocked(track.id, !track.locked));
   }
 
   void _toggleMute(TrackModel track) {
-    final muted = track.volume <= 0;
-    ref.read(projectProvider.notifier).updateTrack(
-          track.id,
-          track.copyWith(volume: muted ? 1.0 : 0.0),
-        );
+    unawaited(ref
+        .read(editorProvider.notifier)
+        .setTrackMuted(track.id, !track.muted));
   }
 
   Future<void> _toggleSolo(String trackId) async {
@@ -125,11 +127,36 @@ class _TimelinePanelState extends ConsumerState<TimelinePanel> {
     }
   }
 
+  Future<void> _hydrateSolo(String trackId) async {
+    try {
+      if (!EngineService.instance.isInitialized) return;
+      final solo = await getTrackSolo(trackId: trackId);
+      if (!mounted) return;
+      setState(() {
+        if (solo) {
+          _soloedTrackIds.add(trackId);
+        } else {
+          _soloedTrackIds.remove(trackId);
+        }
+      });
+    } catch (_) {
+      // Solo stays off in the UI; a later rebuild may retry only if the
+      // track leaves and re-enters the project.
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final editorState = ref.watch(editorProvider);
     final project = ref.watch(currentProjectProvider);
     final tracks = project?.tracks ?? <TrackModel>[];
+    for (final track in tracks) {
+      if (track.trackType == TrackType.audio &&
+          !_soloHydratedTrackIds.contains(track.id)) {
+        _soloHydratedTrackIds.add(track.id);
+        unawaited(_hydrateSolo(track.id));
+      }
+    }
 
     final pixelsPerMs =
         AppConstants.timelinePixelsPerMs * editorState.zoomLevel;
@@ -1261,7 +1288,7 @@ class _TrackHeaderItem extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final isAudio = track.trackType == TrackType.audio;
-    final muted = track.volume <= 0;
+    final muted = track.muted;
 
     if (compact) {
       return SizedBox(

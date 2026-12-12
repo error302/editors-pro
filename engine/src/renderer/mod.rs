@@ -211,7 +211,7 @@ impl PreviewRenderer {
         &mut self, clip: &Clip, time_ms: u64, mut source: FrameData,
     ) -> CompositedLayer {
         self.apply_effects(&mut source, &clip.effects);
-        let mut frame = self.fit_to_canvas(&source);
+        let mut frame = self.fit_to_canvas(source);
         if clip.has_keyframes() {
             frame = apply_clip_transform(&frame, &clip.interpolate_at(time_ms), self.width, self.height);
         }
@@ -268,14 +268,21 @@ impl PreviewRenderer {
         frame
     }
 
-    fn fit_to_canvas(&self, source: &FrameData) -> FrameData {
+    fn fit_to_canvas(&self, source: FrameData) -> FrameData {
+        // Exact-size source (the common 1080p-source-on-1080p-canvas
+        // export case): the centered copy below overwrites every pixel
+        // of the blank canvas, so the decoded buffer can be reused
+        // directly instead of clone + blank alloc + full-frame copy.
+        if source.width == self.width && source.height == self.height {
+            return source;
+        }
         let mut canvas = FrameData::blank(self.width, self.height);
         if source.width == 0 || source.height == 0 { return canvas; }
         let scale = (self.width as f64 / source.width as f64)
             .min(self.height as f64 / source.height as f64);
         let width = ((source.width as f64 * scale).round() as u32).clamp(1, self.width);
         let height = ((source.height as f64 * scale).round() as u32).clamp(1, self.height);
-        let resized = self.resize_frame(source, width, height);
+        let resized = self.resize_frame(&source, width, height);
         let left = (self.width - width) / 2;
         let top = (self.height - height) / 2;
         let row_bytes = width as usize * 4;

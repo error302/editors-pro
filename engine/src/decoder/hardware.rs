@@ -32,6 +32,14 @@ pub struct HardwareDecoder {
     scaler_src_format: Option<ffmpeg::format::Pixel>,
     scaler_src_width: u32,
     scaler_src_height: u32,
+    /// Reused swscale output frame. `scaling::Context::run` only allocates
+    /// a buffer when the output frame is empty, so keeping the frame
+    /// across calls avoids an (~8 MB at 1080p) alloc/free per decoded
+    /// frame. Reuse is safe here (unlike the encoder path) because the
+    /// pixels are copied into the returned pooled `FrameData` before the
+    /// next call can overwrite this frame. Dimensions are re-checked
+    /// against the selected frame before every reuse.
+    scaled_frame: Option<ffmpeg::util::frame::Video>,
 }
 
 #[cfg(feature = "ffmpeg")]
@@ -53,6 +61,7 @@ impl HardwareDecoder {
             scaler_src_format: None,
             scaler_src_width: 0,
             scaler_src_height: 0,
+            scaled_frame: None,
         }
     }
 
@@ -88,6 +97,21 @@ impl HardwareDecoder {
         // to the software codec.
         #[cfg(target_os = "android")]
         let context = self.try_swap_to_mediacodec(context, &video_stream.parameters());
+
+        // libavcodec defaults to a single decode thread, which makes
+        // software 1080p decode the export bottleneck (the MediaCodec
+        // swap above currently returns the software context unchanged).
+        // count=0 lets libavcodec pick the thread count; frame threading
+        // gives the best scaling for inter-coded HD sources and falls
+        // back inside libavcodec for codecs without frame-thread support.
+        // Output frame order is preserved, and the send/receive loop in
+        // `receive_video_frame` already drains delayed frames.
+        let mut context = context;
+        context.set_threading(ffmpeg::threading::Config {
+            kind: ffmpeg::threading::Type::Frame,
+            count: 0,
+            ..Default::default()
+        });
 
         let decoder = context
             .decoder()
@@ -160,6 +184,7 @@ impl HardwareDecoder {
         self.scaler_src_format = None;
         self.scaler_src_width = 0;
         self.scaler_src_height = 0;
+        self.scaled_frame = None;
 
         Ok(())
     }
@@ -376,21 +401,44 @@ impl HardwareDecoder {
             selected = Some((timestamp, frame));
         }
         let (pts_ms, selected) = selected.ok_or("No frame found at the specified timestamp")?;
-        let mut frame = ffmpeg::util::frame::Video::empty();
+        // Reuse the previous scale output when its dimensions still match
+        // the scaler output (source dimensions): `run` only allocates for
+        // an empty frame, so this avoids a large alloc/free per frame.
+        let mut frame = self
+            .scaled_frame
+            .take()
+            .unwrap_or_else(ffmpeg::util::frame::Video::empty);
+        // SAFETY: `frame` is an owned, valid AVFrame; `is_empty` only
+        // checks whether its first data plane is null (same check
+        // `scaling::Context::run` performs internally).
+        let frame_is_empty = unsafe { frame.is_empty() };
+        if !frame_is_empty
+            && (frame.width() != selected.width() || frame.height() != selected.height())
+        {
+            frame = ffmpeg::util::frame::Video::empty();
+        }
         self.scaler_for_current_decoder()?
             .run(&selected, &mut frame)
             .map_err(|e| format!("Scale failed: {}", e))?;
         let mut out_frame = FrameData::with_pool(frame.width(), frame.height());
         out_frame.truncate_to_frame_size();
         let row_bytes = frame.width() as usize * 4;
-        for row in 0..frame.height() as usize {
-            let source = row * frame.stride(0);
-            let destination = row * row_bytes;
-            out_frame.data[destination..destination + row_bytes]
-                .copy_from_slice(&frame.data(0)[source..source + row_bytes]);
+        if frame.stride(0) == row_bytes {
+            // Tight rows (the common aligned-linesize case): one memcpy
+            // instead of one per row.
+            let needed = row_bytes * frame.height() as usize;
+            out_frame.data[..needed].copy_from_slice(&frame.data(0)[..needed]);
+        } else {
+            for row in 0..frame.height() as usize {
+                let source = row * frame.stride(0);
+                let destination = row * row_bytes;
+                out_frame.data[destination..destination + row_bytes]
+                    .copy_from_slice(&frame.data(0)[source..source + row_bytes]);
+            }
         }
         out_frame.timestamp_ms = pts_ms.max(0) as u64;
         out_frame.is_keyframe = selected.is_key();
+        self.scaled_frame = Some(frame);
         self.selected_frame = Some((pts_ms, selected));
         self.last_frame_request = Some(time_ms);
         Ok(out_frame)
@@ -476,6 +524,7 @@ impl HardwareDecoder {
         self.scaler_src_format = None;
         self.scaler_src_width = 0;
         self.scaler_src_height = 0;
+        self.scaled_frame = None;
         log::info!("Decoder closed");
     }
 }

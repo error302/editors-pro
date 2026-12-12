@@ -9,11 +9,24 @@ import 'photo_edit_plan.dart';
 import 'photo_recipe.dart';
 
 class PhotoLook {
-  const PhotoLook(this.id, this.name, this.adjustments);
+  const PhotoLook(this.id, this.name, this.adjustments,
+      {this.curves, this.hsl});
 
   final String id;
   final String name;
   final PhotoEditPlan adjustments;
+
+  /// Tone curves / HSL mixer captured with the look. Null on built-in
+  /// and legacy looks, which apply with identity curves and a neutral
+  /// HSL mixer: a look replaces the whole colour grade, while geometry
+  /// and masks stay with the target photo.
+  final PhotoCurves? curves;
+  final PhotoHsl? hsl;
+
+  PhotoRecipe applyTo(PhotoRecipe base) => adjustments.apply(base).copyWith(
+        curves: curves ?? const PhotoCurves(),
+        hsl: hsl ?? const PhotoHsl(),
+      );
 
   static final builtIn = List<PhotoLook>.unmodifiable([
     for (final (name, exposure, contrast, saturation, warmth) in const [
@@ -42,6 +55,8 @@ class PhotoLook {
           for (final entry in adjustments.values.entries)
             {'control': entry.key.name, 'value': entry.value},
         ],
+        if (curves != null && !curves!.isIdentity) 'curves': curves!.toJson(),
+        if (hsl != null && !hsl!.isNeutral) 'hsl': hsl!.toJson(),
       };
 }
 
@@ -88,6 +103,8 @@ class PhotoLookStore {
             for (final control in PhotoAdjustment.values)
               control: control.read(recipe),
           }),
+          curves: recipe.curves,
+          hsl: recipe.hsl,
         ),
       );
 
@@ -105,7 +122,17 @@ class PhotoLookStore {
   }
 
   PhotoLook _decode(String id, Map<String, Object?> data) {
-    if (data.length != 4 ||
+    const allowedKeys = {
+      'format',
+      'version',
+      'name',
+      'changes',
+      'curves',
+      'hsl',
+    };
+    if (data.length < 4 ||
+        data.length > allowedKeys.length ||
+        !data.keys.every(allowedKeys.contains) ||
         data['format'] != 'editors-pro.photo-look' ||
         data['version'] != 1) {
       throw const FormatException('Unknown PhotoLab preset format');
@@ -116,7 +143,15 @@ class PhotoLookStore {
       throw const FormatException(
           'The preset needs all four color adjustments');
     }
-    return PhotoLook(id, _validateName(data['name']), plan);
+    return PhotoLook(
+      id,
+      _validateName(data['name']),
+      plan,
+      curves: data.containsKey('curves')
+          ? PhotoCurves.fromJson(data['curves'])
+          : null,
+      hsl: data.containsKey('hsl') ? PhotoHsl.fromJson(data['hsl']) : null,
+    );
   }
 
   String _validateName(Object? name) {

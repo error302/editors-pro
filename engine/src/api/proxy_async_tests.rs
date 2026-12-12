@@ -82,6 +82,60 @@ fn failed_worker_is_removed_from_pending_queue() {
     assert!(!engine.pending_proxy_assets.contains("missing"));
 }
 
+#[cfg(feature = "ffmpeg")]
+#[test]
+fn corrupt_proxy_falls_back_to_original_for_preview() {
+    use crate::project::ProjectSettings;
+    use crate::timeline::track::TrackType;
+
+    let directory = tempfile::tempdir().unwrap();
+    let original = directory.path().join("original.mp4");
+    std::fs::write(
+        &original,
+        include_bytes!("../../../test/fixtures/high_frame_rate/all_keyframes_120fps.mp4"),
+    )
+    .unwrap();
+
+    let mut engine = EditorsProEngine::new();
+    engine.initialize().unwrap();
+    engine
+        .create_project(
+            "proxy fallback",
+            Some(ProjectSettings {
+                width: 128,
+                height: 72,
+                fps: 120.0,
+                ..Default::default()
+            }),
+        )
+        .unwrap();
+    let track = engine
+        .add_track(TrackType::Video, Some("Video".into()))
+        .unwrap();
+    let asset = engine.import_media(original.to_str().unwrap()).unwrap();
+    engine.add_clip(&track.id, &asset.id, 0, 500).unwrap();
+    let baseline = engine.get_frame(200).unwrap().data.clone();
+
+    // Register a corrupt proxy the way reopen-restore adopts any non-empty
+    // file at the deterministic proxy path. Preview must not hard-fail on
+    // it: the proxy is an optimization, the original is always decodable.
+    let corrupt = directory.path().join("corrupt_proxy.mp4");
+    std::fs::write(&corrupt, [0xde, 0xad, 0xbe, 0xef]).unwrap();
+    engine.proxy_manager.register_proxy(metadata(
+        &asset.id,
+        original.to_str().unwrap(),
+        corrupt.to_str().unwrap(),
+    ));
+    engine.invalidate_frame_cache();
+
+    let frame = engine.get_frame(200).unwrap();
+    assert_eq!(frame.data, baseline);
+    assert!(
+        engine.get_proxy_path(&asset.id).is_none(),
+        "corrupt proxy must be unregistered after the original fallback"
+    );
+}
+
 #[test]
 fn completed_proxy_is_reused_after_project_reopen() {
     let temp = tempfile::tempdir().unwrap();

@@ -231,7 +231,7 @@ void main() {
       expect(find.byTooltip('Mute audio track'), findsOneWidget);
     });
 
-    testWidgets('shows muted icon for hidden audio tracks', (tester) async {
+    testWidgets('shows muted icon for muted audio tracks', (tester) async {
       const project = ProjectModel(
         id: 'p1',
         name: 'Test',
@@ -245,7 +245,9 @@ void main() {
             id: 'a1',
             name: 'Audio 1',
             trackType: TrackType.audio,
-            volume: 0,
+            // Mute is its own flag now (not volume==0 / hidden): the
+            // icon reflects `muted` while volume stays at unity.
+            muted: true,
             orderIndex: 0,
           ),
         ],

@@ -16,6 +16,7 @@ import '../data/photo_look_store.dart';
 import '../data/photo_project_repository.dart';
 import '../data/photo_recipe.dart';
 import '../data/photo_render_service.dart';
+import 'photo_curve_editor.dart';
 
 class PhotoEditorScreen extends ConsumerStatefulWidget {
   const PhotoEditorScreen({required this.id, super.key});
@@ -74,6 +75,9 @@ class _PhotoWorkspaceState extends ConsumerState<_PhotoWorkspace> {
   int _maskSelection = 0;
   Offset? _cloneSource;
   double _cloneRadius = 0.025;
+  PhotoCurveChannel _curveChannel = PhotoCurveChannel.master;
+  int _curvePointIndex = 1;
+  int _hslBand = 0;
 
   int get _activeMaskIndex => _recipe.masks.isEmpty
       ? 0
@@ -251,7 +255,9 @@ class _PhotoWorkspaceState extends ConsumerState<_PhotoWorkspace> {
           ],
         ),
       );
-      if (!mounted || approved != true || _busy ||
+      if (!mounted ||
+          approved != true ||
+          _busy ||
           !ref.read(aiExecutionModeProvider).allowsConnected) return;
     }
     setState(() {
@@ -628,6 +634,12 @@ class _PhotoWorkspaceState extends ConsumerState<_PhotoWorkspace> {
                           (value) => _recipe.copyWith(saturation: value)),
                       _slider('Warmth', _recipe.warmth, -1, 1,
                           (value) => _recipe.copyWith(warmth: value)),
+                      const Divider(height: 32),
+                      const Text('Curves'),
+                      ..._curveTools(),
+                      const Divider(height: 32),
+                      const Text('HSL mixer'),
+                      ..._hslTools(),
                     ],
                   _PhotoPanel.presets => _presetTools(),
                   _PhotoPanel.masks => _maskTools(),
@@ -714,6 +726,183 @@ class _PhotoWorkspaceState extends ConsumerState<_PhotoWorkspace> {
                       cloneSpots: [...spots]..removeAt(index),
                     )),
             icon: const Icon(Icons.delete_outline),
+          ),
+        ),
+    ];
+  }
+
+  PhotoRecipe _withCurvePoints(List<PhotoCurvePoint> points) => _recipe
+      .copyWith(curves: _recipe.curves.withChannel(_curveChannel, points));
+
+  void _finishSliderGesture() {
+    final before = _sliderStart;
+    _sliderStart = null;
+    if (before != null && _recipe != before) {
+      setState(() => _remember(before));
+    }
+  }
+
+  Color _curveColor(PhotoCurveChannel channel) => switch (channel) {
+        PhotoCurveChannel.master => AppTheme.primaryLight,
+        PhotoCurveChannel.red => const Color(0xFFE5534B),
+        PhotoCurveChannel.green => const Color(0xFF57AB5A),
+        PhotoCurveChannel.blue => const Color(0xFF539BF5),
+      };
+
+  List<Widget> _curveTools() {
+    final points = _recipe.curves.pointsFor(_curveChannel);
+    final index = _curvePointIndex.clamp(0, points.length - 1);
+    final point = points[index];
+    final isEndpoint = index == 0 || index == points.length - 1;
+    final inputMin = isEndpoint ? point.x : points[index - 1].x + 0.02;
+    final inputMax = isEndpoint ? point.x : points[index + 1].x - 0.02;
+    return [
+      Wrap(
+        spacing: 8,
+        children: [
+          for (final channel in PhotoCurveChannel.values)
+            ChoiceChip(
+              label: Text(switch (channel) {
+                PhotoCurveChannel.master => 'Master',
+                PhotoCurveChannel.red => 'Red',
+                PhotoCurveChannel.green => 'Green',
+                PhotoCurveChannel.blue => 'Blue',
+              }),
+              selected: channel == _curveChannel,
+              onSelected: _busy
+                  ? null
+                  : (selected) {
+                      if (!selected) return;
+                      setState(() {
+                        _curveChannel = channel;
+                        _curvePointIndex = index;
+                      });
+                    },
+            ),
+        ],
+      ),
+      const SizedBox(height: 8),
+      PhotoCurveEditor(
+        points: points,
+        curveColor: _curveColor(_curveChannel),
+        selectedIndex: index,
+        enabled: !_busy,
+        onPointSelected: (selected) =>
+            setState(() => _curvePointIndex = selected),
+        onDragStart: () => _sliderStart = _recipe,
+        onChanged: (changed) =>
+            _edit(_withCurvePoints(changed), remember: false),
+        onDragEnd: _finishSliderGesture,
+      ),
+      if (!isEndpoint && inputMax - inputMin >= 0.01)
+        _slider(
+          'Point input',
+          point.x,
+          inputMin,
+          inputMax,
+          (value) =>
+              _withCurvePoints([...points]..[index] = point.copyWith(x: value)),
+        ),
+      _slider(
+        'Point output',
+        point.y,
+        0,
+        1,
+        (value) =>
+            _withCurvePoints([...points]..[index] = point.copyWith(y: value)),
+      ),
+      Wrap(
+        spacing: 8,
+        children: [
+          OutlinedButton(
+            onPressed: _busy || points.length >= PhotoCurves.maxPoints
+                ? null
+                : _addCurvePoint,
+            child: const Text('Add point'),
+          ),
+          OutlinedButton(
+            onPressed: _busy || isEndpoint || points.length <= 2
+                ? null
+                : () {
+                    setState(() => _curvePointIndex = index - 1);
+                    _edit(_withCurvePoints([...points]..removeAt(index)));
+                  },
+            child: const Text('Remove point'),
+          ),
+          TextButton(
+            onPressed: _busy || _recipe.curves.isIdentity
+                ? null
+                : () => _edit(_recipe.copyWith(curves: const PhotoCurves())),
+            child: const Text('Reset curves'),
+          ),
+        ],
+      ),
+    ];
+  }
+
+  void _addCurvePoint() {
+    final points = _recipe.curves.pointsFor(_curveChannel);
+    var segment = 0;
+    var widest = -1.0;
+    for (var i = 0; i < points.length - 1; i++) {
+      final width = points[i + 1].x - points[i].x;
+      if (width > widest) {
+        widest = width;
+        segment = i;
+      }
+    }
+    final x = (points[segment].x + points[segment + 1].x) / 2;
+    final inserted = [...points]
+      ..insert(segment + 1, PhotoCurvePoint(x, evaluatePhotoCurve(points, x)));
+    setState(() => _curvePointIndex = segment + 1);
+    _edit(_withCurvePoints(inserted));
+  }
+
+  List<Widget> _hslTools() {
+    final band = _hslBand.clamp(0, PhotoHsl.bandCount - 1);
+    final name = PhotoHsl.bandNames[band];
+    final hsl = _recipe.hsl;
+    return [
+      Wrap(
+        spacing: 8,
+        runSpacing: 4,
+        children: [
+          for (var bandIndex = 0; bandIndex < PhotoHsl.bandCount; bandIndex++)
+            ChoiceChip(
+              label: Text(PhotoHsl.bandNames[bandIndex]),
+              selected: bandIndex == band,
+              onSelected: _busy
+                  ? null
+                  : (selected) {
+                      if (selected) setState(() => _hslBand = bandIndex);
+                    },
+            ),
+        ],
+      ),
+      _slider('$name hue', hsl.hue[band], -180, 180,
+          (value) => _recipe.copyWith(hsl: hsl.copyWithBand(band, hue: value))),
+      _slider(
+          '$name saturation',
+          hsl.saturation[band],
+          -1,
+          1,
+          (value) =>
+              _recipe.copyWith(hsl: hsl.copyWithBand(band, saturation: value))),
+      _slider(
+          '$name luminance',
+          hsl.luminance[band],
+          -1,
+          1,
+          (value) =>
+              _recipe.copyWith(hsl: hsl.copyWithBand(band, luminance: value))),
+      if (!hsl.isNeutral)
+        Align(
+          alignment: Alignment.centerLeft,
+          child: TextButton(
+            onPressed: _busy
+                ? null
+                : () => _edit(_recipe.copyWith(hsl: const PhotoHsl())),
+            child: const Text('Reset HSL mixer'),
           ),
         ),
     ];
@@ -820,13 +1009,15 @@ class _PhotoWorkspaceState extends ConsumerState<_PhotoWorkspace> {
             for (final look in PhotoLook.builtIn)
               ChoiceChip(
                 label: Text(look.name),
-                selected: look.adjustments.values.entries
-                    .every((entry) => entry.key.read(_recipe) == entry.value),
+                selected: look.adjustments.values.entries.every(
+                        (entry) => entry.key.read(_recipe) == entry.value) &&
+                    _recipe.curves.isIdentity &&
+                    _recipe.hsl.isNeutral,
                 onSelected: _busy
                     ? null
                     : (selected) {
                         if (!selected) return;
-                        _edit(look.adjustments.apply(_recipe));
+                        _edit(look.applyTo(_recipe));
                       },
               ),
           ],
@@ -863,9 +1054,7 @@ class _PhotoWorkspaceState extends ConsumerState<_PhotoWorkspace> {
                     color: Colors.transparent,
                     child: ListTile(
                       title: Text(look.name),
-                      onTap: _busy
-                          ? null
-                          : () => _edit(look.adjustments.apply(_recipe)),
+                      onTap: _busy ? null : () => _edit(look.applyTo(_recipe)),
                       trailing: PopupMenuButton<String>(
                         tooltip: 'Options for ${look.name}',
                         enabled: !_busy,
@@ -983,10 +1172,11 @@ class _PhotoWorkspaceState extends ConsumerState<_PhotoWorkspace> {
         spacing: 8,
         runSpacing: 8,
         children: [
-          if (mode.offersLocal) OutlinedButton(
-            onPressed: _busy ? null : _suggest,
-            child: const Text('Preview changes'),
-          ),
+          if (mode.offersLocal)
+            OutlinedButton(
+              onPressed: _busy ? null : _suggest,
+              child: const Text('Preview changes'),
+            ),
           if (mode.allowsConnected && model != null)
             OutlinedButton(
               onPressed: _busy ? null : () => _suggest(cloud: true),
@@ -1172,14 +1362,7 @@ class _PhotoWorkspaceState extends ConsumerState<_PhotoWorkspace> {
             onChangeStart: _busy ? null : (_) => _sliderStart = _recipe,
             onChanged:
                 _busy ? null : (value) => _edit(recipe(value), remember: false),
-            onChangeEnd: _busy
-                ? null
-                : (_) {
-                    final before = _sliderStart;
-                    _sliderStart = null;
-                    if (before != null && _recipe != before)
-                      setState(() => _remember(before));
-                  },
+            onChangeEnd: _busy ? null : (_) => _finishSliderGesture(),
           ),
         ),
       ],

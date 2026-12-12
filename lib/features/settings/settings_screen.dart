@@ -239,40 +239,6 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
 
                 const SizedBox(height: 24),
 
-                // ─── Performance ───────────────────────────────────
-                const _SectionHeader(title: 'Performance'),
-                const _SettingsCard(
-                  children: [
-                    ListTile(
-                      leading: Icon(Icons.info_outline),
-                      title: Text('Performance controls unavailable'),
-                      subtitle: Text(
-                        'Performance is managed automatically. Manual GPU controls are not available.',
-                      ),
-                      enabled: false,
-                    ),
-                  ],
-                ),
-
-                const SizedBox(height: 24),
-
-                // ─── Proxy & Performance ───────────────────────────
-                const _SectionHeader(title: 'Proxy & Performance'),
-                const _SettingsCard(
-                  children: [
-                    ListTile(
-                      leading: Icon(Icons.info_outline),
-                      title: Text('Proxy tools unavailable'),
-                      subtitle: Text(
-                        'Proxy editing is not available in this version.',
-                      ),
-                      enabled: false,
-                    ),
-                  ],
-                ),
-
-                const SizedBox(height: 24),
-
                 // ─── Export ────────────────────────────────────────
                 const _SectionHeader(title: 'Export'),
                 _SettingsCard(
@@ -301,15 +267,6 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                 const _SectionHeader(title: 'Storage'),
                 _SettingsCard(
                   children: [
-                    const ListTile(
-                      leading: Icon(Icons.info_outline),
-                      title: Text('Cache cleanup unavailable'),
-                      subtitle: Text(
-                        'Manual cache cleanup is not available in this version.',
-                      ),
-                      enabled: false,
-                    ),
-                    const Divider(height: 1),
                     ListTile(
                       leading: const Icon(
                         Icons.delete_sweep_outlined,
@@ -508,16 +465,17 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                       trailing: TextButton(
                         onPressed: proxyState.cacheSizeBytes > 0
                             ? () async {
-                                await ref
+                                final cleared = await ref
                                     .read(proxyProvider.notifier)
                                     .clearProxyCache();
-                                if (mounted) {
-                                  ScaffoldMessenger.of(context).showSnackBar(
-                                    const SnackBar(
-                                      content: Text('Proxy cache cleared.'),
-                                    ),
-                                  );
-                                }
+                                if (!mounted) return;
+                                ScaffoldMessenger.of(context).showSnackBar(
+                                  SnackBar(
+                                    content: Text(cleared
+                                        ? 'Proxy cache cleared.'
+                                        : 'Could not clear the proxy cache.'),
+                                  ),
+                                );
                               }
                             : null,
                         child: const Text('Clear'),

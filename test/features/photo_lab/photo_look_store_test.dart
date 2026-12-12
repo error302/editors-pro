@@ -50,6 +50,50 @@ void main() {
         [saved.last.id, imported.id]);
   });
 
+  test('looks carry curves and HSL, replacing the whole color grade', () async {
+    SharedPreferences.setMockInitialValues({});
+    final store = PhotoLookStore(await SharedPreferences.getInstance());
+    const graded = PhotoRecipe(
+      exposure: 0.2,
+      curves: PhotoCurves(master: [
+        PhotoCurvePoint(0, 0),
+        PhotoCurvePoint(0.5, 0.25),
+        PhotoCurvePoint(1, 1),
+      ]),
+      hsl: PhotoHsl(hue: [0, 0, 0, 0, 0, 45, 0, 0]),
+    );
+    final saved = await store.save('Graded', graded);
+    final portable = jsonDecode(store.exportPreset(saved));
+    expect(portable.keys, containsAll(<String>['curves', 'hsl']));
+
+    final imported = await store.importPreset(store.exportPreset(saved));
+    expect(imported.curves?.master, graded.curves.master);
+    expect(imported.hsl?.hue, graded.hsl.hue);
+
+    // Applying replaces curves/HSL but leaves geometry and masks alone.
+    const target = PhotoRecipe(
+      crop: PhotoCrop(width: 0.8),
+      quarterTurns: 2,
+      curves: PhotoCurves(green: [
+        PhotoCurvePoint(0, 0.2),
+        PhotoCurvePoint(1, 0.8),
+      ]),
+      hsl: PhotoHsl(saturation: [0.5, 0, 0, 0, 0, 0, 0, 0]),
+      masks: [PhotoMask(shape: PhotoMaskShape.linear)],
+    );
+    final applied = imported.applyTo(target);
+    expect(applied.curves.master, graded.curves.master);
+    expect(applied.hsl.hue, graded.hsl.hue);
+    expect(applied.crop, same(target.crop));
+    expect(applied.quarterTurns, target.quarterTurns);
+    expect(applied.masks, same(target.masks));
+
+    // A built-in look resets curves/HSL to neutral.
+    final reset = PhotoLook.builtIn.first.applyTo(graded);
+    expect(reset.curves.isIdentity, isTrue);
+    expect(reset.hsl.isNeutral, isTrue);
+  });
+
   test('rejects malformed and unsupported recipes without altering storage',
       () async {
     SharedPreferences.setMockInitialValues({});

@@ -630,6 +630,7 @@ class ProjectNotifier extends StateNotifier<ProjectState> {
             isOverlay: track.isOverlay,
             locked: track.locked,
             visible: track.visible,
+            muted: track.muted,
             volume: track.volume,
             orderIndex: timelineState.tracks.indexOf(track),
             clips: track.clips.map((clipInfo) {

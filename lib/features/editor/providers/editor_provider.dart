@@ -1013,6 +1013,33 @@ class EditorNotifier extends StateNotifier<EditorState> {
     }
   }
 
+  /// Set a track's muted flag via the Rust engine (independent of
+  /// visibility; the mix silences muted tracks).
+  Future<void> setTrackMuted(String trackId, bool muted) async {
+    if (!_engineReady) return;
+    try {
+      final api = _api;
+      await api.setTrackMuted(trackId: trackId, muted: muted);
+      _refreshEngineState();
+    } catch (e) {
+      developer.log('setTrackMuted failed: $e', name: 'EditorNotifier');
+      state = state.copyWith(lastError: 'Set mute failed: $e');
+    }
+  }
+
+  /// Set a track's locked flag via the Rust engine (persisted).
+  Future<void> setTrackLocked(String trackId, bool locked) async {
+    if (!_engineReady) return;
+    try {
+      final api = _api;
+      await api.setTrackLocked(trackId: trackId, locked: locked);
+      _refreshEngineState();
+    } catch (e) {
+      developer.log('setTrackLocked failed: $e', name: 'EditorNotifier');
+      state = state.copyWith(lastError: 'Set lock failed: $e');
+    }
+  }
+
   /// Toggle track visibility (mute/unmute) via the Rust engine.
   Future<void> toggleTrackVisibility(String trackId) async {
     if (!_engineReady) return;
@@ -1022,7 +1049,7 @@ class EditorNotifier extends StateNotifier<EditorState> {
       _refreshEngineState();
     } catch (e) {
       developer.log('toggleTrackVisibility failed: $e', name: 'EditorNotifier');
-      state = state.copyWith(lastError: 'Toggle mute failed: $e');
+      state = state.copyWith(lastError: 'Toggle visibility failed: $e');
     }
   }
 
