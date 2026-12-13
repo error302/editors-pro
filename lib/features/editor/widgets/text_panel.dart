@@ -22,6 +22,10 @@ class _TextPanelState extends ConsumerState<TextPanel> {
   String _selectedFont = 'Inter';
   double _fontSize = 36.0;
   String _selectedColor = '#FFFFFF';
+  double _positionX = 0.5;
+  double _positionY = 0.5;
+  Map<String, dynamic> _styleExtras = const {};
+  String? _activeStylePresetId;
   List<Map<String, String>> _availableFonts = TextClipProperties.supportedFonts;
 
   static const _defaultFonts = TextClipProperties.supportedFonts;
@@ -123,8 +127,38 @@ class _TextPanelState extends ConsumerState<TextPanel> {
       _textController.text = preset['name'] as String;
       _fontSize = preset['fontSize'] as double;
       _selectedFont = preset['name'] == 'Title' ? 'Inter-Bold' : 'Inter';
+      // The size presets are plain styles: drop any style-preset extras so
+      // they cannot leak onto a clip created from a size preset.
+      _positionX = 0.5;
+      _positionY = 0.5;
+      _styleExtras = const {};
+      _activeStylePresetId = null;
     });
   }
+
+  /// Apply a named style preset. Unlike the size presets above, this never
+  /// touches the text content — it sets font, size, color, position and the
+  /// engine style extras (background box, outline, shadow, animation).
+  void _applyStylePreset(TextStylePreset preset) {
+    final style = preset.properties;
+    setState(() {
+      _selectedFont = style.fontFamily;
+      _fontSize = style.fontSize;
+      _selectedColor = style.colorHex;
+      _positionX = style.positionX;
+      _positionY = style.positionY;
+      _styleExtras = style.styleExtras;
+      _activeStylePresetId = preset.id;
+    });
+  }
+
+  IconData _stylePresetIcon(TextStylePreset preset) => switch (preset.id) {
+        'typewriter' => Icons.keyboard_outlined,
+        'highlight_pop' => Icons.burst_mode_outlined,
+        'fade_title' || 'elegant_title' => Icons.title,
+        'minimal_lower_third' => Icons.text_fields_outlined,
+        _ => Icons.closed_caption_outlined,
+      };
 
   Future<void> _addTextToTimeline() async {
     final project = ref.read(currentProjectProvider);
@@ -158,10 +192,11 @@ class _TextPanelState extends ConsumerState<TextPanel> {
           fontFamily: _selectedFont,
           fontSize: _fontSize,
           colorHex: _selectedColor,
-          positionX: 0.5,
-          positionY: 0.5,
+          positionX: _positionX,
+          positionY: _positionY,
           startMs: lastClipEnd,
           durationMs: defaultDurationMs,
+          styleExtras: _styleExtras.isEmpty ? null : _styleExtras,
         );
 
     if (mounted) {
@@ -195,6 +230,23 @@ class _TextPanelState extends ConsumerState<TextPanel> {
                 name: preset['name'] as String,
                 icon: preset['icon'] as IconData,
                 onTap: () => _applyPreset(preset),
+              );
+            }).toList(),
+          ),
+          const SizedBox(height: 16),
+
+          // ─── Style Presets ─────────────────────────────────
+          _buildSectionLabel('TEXT STYLE'),
+          const SizedBox(height: 6),
+          Wrap(
+            spacing: 6,
+            runSpacing: 6,
+            children: textStylePresets.map((preset) {
+              return _TextPresetChip(
+                name: preset.name,
+                icon: _stylePresetIcon(preset),
+                selected: _activeStylePresetId == preset.id,
+                onTap: () => _applyStylePreset(preset),
               );
             }).toList(),
           ),
@@ -381,10 +433,12 @@ class _TextPresetChip extends StatelessWidget {
     required this.name,
     required this.icon,
     required this.onTap,
+    this.selected = false,
   });
   final String name;
   final IconData icon;
   final VoidCallback onTap;
+  final bool selected;
 
   @override
   Widget build(BuildContext context) {
@@ -397,8 +451,10 @@ class _TextPresetChip extends StatelessWidget {
           color: AppTheme.surfaceVariant,
           borderRadius: BorderRadius.circular(8),
           border: Border.all(
-            color: AppTheme.textDisabled.withValues(alpha: 0.2),
-            width: 1,
+            color: selected
+                ? AppTheme.primary
+                : AppTheme.textDisabled.withValues(alpha: 0.2),
+            width: selected ? 2 : 1,
           ),
         ),
         child: Row(

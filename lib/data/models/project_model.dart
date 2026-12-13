@@ -154,6 +154,12 @@ class TrackModel {
 }
 
 /// Text size is measured in project canvas pixels; positions are center anchors.
+///
+/// Style extras beyond font/size/color/position (background box, outline,
+/// shadow, entrance animation) are only carried when the engine rasterizer
+/// actually renders them — it does render all four (`text_rasterizer.rs`),
+/// so presets may use them. There is no glow primitive and no bundled serif
+/// or monospace face, so no preset claims either.
 class TextClipProperties {
   const TextClipProperties({
     this.content = '',
@@ -162,6 +168,17 @@ class TextClipProperties {
     this.colorHex = '#FFFFFF',
     this.positionX = 0.5,
     this.positionY = 0.5,
+    this.backgroundColorHex,
+    this.backgroundOpacity = 0.7,
+    this.backgroundPadding = 8,
+    this.outlineColorHex,
+    this.outlineWidth = 0,
+    this.shadowColorHex,
+    this.shadowOffsetX = 2,
+    this.shadowOffsetY = 2,
+    this.animation = 'none',
+    this.animationDurationMs = 500,
+    this.animationCharsPerSecond = 24,
   });
 
   static const supportedFonts = [
@@ -171,12 +188,70 @@ class TextClipProperties {
     {'name': 'DejaVu Sans Regular', 'family': 'sans-serif', 'style': 'Regular'},
   ];
 
+  /// Animations the Dart contract exposes. The engine also parses
+  /// `slide_in`/`bounce`, but its rasterizer only fades those in (no
+  /// positional motion), so presets never claim them.
+  static const supportedAnimations = [
+    'none',
+    'fade_in',
+    'fade_out',
+    'typewriter',
+    'pop_in',
+  ];
+
   final String content;
   final String fontFamily;
   final double fontSize;
   final String colorHex;
   final double positionX;
   final double positionY;
+
+  /// Background box behind the glyphs, or null for no box.
+  final String? backgroundColorHex;
+  final double backgroundOpacity;
+  final double backgroundPadding;
+
+  /// Glyph outline, or null for none. Width is in project pixels.
+  final String? outlineColorHex;
+  final double outlineWidth;
+
+  /// Offset shadow copy of the glyphs, or null for none.
+  final String? shadowColorHex;
+  final double shadowOffsetX;
+  final double shadowOffsetY;
+
+  /// Entrance animation id (see [supportedAnimations]).
+  final String animation;
+  final int animationDurationMs;
+  final double animationCharsPerSecond;
+
+  /// Flat engine property map for the style extras, containing only the
+  /// groups this style actually sets. Empty for a plain style.
+  Map<String, dynamic> get styleExtras {
+    final extras = <String, dynamic>{};
+    if (backgroundColorHex != null) {
+      extras['background_color'] = backgroundColorHex;
+      extras['background_opacity'] = backgroundOpacity;
+      extras['background_padding'] = backgroundPadding;
+    }
+    if (outlineColorHex != null && outlineWidth > 0) {
+      extras['outline_color'] = outlineColorHex;
+      extras['outline_width'] = outlineWidth;
+    }
+    if (shadowColorHex != null) {
+      extras['shadow_color'] = shadowColorHex;
+      extras['shadow_offset_x'] = shadowOffsetX;
+      extras['shadow_offset_y'] = shadowOffsetY;
+    }
+    if (animation != 'none') {
+      extras['animation'] = animation;
+      extras['animation_duration_ms'] = animationDurationMs;
+      if (animation == 'typewriter') {
+        extras['animation_chars_per_second'] = animationCharsPerSecond;
+      }
+    }
+    return extras;
+  }
 
   static String canonicalFont(String family) => switch (family) {
         'Inter' ||
@@ -195,21 +270,228 @@ class TextClipProperties {
       return value is num && value.isFinite ? value.toDouble() : fallback;
     }
 
-    final color = map['color_hex'];
+    String? hex(String key) {
+      final value = map[key];
+      return value is String && RegExp(r'^#[0-9a-fA-F]{6}$').hasMatch(value)
+          ? value.toUpperCase()
+          : null;
+    }
+
+    final animation = map['animation'];
     return TextClipProperties(
       content: map['content'] is String ? map['content'] as String : '',
       fontFamily: canonicalFont(map['font_family'] is String
           ? map['font_family'] as String
           : 'sans-serif'),
       fontSize: number('font_size', 36).clamp(8, 512),
-      colorHex: color is String && RegExp(r'^#[0-9a-fA-F]{6}$').hasMatch(color)
-          ? color.toUpperCase()
-          : '#FFFFFF',
+      colorHex: hex('color_hex') ?? '#FFFFFF',
       positionX: number('position_x', 0.5).clamp(0, 1),
       positionY: number('position_y', 0.5).clamp(0, 1),
+      backgroundColorHex: hex('background_color'),
+      backgroundOpacity: number('background_opacity', 0.7).clamp(0, 1),
+      backgroundPadding: number('background_padding', 8).clamp(0, 64),
+      outlineColorHex: hex('outline_color'),
+      outlineWidth: number('outline_width', 0).clamp(0, 16),
+      shadowColorHex: hex('shadow_color'),
+      shadowOffsetX: number('shadow_offset_x', 2).clamp(-64, 64),
+      shadowOffsetY: number('shadow_offset_y', 2).clamp(-64, 64),
+      animation: animation is String &&
+              supportedAnimations.contains(animation)
+          ? animation
+          : 'none',
+      animationDurationMs:
+          number('animation_duration_ms', 500).clamp(0, 60000).round(),
+      animationCharsPerSecond:
+          number('animation_chars_per_second', 24).clamp(0.1, 1000),
     );
   }
 }
+
+/// A named text style: every property is one the engine renderer honours,
+/// and [properties] carries no text content of its own.
+class TextStylePreset {
+  const TextStylePreset({
+    required this.id,
+    required this.name,
+    required this.description,
+    required this.properties,
+  });
+
+  final String id;
+  final String name;
+  final String description;
+  final TextClipProperties properties;
+}
+
+/// Manual-text style presets offered in the Text panel. Fonts are limited
+/// to the bundled faces (`Inter`, `Inter-SemiBold`, `Inter-Bold`,
+/// DejaVu Sans); there is no bundled serif, so there is no serif preset.
+const textStylePresets = <TextStylePreset>[
+  TextStylePreset(
+    id: 'bold_caption',
+    name: 'Bold Caption',
+    description: 'Large bold white text on a dark box, readable anywhere',
+    properties: TextClipProperties(
+      fontFamily: 'Inter-Bold',
+      fontSize: 44,
+      colorHex: '#FFFFFF',
+      positionX: 0.5,
+      positionY: 0.85,
+      backgroundColorHex: '#000000',
+      backgroundOpacity: 0.65,
+      backgroundPadding: 10,
+    ),
+  ),
+  TextStylePreset(
+    id: 'outlined_caption',
+    name: 'Outlined Caption',
+    description: 'Semi-bold white text with a black outline',
+    properties: TextClipProperties(
+      fontFamily: 'Inter-SemiBold',
+      fontSize: 36,
+      colorHex: '#FFFFFF',
+      positionX: 0.5,
+      positionY: 0.85,
+      outlineColorHex: '#000000',
+      outlineWidth: 3,
+    ),
+  ),
+  TextStylePreset(
+    id: 'minimal_lower_third',
+    name: 'Minimal Lower-Third',
+    description: 'Quiet regular text near the bottom with a soft shadow',
+    properties: TextClipProperties(
+      fontFamily: 'Inter',
+      fontSize: 28,
+      colorHex: '#FFFFFF',
+      positionX: 0.5,
+      positionY: 0.8,
+      shadowColorHex: '#000000',
+      shadowOffsetX: 2,
+      shadowOffsetY: 2,
+    ),
+  ),
+  TextStylePreset(
+    id: 'highlight_pop',
+    name: 'Highlight Pop',
+    description: 'Dark bold text on a yellow highlight box that pops in',
+    properties: TextClipProperties(
+      fontFamily: 'Inter-Bold',
+      fontSize: 40,
+      colorHex: '#111111',
+      positionX: 0.5,
+      positionY: 0.85,
+      backgroundColorHex: '#FFFF00',
+      backgroundOpacity: 0.92,
+      backgroundPadding: 8,
+      animation: 'pop_in',
+      animationDurationMs: 350,
+    ),
+  ),
+  TextStylePreset(
+    id: 'typewriter',
+    name: 'Typewriter',
+    description: 'Text appears character by character',
+    properties: TextClipProperties(
+      fontFamily: 'Inter',
+      fontSize: 36,
+      colorHex: '#FFFFFF',
+      positionX: 0.5,
+      positionY: 0.62,
+      outlineColorHex: '#000000',
+      outlineWidth: 2,
+      animation: 'typewriter',
+      animationCharsPerSecond: 24,
+    ),
+  ),
+  TextStylePreset(
+    id: 'fade_title',
+    name: 'Fade Title',
+    description: 'Large bold title that fades in',
+    properties: TextClipProperties(
+      fontFamily: 'Inter-Bold',
+      fontSize: 72,
+      colorHex: '#FFFFFF',
+      positionX: 0.5,
+      positionY: 0.3,
+      shadowColorHex: '#000000',
+      shadowOffsetX: 2,
+      shadowOffsetY: 2,
+      animation: 'fade_in',
+      animationDurationMs: 600,
+    ),
+  ),
+  TextStylePreset(
+    id: 'elegant_title',
+    name: 'Elegant Title',
+    description: 'Warm off-white title with a slow fade',
+    properties: TextClipProperties(
+      fontFamily: 'Inter',
+      fontSize: 54,
+      colorHex: '#FFF3E0',
+      positionX: 0.5,
+      positionY: 0.35,
+      shadowColorHex: '#000000',
+      shadowOffsetX: 2,
+      shadowOffsetY: 3,
+      animation: 'fade_in',
+      animationDurationMs: 800,
+    ),
+  ),
+];
+
+/// Caption styles for imported SRT/VTT cues (bottom-center, readable sizes).
+/// The first entry is the default applied to newly added caption clips.
+const captionStylePresets = <TextStylePreset>[
+  TextStylePreset(
+    id: 'caption_box',
+    name: 'Caption Box',
+    description: 'White semi-bold text on a dark box',
+    properties: TextClipProperties(
+      fontFamily: 'Inter-SemiBold',
+      fontSize: 36,
+      colorHex: '#FFFFFF',
+      positionX: 0.5,
+      positionY: 0.85,
+      backgroundColorHex: '#000000',
+      backgroundOpacity: 0.65,
+      backgroundPadding: 10,
+    ),
+  ),
+  TextStylePreset(
+    id: 'caption_outline',
+    name: 'Caption Outline',
+    description: 'White semi-bold text with a black outline',
+    properties: TextClipProperties(
+      fontFamily: 'Inter-SemiBold',
+      fontSize: 36,
+      colorHex: '#FFFFFF',
+      positionX: 0.5,
+      positionY: 0.85,
+      outlineColorHex: '#000000',
+      outlineWidth: 3,
+    ),
+  ),
+  TextStylePreset(
+    id: 'caption_clean',
+    name: 'Caption Clean',
+    description: 'Plain white text with a soft shadow',
+    properties: TextClipProperties(
+      fontFamily: 'Inter',
+      fontSize: 34,
+      colorHex: '#FFFFFF',
+      positionX: 0.5,
+      positionY: 0.85,
+      shadowColorHex: '#000000',
+      shadowOffsetX: 2,
+      shadowOffsetY: 2,
+    ),
+  ),
+];
+
+/// Looks up a caption style by id, falling back to the default preset.
+TextStylePreset captionStylePresetById(String id) => captionStylePresets
+    .firstWhere((preset) => preset.id == id, orElse: () => captionStylePresets.first);
 
 /// Track type enum
 enum TrackType {
@@ -229,6 +511,8 @@ class ClipModel {
     this.trimStartMs = 0,
     this.trimEndMs = 0,
     this.speed = 1.0,
+    this.frameBlendSlowmo = false,
+    this.pitchLock = false,
     this.opacity = 1.0,
     this.volume = 1.0,
     this.muted = false,
@@ -237,6 +521,10 @@ class ClipModel {
     this.transitionOut,
     this.locked = false,
     this.properties = const {},
+    this.interpretMatrix = 'auto',
+    this.interpretRange = 'auto',
+    this.interpretRotation = 'auto',
+    this.interpretFps,
   });
   final String id;
   final String assetId;
@@ -245,6 +533,18 @@ class ClipModel {
   final int trimStartMs;
   final int trimEndMs;
   final double speed;
+
+  /// Frame-blend slow motion: when true (constant speed < 1.0 only),
+  /// the engine crossfades the two source frames bracketing the
+  /// exact source position instead of repeating the nearest frame.
+  /// A plain blend, not optical flow (fast motion may ghost).
+  final bool frameBlendSlowmo;
+
+  /// Pitch-locked speed audio: when true (constant speed != 1.0 only),
+  /// the engine time-stretches this clip's audio so pitch/formants stay
+  /// put while duration follows the speed. Variable curves fall back
+  /// to tape pitch shift. No effect at 1.0x.
+  final bool pitchLock;
   final double opacity;
   final double volume;
   final bool muted;
@@ -261,6 +561,24 @@ class ClipModel {
   /// Native clip metadata, including authoritative text overlay settings.
   final Map<String, dynamic> properties;
 
+  /// Per-clip "interpret footage" overrides (engine Clip.interpret).
+  /// Matrix: 'auto'|'bt709'|'bt601'|'bt2020'; range:
+  /// 'auto'|'limited'|'full'; rotation: 'auto'|'0'|'90'|'180'|'270'
+  /// (clockwise degrees). Forced values win over stream/container
+  /// metadata; Auto defers to the detected tags (see the asset's
+  /// detected* fields). [interpretFps] null = Auto (detected fps).
+  final String interpretMatrix;
+  final String interpretRange;
+  final String interpretRotation;
+  final double? interpretFps;
+
+  /// True when every override is Auto (the pre-feature default).
+  bool get interpretIsAuto =>
+      interpretMatrix == 'auto' &&
+      interpretRange == 'auto' &&
+      interpretRotation == 'auto' &&
+      interpretFps == null;
+
   TextClipProperties get textProperties =>
       TextClipProperties.fromMap(properties);
 
@@ -272,6 +590,8 @@ class ClipModel {
     int? trimStartMs,
     int? trimEndMs,
     double? speed,
+    bool? frameBlendSlowmo,
+    bool? pitchLock,
     double? opacity,
     double? volume,
     bool? muted,
@@ -280,6 +600,11 @@ class ClipModel {
     TransitionModel? transitionOut,
     bool? locked,
     Map<String, dynamic>? properties,
+    String? interpretMatrix,
+    String? interpretRange,
+    String? interpretRotation,
+    double? interpretFps,
+    bool clearInterpretFps = false,
   }) {
     return ClipModel(
       id: id ?? this.id,
@@ -289,6 +614,8 @@ class ClipModel {
       trimStartMs: trimStartMs ?? this.trimStartMs,
       trimEndMs: trimEndMs ?? this.trimEndMs,
       speed: speed ?? this.speed,
+      frameBlendSlowmo: frameBlendSlowmo ?? this.frameBlendSlowmo,
+      pitchLock: pitchLock ?? this.pitchLock,
       opacity: opacity ?? this.opacity,
       volume: volume ?? this.volume,
       muted: muted ?? this.muted,
@@ -297,6 +624,11 @@ class ClipModel {
       transitionOut: transitionOut ?? this.transitionOut,
       locked: locked ?? this.locked,
       properties: properties ?? this.properties,
+      interpretMatrix: interpretMatrix ?? this.interpretMatrix,
+      interpretRange: interpretRange ?? this.interpretRange,
+      interpretRotation: interpretRotation ?? this.interpretRotation,
+      interpretFps:
+          clearInterpretFps ? null : (interpretFps ?? this.interpretFps),
     );
   }
 }
@@ -371,6 +703,10 @@ class MediaAssetModel {
     this.codec,
     this.bitrate,
     this.thumbnailPath,
+    this.detectedFps,
+    this.detectedColorMatrix = '',
+    this.detectedColorRange = '',
+    this.detectedRotationDegrees = 0,
   });
   final String id;
   final String filePath;
@@ -384,11 +720,24 @@ class MediaAssetModel {
   final int? bitrate;
   final String? thumbnailPath;
 
+  /// Detected stream tags from the engine probe at import: fps and
+  /// the resolved colour matrix/range labels ('709'/'601'/'2020',
+  /// 'limited'/'full', '' when unknown) plus display rotation.
+  /// Shown beside the Auto choice in "Interpret footage".
+  final double? detectedFps;
+  final String detectedColorMatrix;
+  final String detectedColorRange;
+  final int detectedRotationDegrees;
+
   MediaAssetModel copyWith({
     String? filePath,
     String? fileName,
     String? thumbnailPath,
     bool clearThumbnail = false,
+    double? detectedFps,
+    String? detectedColorMatrix,
+    String? detectedColorRange,
+    int? detectedRotationDegrees,
   }) {
     return MediaAssetModel(
       id: id,
@@ -403,6 +752,12 @@ class MediaAssetModel {
       bitrate: bitrate,
       thumbnailPath:
           clearThumbnail ? null : (thumbnailPath ?? this.thumbnailPath),
+      detectedFps: detectedFps ?? this.detectedFps,
+      detectedColorMatrix:
+          detectedColorMatrix ?? this.detectedColorMatrix,
+      detectedColorRange: detectedColorRange ?? this.detectedColorRange,
+      detectedRotationDegrees:
+          detectedRotationDegrees ?? this.detectedRotationDegrees,
     );
   }
 }

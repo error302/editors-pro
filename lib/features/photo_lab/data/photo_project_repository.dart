@@ -9,6 +9,23 @@ import '../../editor/services/media_library_service.dart';
 import 'photo_edit_plan.dart';
 import 'photo_recipe.dart';
 
+/// Dimensions from the engine probe, plus RAW honesty flags: for camera
+/// RAW imports the engine edits the file's embedded JPEG preview, and
+/// [isRawPreview]/[rawFormat] say so (defaults keep legacy probes valid).
+class PhotoProbeResult {
+  const PhotoProbeResult({
+    required this.width,
+    required this.height,
+    this.isRawPreview = false,
+    this.rawFormat,
+  });
+
+  final int width;
+  final int height;
+  final bool isRawPreview;
+  final String? rawFormat;
+}
+
 class PhotoProject {
   const PhotoProject({
     required this.id,
@@ -18,6 +35,8 @@ class PhotoProject {
     required this.height,
     required this.updatedAt,
     required this.recipe,
+    this.isRawPreview = false,
+    this.rawFormat,
   });
 
   final String id;
@@ -27,6 +46,8 @@ class PhotoProject {
   final int height;
   final int updatedAt;
   final PhotoRecipe recipe;
+  final bool isRawPreview;
+  final String? rawFormat;
 }
 
 /// Photo originals and versioned edit recipes live in their own project folders.
@@ -35,7 +56,11 @@ class PhotoProjectRepository {
       {this.supportDirectory = getApplicationSupportDirectory});
 
   static const _maxSourceBytes = 128 * 1024 * 1024;
-  static const _extensions = {'.jpg', '.jpeg', '.png', '.webp', '.bmp'};
+  static const _extensions = {
+    '.jpg', '.jpeg', '.png', '.webp', '.bmp',
+    // Camera RAW: imported at embedded-JPEG-preview quality (see probe).
+    '.cr3', '.cr2', '.nef', '.arw', '.dng', '.orf', '.rw2', '.raf', '.pef',
+  };
   static final _idPattern =
       RegExp(r'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$');
   final Future<Directory> Function() supportDirectory;
@@ -50,11 +75,12 @@ class PhotoProjectRepository {
   Future<PhotoProject> create({
     required String fileName,
     required Stream<List<int>> source,
-    required Future<(int, int)> Function(String path) probe,
+    required Future<PhotoProbeResult> Function(String path) probe,
   }) async {
     final extension = p.extension(fileName).toLowerCase();
     if (!_extensions.contains(extension)) {
-      throw const FormatException('Choose a JPEG, PNG, WebP or BMP image.');
+      throw const FormatException(
+          'Choose a JPEG, PNG, WebP, BMP or camera RAW image.');
     }
     final id = const Uuid().v4();
     final root = await _root();
@@ -72,8 +98,8 @@ class PhotoProjectRepository {
       final original = await MediaLibraryService(storageDirectory: staging)
           .copyIntoLibrary(
               sourcePath: '', fileName: fileName, readStream: bounded);
-      final (width, height) = await probe(original.path);
-      if (width <= 0 || height <= 0)
+      final probed = await probe(original.path);
+      if (probed.width <= 0 || probed.height <= 0)
         throw const FormatException('Invalid photo dimensions');
       final originalRelative = p.relative(original.path, from: staging.path);
       final updatedAt = DateTime.now().millisecondsSinceEpoch;
@@ -83,20 +109,28 @@ class PhotoProjectRepository {
         'version': 1,
         'name': name,
         'original': originalRelative.replaceAll(r'\', '/'),
-        'width': width,
-        'height': height,
+        'width': probed.width,
+        'height': probed.height,
         'updated_at': updatedAt,
         'recipe': recipe.toJson(),
+        // Only RAW imports carry the honesty flags; legacy records
+        // without them reopen as ordinary photos.
+        if (probed.isRawPreview) ...{
+          'is_raw_preview': true,
+          if (probed.rawFormat != null) 'raw_format': probed.rawFormat,
+        },
       });
       await staging.rename(destination.path);
       return PhotoProject(
         id: id,
         name: name,
         sourcePath: p.join(destination.path, originalRelative),
-        width: width,
-        height: height,
+        width: probed.width,
+        height: probed.height,
         updatedAt: updatedAt,
         recipe: recipe,
+        isRawPreview: probed.isRawPreview,
+        rawFormat: probed.rawFormat,
       );
     } finally {
       if (await staging.exists()) await staging.delete(recursive: true);
@@ -135,6 +169,8 @@ class PhotoProjectRepository {
       height: record['height'] as int,
       updatedAt: record['updated_at'] as int,
       recipe: PhotoRecipe.fromJson(record['recipe'] as Map<String, dynamic>),
+      isRawPreview: record['is_raw_preview'] == true,
+      rawFormat: record['raw_format'] as String?,
     );
   }
 
@@ -190,6 +226,43 @@ class PhotoProjectRepository {
         failed.add(id);
       } on TypeError {
         failed.add(id);
+      }
+    }
+    return failed;
+  }
+
+  /// Batch "sync adjustments": copies [source]'s adjustment fields
+  /// (see [PhotoRecipe.syncAdjustmentsFrom] — tone/WB/detail/B&W/
+  /// grading/curves/HSL, never crop, geometry, masks or clone spots)
+  /// onto each selected project's latest saved recipe. Saves are
+  /// independent and serialized per project; returns the project IDs
+  /// to retry. [onProgress] reports (done, total) after each project.
+  Future<Set<String>> applySyncedAdjustments(
+    Iterable<String> projectIds,
+    PhotoRecipe source, {
+    void Function(int done, int total)? onProgress,
+  }) async {
+    final failed = <String>{};
+    final ids = projectIds.toSet().toList();
+    var done = 0;
+    for (final id in ids) {
+      try {
+        await _serialize(id, () async {
+          final recipe = (await open(id)).recipe;
+          final synced = recipe.syncAdjustmentsFrom(source);
+          if (jsonEncode(synced.toJson()) != jsonEncode(recipe.toJson())) {
+            await _save(id, synced);
+          }
+        });
+      } on FileSystemException {
+        failed.add(id);
+      } on FormatException {
+        failed.add(id);
+      } on TypeError {
+        failed.add(id);
+      } finally {
+        done++;
+        onProgress?.call(done, ids.length);
       }
     }
     return failed;

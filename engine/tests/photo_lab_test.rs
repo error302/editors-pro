@@ -1,5 +1,5 @@
 use editors_pro_engine::photo_lab::{
-    self, PhotoCloneSpot, PhotoCrop, PhotoCurves, PhotoFormat, PhotoHsl, PhotoMask,
+    self, PhotoCloneSpot, PhotoCrop, PhotoCurves, PhotoFormat, PhotoHsl, PhotoBrushStroke, PhotoGrading, PhotoMask,
     PhotoMaskShape, PhotoRecipe,
 };
 use image::{GenericImageView, Rgba, RgbaImage};
@@ -32,6 +32,19 @@ fn recipe() -> PhotoRecipe {
         clone_spots: vec![],
         curves: PhotoCurves::default(),
         hsl: PhotoHsl::default(),
+        fine_rotate: 0.0,
+        perspective_vertical: 0.0,
+        perspective_horizontal: 0.0,
+        temp: 0.0,
+        tint: 0.0,
+        sharpen_amount: 0.0,
+        sharpen_radius: 0.0,
+        sharpen_threshold: 0.0,
+        luminance_nr: 0.0,
+        color_nr: 0.0,
+        mono_enabled: false,
+        mono_weights: [0.0; 6],
+        grading: Default::default(),
     }
 }
 
@@ -116,6 +129,7 @@ fn radial_mask_follows_original_through_crop_rotation_and_flip() {
             contrast: 0.0,
             saturation: 0.0,
             warmth: 0.0,
+            strokes: vec![],
         }],
         ..recipe()
     };
@@ -158,12 +172,13 @@ fn linear_mask_feathers_between_unchanged_and_adjusted_pixels() {
         contrast: 0.0,
         saturation: 0.0,
         warmth: 0.0,
+        strokes: vec![],
     };
     photo_lab::render(
         source.to_str().unwrap(),
         output.to_str().unwrap(),
         PhotoRecipe {
-            masks: vec![mask],
+            masks: vec![mask.clone()],
             ..recipe()
         },
         PhotoFormat::Png,
@@ -215,17 +230,18 @@ fn stacked_masks_adjust_separate_regions_and_cancel_in_overlap() {
         contrast: 0.0,
         saturation: 0.0,
         warmth: 0.0,
+        strokes: vec![],
     };
     let negative = PhotoMask {
         center_x: 0.65,
         exposure: -1.0,
-        ..positive
+        ..positive.clone()
     };
     photo_lab::render(
         source.to_str().unwrap(),
         output.to_str().unwrap(),
         PhotoRecipe {
-            masks: vec![positive, negative],
+            masks: vec![positive.clone(), negative],
             ..recipe()
         },
         PhotoFormat::Png,
@@ -740,6 +756,7 @@ fn bounded_mask(contrast: f32, saturation: f32, warmth: f32) -> PhotoMask {
         contrast,
         saturation,
         warmth,
+        strokes: vec![],
     }
 }
 
@@ -846,7 +863,7 @@ fn legacy_mask_json_loads_bounded_adjustments_at_neutral() {
         "feather": 0.5, "exposure": 0.75, "opacity": 1.0,
     });
     let legacy: PhotoRecipe = serde_json::from_value(mask_json(legacy_mask)).unwrap();
-    let mask = legacy.masks[0];
+    let mask = &legacy.masks[0];
     assert_eq!(
         (mask.contrast, mask.saturation, mask.warmth),
         (0.0, 0.0, 0.0)
@@ -874,4 +891,472 @@ fn legacy_mask_json_loads_bounded_adjustments_at_neutral() {
     )
     .is_err());
     assert!(!output.exists());
+}
+
+fn brush_mask(strokes: Vec<PhotoBrushStroke>) -> PhotoMask {
+    PhotoMask {
+        shape: PhotoMaskShape::Brush,
+        size: 0.2,
+        feather: 0.0,
+        exposure: 1.0,
+        strokes,
+        ..Default::default()
+    }
+}
+
+#[test]
+fn brush_mask_paints_inside_strokes_only_and_erase_removes_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = RgbaImage::from_pixel(100, 100, Rgba([70, 70, 70, 255]));
+    let paint = vec![PhotoBrushStroke {
+        erase: false,
+        points: vec![[0.25, 0.5], [0.35, 0.5]],
+    }];
+    let painted = render_adjusted(dir.path(), "brush.png", &source, "brush-paint.png", |r| {
+        PhotoRecipe {
+            masks: vec![brush_mask(paint.clone())],
+            ..r
+        }
+    });
+    // Inside the swept disc the +1 stop exposure lifts the grey...
+    assert!(
+        painted.get_pixel(30, 50)[0] > 90,
+        "{:?}",
+        painted.get_pixel(30, 50).0
+    );
+    // ...outside it the render is untouched.
+    assert_eq!(painted.get_pixel(85, 50).0, [70, 70, 70, 255]);
+
+    // An erase stroke over the same path subtracts the whole field.
+    let erased_strokes = [
+        paint,
+        vec![PhotoBrushStroke {
+            erase: true,
+            points: vec![[0.25, 0.5], [0.35, 0.5]],
+        }],
+    ]
+    .concat();
+    let erased = render_adjusted(dir.path(), "brush.png", &source, "brush-erase.png", |r| {
+        PhotoRecipe {
+            masks: vec![brush_mask(erased_strokes.clone())],
+            ..r
+        }
+    });
+    assert_eq!(erased.get_pixel(30, 50).0, [70, 70, 70, 255]);
+
+    // Points outside the original frame are rejected without output.
+    let bad = brush_mask(vec![PhotoBrushStroke {
+        erase: false,
+        points: vec![[1.5, 0.5]],
+    }]);
+    let source_path = dir.path().join("brush.png");
+    let output = dir.path().join("brush-invalid.png");
+    assert!(photo_lab::render(
+        source_path.to_str().unwrap(),
+        output.to_str().unwrap(),
+        PhotoRecipe {
+            masks: vec![bad],
+            ..recipe()
+        },
+        PhotoFormat::Png,
+        None
+    )
+    .is_err());
+    assert!(!output.exists());
+}
+
+#[test]
+fn fine_rotate_straightens_clockwise_and_neutral_is_identity() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = RgbaImage::from_fn(100, 100, |x, _| {
+        if x < 50 {
+            Rgba([0, 0, 0, 255])
+        } else {
+            Rgba([255, 255, 255, 255])
+        }
+    });
+    let neutral = render_adjusted(dir.path(), "fine.png", &source, "fine-neutral.png", |r| r);
+    // Neutral fine-rotate must be a bit-identical pass-through.
+    let identity = render_adjusted(dir.path(), "fine.png", &source, "fine-identity.png", |r| {
+        PhotoRecipe {
+            fine_rotate: 0.0,
+            ..r
+        }
+    });
+    assert_eq!(neutral.as_raw(), identity.as_raw());
+
+    let rotated = render_adjusted(dir.path(), "fine.png", &source, "fine-45.png", |r| {
+        PhotoRecipe {
+            fine_rotate: 45.0,
+            ..r
+        }
+    });
+    // Clockwise 45°: the black left half rotates up, so top-centre is
+    // black and bottom-centre is white (edge-replicated corners aside).
+    assert!(
+        rotated.get_pixel(50, 12)[0] < 90,
+        "top-centre {:?}",
+        rotated.get_pixel(50, 12).0
+    );
+    assert!(
+        rotated.get_pixel(50, 87)[0] > 165,
+        "bottom-centre {:?}",
+        rotated.get_pixel(50, 87).0
+    );
+
+    // Composition with a quarter turn: total rotation is 90+45 CW, so
+    // the output's right-centre samples the source's top-left (black),
+    // where the neutral quarter-turn render samples its top-right.
+    let composed = render_adjusted(dir.path(), "fine.png", &source, "fine-quarter.png", |r| {
+        PhotoRecipe {
+            fine_rotate: 45.0,
+            quarter_turns: 1,
+            ..r
+        }
+    });
+    let quarter_only = render_adjusted(dir.path(), "fine.png", &source, "quarter-only.png", |r| {
+        PhotoRecipe {
+            quarter_turns: 1,
+            ..r
+        }
+    });
+    assert!(
+        composed.get_pixel(87, 50)[0] < 90,
+        "composed right-centre {:?}",
+        composed.get_pixel(87, 50).0
+    );
+    assert!(
+        quarter_only.get_pixel(87, 50)[0] > 165,
+        "quarter-only right-centre {:?}",
+        quarter_only.get_pixel(87, 50).0
+    );
+
+    // Out-of-range angle rejected.
+    let source_path = dir.path().join("fine.png");
+    let output = dir.path().join("fine-invalid.png");
+    assert!(photo_lab::render(
+        source_path.to_str().unwrap(),
+        output.to_str().unwrap(),
+        PhotoRecipe {
+            fine_rotate: 90.0,
+            ..recipe()
+        },
+        PhotoFormat::Png,
+        None
+    )
+    .is_err());
+    assert!(!output.exists());
+}
+
+#[test]
+fn perspective_vertical_converges_the_top_edge_and_neutral_is_identity() {
+    let dir = tempfile::tempdir().unwrap();
+    // White rectangle inset from all edges on black.
+    let source = RgbaImage::from_fn(160, 120, |x, y| {
+        if (40..120).contains(&x) && (20..100).contains(&y) {
+            Rgba([255, 255, 255, 255])
+        } else {
+            Rgba([0, 0, 0, 255])
+        }
+    });
+    let white_width = |image: &RgbaImage, y: u32| {
+        (0..image.width()).filter(|x| image.get_pixel(*x, y)[0] > 200).count()
+    };
+    let neutral = render_adjusted(dir.path(), "persp.png", &source, "persp-neutral.png", |r| r);
+    let keystone = render_adjusted(dir.path(), "persp.png", &source, "persp-up.png", |r| {
+        PhotoRecipe {
+            perspective_vertical: 1.0,
+            ..r
+        }
+    });
+    // Neutrally the rectangle is 80 px wide at both sample rows.
+    assert_eq!(white_width(&neutral, 30), 80);
+    assert_eq!(white_width(&neutral, 90), 80);
+    // +vertical: verticals converge — near the top the rectangle is
+    // measurably narrower than near the bottom.
+    let top = white_width(&keystone, 34);
+    let bottom = white_width(&keystone, 86);
+    assert!(
+        top + 8 < bottom,
+        "top width {top} must converge vs bottom width {bottom}"
+    );
+}
+
+#[test]
+fn sharpen_increases_checker_amplitude_and_nr_reduces_variance() {
+    let dir = tempfile::tempdir().unwrap();
+    let checker = RgbaImage::from_fn(64, 64, |x, y| {
+        let value = if (x + y) % 2 == 0 { 85 } else { 175 };
+        Rgba([value, value, value, 255])
+    });
+    let amplitude = |image: &RgbaImage| {
+        i16::from(image.get_pixel(21, 20)[0]) - i16::from(image.get_pixel(20, 20)[0])
+    };
+    let stddev = |image: &RgbaImage| {
+        let values: Vec<f64> = image.pixels().map(|p| f64::from(p[0])).collect();
+        let mean = values.iter().sum::<f64>() / values.len() as f64;
+        (values.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / values.len() as f64).sqrt()
+    };
+    let neutral = render_adjusted(dir.path(), "detail.png", &checker, "detail-neutral.png", |r| r);
+    let sharpened = render_adjusted(dir.path(), "detail.png", &checker, "detail-sharp.png", |r| {
+        PhotoRecipe {
+            sharpen_amount: 2.0,
+            sharpen_threshold: 0.0,
+            ..r
+        }
+    });
+    assert!(
+        amplitude(&sharpened) > amplitude(&neutral) + 15,
+        "sharpened amplitude {} vs neutral {}",
+        amplitude(&sharpened),
+        amplitude(&neutral)
+    );
+    // A high threshold gates the same edges off entirely.
+    let gated = render_adjusted(dir.path(), "detail.png", &checker, "detail-gated.png", |r| {
+        PhotoRecipe {
+            sharpen_amount: 2.0,
+            sharpen_threshold: 1.0,
+            ..r
+        }
+    });
+    assert_eq!(gated.as_raw(), neutral.as_raw());
+
+    let denoised = render_adjusted(dir.path(), "detail.png", &checker, "detail-nr.png", |r| {
+        PhotoRecipe {
+            luminance_nr: 1.0,
+            ..r
+        }
+    });
+    assert!(
+        stddev(&denoised) < stddev(&neutral) * 0.6,
+        "NR stddev {} vs neutral {}",
+        stddev(&denoised),
+        stddev(&neutral)
+    );
+
+    // Colour NR blends 1px red/green chroma toward the local mean.
+    // The pair is isoluminant under Rec.709 (pure red luma 0.2126;
+    // green 148/255 encodes to ~0.297 linear × 0.7152 ≈ 0.2126), so
+    // the neighbour gap is chroma, which colour NR replaces while
+    // preserving luminance.
+    let color_checker = RgbaImage::from_fn(64, 64, |x, _| {
+        if x % 2 == 0 {
+            Rgba([255, 0, 0, 255])
+        } else {
+            Rgba([0, 148, 0, 255])
+        }
+    });
+    let neighbour_gap = |image: &RgbaImage| {
+        let mut total = 0i32;
+        for x in 0..63u32 {
+            let a = image.get_pixel(x, 32).0;
+            let b = image.get_pixel(x + 1, 32).0;
+            for c in 0..3 {
+                total += i32::from((i16::from(a[c]) - i16::from(b[c])).abs());
+            }
+        }
+        total
+    };
+    let color_neutral =
+        render_adjusted(dir.path(), "cnr.png", &color_checker, "cnr-neutral.png", |r| r);
+    let color_nr = render_adjusted(dir.path(), "cnr.png", &color_checker, "cnr-on.png", |r| {
+        PhotoRecipe {
+            color_nr: 1.0,
+            ..r
+        }
+    });
+    assert!(
+        neighbour_gap(&color_nr) < neighbour_gap(&color_neutral) / 2,
+        "colour NR gap {} vs neutral {}",
+        neighbour_gap(&color_nr),
+        neighbour_gap(&color_neutral)
+    );
+}
+
+#[test]
+fn white_balance_and_mono_and_grading_apply_at_their_stages() {
+    let dir = tempfile::tempdir().unwrap();
+    let grey = RgbaImage::from_pixel(64, 64, Rgba([120, 120, 120, 255]));
+    let warm = render_adjusted(dir.path(), "wb.png", &grey, "wb-warm.png", |r| {
+        PhotoRecipe {
+            temp: 1.0,
+            ..r
+        }
+    });
+    let warm_pixel = warm.get_pixel(32, 32).0;
+    assert!(warm_pixel[0] > warm_pixel[2] + 15, "{warm_pixel:?}");
+    let tinted = render_adjusted(dir.path(), "wb.png", &grey, "wb-tint.png", |r| {
+        PhotoRecipe {
+            tint: 1.0,
+            ..r
+        }
+    });
+    let tinted_pixel = tinted.get_pixel(32, 32).0;
+    assert!(tinted_pixel[1] > tinted_pixel[0] + 8, "{tinted_pixel:?}");
+
+    // Mono mixer: channels collapse to one luma, and boosting the red
+    // weight brightens a pure-red pixel vs cutting it.
+    let halves = RgbaImage::from_fn(64, 32, |x, _| {
+        if x < 32 {
+            Rgba([210, 30, 30, 255])
+        } else {
+            Rgba([30, 210, 30, 255])
+        }
+    });
+    let mono = |name: &str, weights: [f32; 6]| {
+        render_adjusted(dir.path(), "mono.png", &halves, name, |r| {
+            PhotoRecipe {
+                mono_enabled: true,
+                mono_weights: weights,
+                ..r
+            }
+        })
+    };
+    let mono_neutral = mono("mono-neutral.png", [0.0; 6]);
+    let red_pixel = mono_neutral.get_pixel(16, 16).0;
+    assert_eq!(red_pixel[0], red_pixel[1]);
+    assert_eq!(red_pixel[1], red_pixel[2]);
+    let boosted = mono("mono-red-up.png", [1.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+    let cut = mono("mono-red-down.png", [-1.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+    assert!(
+        boosted.get_pixel(16, 16)[0] > cut.get_pixel(16, 16)[0] + 10,
+        "red-up {:?} vs red-down {:?}",
+        boosted.get_pixel(16, 16).0,
+        cut.get_pixel(16, 16).0
+    );
+
+    // Grading wheels (sliders): a shadows red tint moves dark pixels
+    // only; a highlights blue tint moves bright pixels only.
+    let bands = RgbaImage::from_fn(60, 60, |_, y| {
+        let value = [35u8, 120, 240][(y / 20) as usize];
+        Rgba([value, value, value, 255])
+    });
+    let shadow_tint = render_adjusted(dir.path(), "grade.png", &bands, "grade-shadow.png", |r| {
+        PhotoRecipe {
+            grading: PhotoGrading {
+                shadows: [1.0, 0.0, 0.0],
+                ..Default::default()
+            },
+            ..r
+        }
+    });
+    let dark = shadow_tint.get_pixel(30, 10).0;
+    let bright = shadow_tint.get_pixel(30, 50).0;
+    assert!(dark[0] > dark[1] + 8, "dark {dark:?}");
+    assert_eq!(bright[0], bright[1]);
+    let highlight_tint =
+        render_adjusted(dir.path(), "grade.png", &bands, "grade-highlight.png", |r| {
+            PhotoRecipe {
+                grading: PhotoGrading {
+                    highlights: [0.0, 0.0, 1.0],
+                    ..Default::default()
+                },
+                ..r
+            }
+        });
+    let bright = highlight_tint.get_pixel(30, 50).0;
+    let dark = highlight_tint.get_pixel(30, 10).0;
+    assert!(bright[2] > bright[0] + 8, "bright {bright:?}");
+    assert_eq!(dark[0], dark[2]);
+}
+
+#[test]
+fn png16_export_is_16_bit_tagged_srgb_and_legacy_json_defaults_neutral() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("depth.png");
+    RgbaImage::from_fn(32, 32, |x, y| Rgba([(x * 8) as u8, (y * 8) as u8, 128, 255]))
+        .save(&source)
+        .unwrap();
+    let output = dir.path().join("depth16.png");
+    photo_lab::render(
+        source.to_str().unwrap(),
+        output.to_str().unwrap(),
+        recipe(),
+        PhotoFormat::Png16,
+        None,
+    )
+    .unwrap();
+    let decoded = image::open(&output).unwrap();
+    assert!(matches!(decoded, image::DynamicImage::ImageRgba16(_)));
+    assert_eq!(decoded.dimensions(), (32, 32));
+    let bytes = std::fs::read(&output).unwrap();
+    for chunk in [b"sRGB".as_slice(), b"gAMA".as_slice(), b"cHRM".as_slice()] {
+        assert!(bytes.windows(4).any(|w| w == chunk), "missing {chunk:?}");
+    }
+    // The 8-bit PNG path stays 8-bit (and is tagged the same way).
+    let output8 = dir.path().join("depth8.png");
+    photo_lab::render(
+        source.to_str().unwrap(),
+        output8.to_str().unwrap(),
+        recipe(),
+        PhotoFormat::Png,
+        None,
+    )
+    .unwrap();
+    assert!(matches!(
+        image::open(&output8).unwrap(),
+        image::DynamicImage::ImageRgba8(_)
+    ));
+    assert!(std::fs::read(&output8)
+        .unwrap()
+        .windows(4)
+        .any(|w| w == b"gAMA"));
+
+    // Legacy JSON (none of the new keys) loads every new field neutral,
+    // and a brush mask with strokes loads with its points intact.
+    let legacy: PhotoRecipe = serde_json::from_value(serde_json::json!({
+        "crop": {"left": 0.0, "top": 0.0, "width": 1.0, "height": 1.0},
+        "quarter_turns": 0,
+        "flip_horizontal": false,
+        "flip_vertical": false,
+        "exposure": 0.0,
+        "contrast": 0.0,
+        "saturation": 0.0,
+        "warmth": 0.0,
+        "masks": [{
+            "shape": "brush", "center_x": 0.5, "center_y": 0.5, "size": 0.06,
+            "angle": 0.0, "feather": 0.5, "exposure": 1.0, "opacity": 1.0,
+            "strokes": [{"points": [[0.2, 0.3], [0.4, 0.3]]}, {"erase": true, "points": [[0.3, 0.3]]}]
+        }]
+    }))
+    .unwrap();
+    assert_eq!(legacy.fine_rotate, 0.0);
+    assert_eq!(legacy.temp, 0.0);
+    assert_eq!(legacy.sharpen_amount, 0.0);
+    assert!(!legacy.mono_enabled);
+    assert!(legacy.grading.is_neutral());
+    assert_eq!(legacy.masks[0].strokes.len(), 2);
+    assert!(legacy.masks[0].strokes[1].erase);
+    assert_eq!(legacy.masks[0].strokes[0].points[1], [0.4, 0.3]);
+
+    // Invalid new-field values are rejected without output.
+    for invalid in [
+        PhotoRecipe { temp: 2.0, ..recipe() },
+        PhotoRecipe { tint: f32::NAN, ..recipe() },
+        PhotoRecipe { sharpen_amount: 3.0, ..recipe() },
+        PhotoRecipe { luminance_nr: -0.5, ..recipe() },
+        PhotoRecipe { perspective_vertical: 1.5, ..recipe() },
+        PhotoRecipe {
+            mono_weights: [2.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            ..recipe()
+        },
+        PhotoRecipe {
+            grading: PhotoGrading {
+                shadows: [0.0, 0.0, 2.0],
+                ..Default::default()
+            },
+            ..recipe()
+        },
+    ] {
+        let invalid_out = dir.path().join("invalid-new.png");
+        assert!(photo_lab::render(
+            source.to_str().unwrap(),
+            invalid_out.to_str().unwrap(),
+            invalid,
+            PhotoFormat::Png,
+            None
+        )
+        .is_err());
+        assert!(!invalid_out.exists());
+    }
 }

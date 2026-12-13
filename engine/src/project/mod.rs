@@ -3,8 +3,10 @@
 //! Handles the serialization and persistence of project data,
 //! including timeline state, media references, and settings.
 
+pub mod archive;
 pub mod format;
 pub mod interop;
+pub mod otio_export;
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -26,6 +28,13 @@ pub struct Project {
     /// Optional for older files; contains edits that previously lived only in the engine.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub render_state: Option<ProjectRenderState>,
+    /// Timeline markers. These previously lived only in engine memory, so
+    /// they were lost on every restart and leaked across project switches.
+    /// `#[serde(default, skip_serializing_if = ...)]` keeps pre-marker
+    /// .epp files loading with an empty list and marker-free projects
+    /// byte-identical to before.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub markers: Vec<crate::effects::markers::Marker>,
 }
 
 impl Project {
@@ -42,6 +51,7 @@ impl Project {
             media_assets: Vec::new(),
             thumbnail_path: None,
             render_state: None,
+            markers: Vec::new(),
         }
     }
 
@@ -58,6 +68,7 @@ impl Project {
             media_assets: Vec::new(),
             thumbnail_path: None,
             render_state: None,
+            markers: Vec::new(),
         }
     }
 
@@ -230,6 +241,13 @@ pub struct ProjectSettings {
     /// where it defaults to full gain.
     #[serde(default = "default_master_volume")]
     pub master_volume: f32,
+    /// Export loudness-normalization target in LUFS (e.g. −14
+    /// streaming, −16 podcast, −23 broadcast EBU R128). `None` (Off)
+    /// is the default for projects saved before this setting existed:
+    /// the shared mix then applies no loudness gain at all. Saved
+    /// alongside the other settings in .epp files.
+    #[serde(default)]
+    pub loudness_target_lufs: Option<f32>,
 }
 
 impl ProjectSettings {
@@ -242,6 +260,16 @@ impl ProjectSettings {
         } else {
             1.0
         }
+    }
+
+    /// Loudness target safe to apply to a mix: `None` (Off) stays Off;
+    /// a finite stored value clamps to the supported −40…−8 LUFS
+    /// window; a non-finite stored value (corrupt/hand-edited files)
+    /// reads as Off instead of poisoning every sample with NaN.
+    pub fn sanitized_loudness_target_lufs(&self) -> Option<f32> {
+        self.loudness_target_lufs
+            .filter(|v| v.is_finite())
+            .map(|v| v.clamp(-40.0, -8.0))
     }
 
     /// Project canvases can be smaller than encoded video, but allocation must stay bounded.
@@ -276,6 +304,7 @@ impl Default for ProjectSettings {
             proxy_enabled: true,
             proxy_quality: ProxyQuality::Half,
             master_volume: 1.0,
+            loudness_target_lufs: None,
         }
     }
 }
@@ -285,8 +314,11 @@ impl Default for ProjectSettings {
 #[serde(rename_all = "snake_case")]
 pub enum ProxyQuality {
     Quarter,
-    Half,
     ThreeQuarter,
+    /// Unknown/newer quality strings deserialize as `Half` (the default)
+    /// instead of failing the load. Must stay last for serde's `other`.
+    #[serde(other)]
+    Half,
 }
 
 /// A media asset imported into the project
@@ -304,6 +336,19 @@ pub struct MediaAsset {
     pub bitrate: Option<u64>,
     pub import_date: i64,
     pub thumbnail_path: Option<String>,
+    /// Detected stream fps at import (probe); None when unknown.
+    #[serde(default)]
+    pub detected_fps: Option<f32>,
+    /// Resolved colour-matrix label at import ("709"/"601"/"2020"),
+    /// "" when unknown. What the clip inspector shows beside Auto.
+    #[serde(default)]
+    pub detected_color_matrix: String,
+    /// Resolved colour-range label at import ("limited"/"full").
+    #[serde(default)]
+    pub detected_color_range: String,
+    /// Detected display rotation (clockwise degrees) at import.
+    #[serde(default)]
+    pub detected_rotation_degrees: i32,
 }
 
 impl MediaAsset {
@@ -331,6 +376,10 @@ impl MediaAsset {
             bitrate: None,
             import_date: chrono::Utc::now().timestamp_millis(),
             thumbnail_path: None,
+            detected_fps: None,
+            detected_color_matrix: String::new(),
+            detected_color_range: String::new(),
+            detected_rotation_degrees: 0,
         }
     }
 
@@ -354,7 +403,10 @@ impl MediaAsset {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "snake_case")]
 pub enum MediaType {
-    Video,
     Audio,
     Image,
+    /// Unknown/newer media types deserialize as `Video` instead of
+    /// failing the load. Must stay last for serde's `other` fallback.
+    #[serde(other)]
+    Video,
 }

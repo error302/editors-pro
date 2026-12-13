@@ -21,8 +21,6 @@ void main() {
     expect(notifier.state.defaultCodec, 'H.264');
     expect(notifier.state.autoSaveIntervalMinutes, 10);
     expect(notifier.state.themeMode, 'system');
-    expect(notifier.state.proxyQuality, '480p');
-    expect(notifier.state.cacheSizeMb, 500);
   });
 
   test('invalid edits are rejected without changing saved defaults', () async {
@@ -34,7 +32,6 @@ void main() {
     await expectLater(notifier.setCodec('unsupported'), throwsArgumentError);
     await expectLater(notifier.setAutoSaveInterval(0), throwsArgumentError);
     await expectLater(notifier.setThemeMode('sepia'), throwsArgumentError);
-    await expectLater(notifier.setCacheSizeMb(-1), throwsArgumentError);
     expect(notifier.state.defaultResolution, '1080p');
     expect(prefs.containsKey('settings_default_resolution'), isFalse);
   });
@@ -132,6 +129,39 @@ void main() {
     expect(notifier.state.defaultFps, 30);
     expect(notifier.state.autoSaveIntervalMinutes, 1);
     expect(notifier.state.themeMode, 'system');
+  });
+
+  test('every exposed setting survives a restart round-trip', () async {
+    SharedPreferences.setMockInitialValues({});
+    final prefs = await SharedPreferences.getInstance();
+    final notifier = SettingsNotifier(prefs);
+    addTearDown(notifier.dispose);
+    await notifier.setResolution('720p');
+    await notifier.setDefaultFps(60);
+    await notifier.setCodec('H.265');
+    await notifier.setAutoSaveEnabled(false);
+    await notifier.setAutoSaveInterval(7);
+    await notifier.setThemeMode('dark');
+    await notifier.setExperimentalCloudSync(true);
+
+    final restarted = SettingsNotifier(prefs);
+    addTearDown(restarted.dispose);
+    expect(restarted.state.defaultResolution, '720p');
+    expect(restarted.state.defaultFps, 60);
+    expect(restarted.state.defaultCodec, 'H.265');
+    expect(restarted.state.autoSaveEnabled, isFalse);
+    expect(restarted.state.autoSaveIntervalMinutes, 7);
+    expect(restarted.state.themeMode, 'dark');
+    expect(restarted.state.themeModeEnum.toString(), 'ThemeMode.dark');
+    expect(restarted.state.experimentalCloudSync, isTrue);
+    // Raw keys/types the consumers read.
+    expect(prefs.getString('settings_default_resolution'), '720p');
+    expect(prefs.getDouble('settings_default_fps'), 60);
+    expect(prefs.getString('settings_default_codec'), 'H.265');
+    expect(prefs.getBool('settings_auto_save_enabled'), isFalse);
+    expect(prefs.getInt('settings_auto_save_interval'), 7);
+    expect(prefs.getString('settings_theme_mode'), 'dark');
+    expect(prefs.getBool('settings_experimental_cloud_sync'), isTrue);
   });
 
   test('supported fps survives persistence and invalid fps is rejected',

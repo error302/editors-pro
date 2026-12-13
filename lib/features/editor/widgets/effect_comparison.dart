@@ -47,6 +47,28 @@ class _EffectComparisonState extends State<EffectComparison> {
                 return const Center(
                     child: CircularProgressIndicator(color: Colors.white));
               }
+              if (frames.length != 2) {
+                // The bridge guarantees a before/after pair; anything
+                // else is shown through the same retry affordance as a
+                // load failure instead of indexing past the list.
+                return Center(
+                    child: TextButton.icon(
+                  onPressed: () {
+                    final retry = widget.load();
+                    setState(() {
+                      _frames = retry;
+                    });
+                  },
+                  icon: const Icon(Icons.refresh),
+                  label: const Text('Frame unavailable. Retry'),
+                ));
+              }
+              // Frame 0 is the clip without its effects, frame 1 with
+              // them (everything else — other layers, text, LUT — is
+              // common to both). When they are byte-identical the clip
+              // has no visible effect at this frame; say so instead of
+              // implying a Before/After difference the slider cannot show.
+              final identical = _sameBytes(frames[0], frames[1]);
               Widget image(int index) => Image.memory(
                     frames[index],
                     fit: BoxFit.contain,
@@ -55,6 +77,15 @@ class _EffectComparisonState extends State<EffectComparison> {
                         const Center(child: Text('Cannot display frame')),
                   );
               return Column(children: [
+                if (identical)
+                  const Padding(
+                    padding: EdgeInsets.fromLTRB(16, 12, 16, 0),
+                    child: Text(
+                      'No visible difference at this frame — this clip has no visible effects here.',
+                      textAlign: TextAlign.center,
+                      style: TextStyle(color: Colors.white70, fontSize: 13),
+                    ),
+                  ),
                 Expanded(child: LayoutBuilder(builder: (context, box) {
                   void move(Offset point) => setState(
                       () => _split = (point.dx / box.maxWidth).clamp(0.0, 1.0));
@@ -113,6 +144,14 @@ class _EffectComparisonState extends State<EffectComparison> {
           ),
         ),
       );
+}
+
+bool _sameBytes(Uint8List a, Uint8List b) {
+  if (a.length != b.length) return false;
+  for (var i = 0; i < a.length; i++) {
+    if (a[i] != b[i]) return false;
+  }
+  return true;
 }
 
 class _Reveal extends CustomClipper<Rect> {

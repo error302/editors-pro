@@ -30,8 +30,9 @@ class _FakeThumbnails extends EffectThumbnailService {
     required String clipId,
     required EffectThumbnailKind kind,
     required String gradeId,
-    double intensity = 1,
     required int timeMs,
+    double intensity = 1,
+    int revision = 0,
   }) async {
     requested.add('${kind.name}:$gradeId');
     return bytes;

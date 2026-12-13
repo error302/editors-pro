@@ -134,7 +134,10 @@ void main() {
                 find.byKey(const ValueKey('text-font')))
             .value,
         'Inter-Bold');
-    await tester.tap(find.byKey(const ValueKey('text-color-#00FF00')));
+    final colorSwatch = find.byKey(const ValueKey('text-color-#00FF00'));
+    await tester.ensureVisible(colorSwatch);
+    await tester.pumpAndSettle();
+    await tester.tap(colorSwatch);
     await tester.pump();
     expect(editor.updates.last, containsPair('content', 'Saved red title'));
     expect(editor.updates.last, containsPair('fontSize', 72.0));
@@ -258,7 +261,8 @@ class _RecordingEditor extends EditorNotifier {
       double? fontSize,
       String? colorHex,
       double? positionX,
-      double? positionY}) async {
+      double? positionY,
+      Map<String, dynamic>? styleExtras}) async {
     updates.add({
       'clipId': clipId,
       'content': content,
@@ -266,7 +270,8 @@ class _RecordingEditor extends EditorNotifier {
       'fontSize': fontSize,
       'colorHex': colorHex,
       'positionX': positionX,
-      'positionY': positionY
+      'positionY': positionY,
+      'styleExtras': styleExtras
     });
     return true;
   }

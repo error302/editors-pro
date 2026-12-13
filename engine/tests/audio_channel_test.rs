@@ -54,6 +54,8 @@ fn clip_audio_gain_and_mute_affect_only_the_selected_interval() {
         id: "audio".into(), file_path: source.to_str().unwrap().into(), file_name: "audio.wav".into(),
         media_type: "Audio".into(), duration_ms: Some(1000), width: None, height: None,
         file_size_bytes: 0, codec: None, bitrate: None,
+        detected_fps: None, detected_color_matrix: String::new(),
+        detected_color_range: String::new(), detected_rotation_degrees: 0,
     }).unwrap();
     let seed = |engine: &mut EditorsProEngine| {
         engine.set_audio_samples("audio", [0.4, -0.2].repeat(44100), 44100, 2);
@@ -62,8 +64,8 @@ fn clip_audio_gain_and_mute_affect_only_the_selected_interval() {
     let first = engine.add_clip(&track.id, "audio", 0, 500).unwrap();
     engine.add_clip(&track.id, "audio", 500, 500).unwrap();
     let baseline = engine.mix_audio_at_time(0, 1000).unwrap();
-    assert!(engine.set_clip_audio(&first.id, Some(f32::NAN), None).is_err());
-    engine.set_clip_audio(&first.id, Some(0.5), None).unwrap();
+    assert!(engine.set_clip_audio(&first.id, Some(f32::NAN), None, None).is_err());
+    engine.set_clip_audio(&first.id, Some(0.5), None, None).unwrap();
     let gain = engine.mix_audio_at_time(0, 1000).unwrap();
     // 30 ms cut-edge fades zero the first samples at each clip start, so
     // assert the gained value after the fade (100 ms in) instead of [0].
@@ -71,7 +73,7 @@ fn clip_audio_gain_and_mute_affect_only_the_selected_interval() {
     assert!(gained.chunks_exact(2).all(|frame| frame == [0.2_f32.tanh(), (-0.1_f32).tanh()]));
     assert_eq!(gain.samples_at_time(500, 500), baseline.samples_at_time(500, 500));
 
-    engine.set_clip_audio(&first.id, None, Some(true)).unwrap();
+    engine.set_clip_audio(&first.id, None, Some(true), None).unwrap();
     let muted = engine.mix_audio_at_time(0, 1000).unwrap();
     assert!(muted.samples_at_time(0, 500).iter().all(|sample| *sample == 0.0));
     assert_eq!(muted.samples_at_time(500, 500), baseline.samples_at_time(500, 500));
@@ -106,6 +108,8 @@ fn master_volume_scales_the_final_mix_once_and_persists_across_reopen() {
         id: "audio".into(), file_path: source.to_str().unwrap().into(), file_name: "audio.wav".into(),
         media_type: "Audio".into(), duration_ms: Some(1000), width: None, height: None,
         file_size_bytes: 0, codec: None, bitrate: None,
+        detected_fps: None, detected_color_matrix: String::new(),
+        detected_color_range: String::new(), detected_rotation_degrees: 0,
     }).unwrap();
     let seed = |engine: &mut EditorsProEngine| {
         engine.set_audio_samples("audio", [0.4, -0.2].repeat(44100), 44100, 2);
@@ -148,6 +152,124 @@ fn master_volume_scales_the_final_mix_once_and_persists_across_reopen() {
 }
 
 #[test]
+fn pitch_locked_slow_motion_keeps_pitch_tape_shifts_and_speed1_is_identical() {
+    use editors_pro_engine::{
+        api::{EditorsProEngine, MediaAssetInfo},
+        timeline::{speed_curve::SpeedCurve, track::TrackType},
+    };
+
+    // Zero-crossings per second on channel 0 over [start_ms, end_ms] of a
+    // 44.1 kHz stereo mix; monotonic mixer soft-clip (tanh) preserves it.
+    fn zcr_per_sec(samples: &[f32], start_ms: u64, end_ms: u64) -> f64 {
+        let at = |ms: u64| (ms * 44_100 / 1000 * 2) as usize;
+        let (lo, hi) = (at(start_ms), at(end_ms).min(samples.len()));
+        let mut crossings = 0usize;
+        let mut prev = 0.0f32;
+        for index in (lo..hi).step_by(2) {
+            let value = samples[index];
+            if index > lo && ((value < 0.0 && prev >= 0.0) || (value >= 0.0 && prev < 0.0)) {
+                crossings += 1;
+            }
+            prev = value;
+        }
+        crossings as f64 / ((end_ms - start_ms) as f64 / 1000.0)
+    }
+
+    let fixture = tempfile::tempdir().unwrap();
+    let source = fixture.path().join("tone.wav");
+    std::fs::File::create(&source).unwrap();
+    let mut engine = EditorsProEngine::new();
+    engine.initialize().unwrap();
+    engine.create_project("Pitch lock", None).unwrap();
+    let track = engine.add_track(TrackType::Audio, None).unwrap();
+    engine.restore_media_asset(MediaAssetInfo {
+        id: "tone".into(), file_path: source.to_str().unwrap().into(), file_name: "tone.wav".into(),
+        media_type: "Audio".into(), duration_ms: Some(1000), width: None, height: None,
+        file_size_bytes: 0, codec: None, bitrate: None,
+        detected_fps: None, detected_color_matrix: String::new(),
+        detected_color_range: String::new(), detected_rotation_degrees: 0,
+    }).unwrap();
+    // 1 s of 220 Hz stereo sine at 44.1 kHz.
+    let tone: Vec<f32> = (0..44_100)
+        .flat_map(|i| {
+            let v = (std::f64::consts::TAU * 220.0 * i as f64 / 44_100.0).sin() as f32 * 0.4;
+            [v, v]
+        })
+        .collect();
+    let seed = |engine: &mut EditorsProEngine| {
+        engine.set_audio_samples("tone", tone.clone(), 44_100, 2);
+    };
+    seed(&mut engine);
+    let clip = engine.add_clip(&track.id, "tone", 0, 1000).unwrap();
+
+    let baseline = engine.mix_audio_at_time(0, 1000).unwrap();
+    let base_zcr = zcr_per_sec(&baseline.samples, 200, 800);
+    assert!(base_zcr > 400.0 && base_zcr < 480.0, "220 Hz source ZCR/s = {base_zcr}");
+
+    // Speed 1.0: pitch_lock must not change a single sample.
+    engine.set_clip_audio(&clip.id, None, None, Some(true)).unwrap();
+    assert_eq!(
+        engine.mix_audio_at_time(0, 1000).unwrap().samples,
+        baseline.samples,
+        "pitch_lock at 1.0x must be bit-identical"
+    );
+    engine.set_clip_audio(&clip.id, None, None, Some(false)).unwrap();
+
+    // Retard to 0.5x: the clip retimes to 2000 ms of timeline.
+    engine.set_clip_speed_curve(&clip.id, SpeedCurve::constant(0.5)).unwrap();
+    let state = engine.get_timeline_state().unwrap();
+    let slowed = state.tracks.iter().flat_map(|t| &t.clips).find(|c| c.id == clip.id).unwrap();
+    assert_eq!(slowed.duration_ms, 2000, "0.5x retime must double the clip duration");
+    assert!(!slowed.pitch_lock);
+
+    // Unlocked (tape): same 2000 ms window, pitch down an octave.
+    let unlocked = engine.mix_audio_at_time(0, 2000).unwrap();
+    assert_eq!(unlocked.samples.len(), 2000 * 44_100 / 1000 * 2);
+    let tape_ratio = zcr_per_sec(&unlocked.samples, 400, 1600) / base_zcr;
+    assert!(
+        (0.42..0.58).contains(&tape_ratio),
+        "tape 0.5x ZCR ratio {tape_ratio:.3} (want ~0.5)"
+    );
+
+    // Pitch-locked: duration doubles, pitch stays.
+    engine.set_clip_audio(&clip.id, None, None, Some(true)).unwrap();
+    let locked = engine.mix_audio_at_time(0, 2000).unwrap();
+    assert_eq!(locked.samples.len(), 2000 * 44_100 / 1000 * 2);
+    let locked_ratio = zcr_per_sec(&locked.samples, 400, 1600) / base_zcr;
+    println!("0.5x pitch ratios: tape={tape_ratio:.3}, pitch-locked={locked_ratio:.3}");
+    assert!(
+        (0.85..=1.15).contains(&locked_ratio),
+        "pitch-locked 0.5x ZCR ratio {locked_ratio:.3} (want ~1.0)"
+    );
+    assert!(locked.samples.iter().all(|s| s.is_finite()));
+
+    // Chunked mixes (the shape export uses) slice the same cached
+    // full-clip render: no per-window phase resets, no join clicks
+    // beyond the mixer's intentional boundary fades.
+    let mut chunked = Vec::with_capacity(locked.samples.len());
+    for start in (0..2000).step_by(100) {
+        chunked.extend_from_slice(&engine.mix_audio_at_time(start, 100).unwrap().samples);
+    }
+    assert_eq!(chunked, locked.samples, "100 ms chunks must equal the whole-window mix");
+
+    // Undo/redo of the pitch toggle restores the exact renders.
+    engine.undo().unwrap();
+    assert_eq!(engine.mix_audio_at_time(0, 2000).unwrap().samples, unlocked.samples);
+    engine.redo().unwrap();
+    assert_eq!(engine.mix_audio_at_time(0, 2000).unwrap().samples, locked.samples);
+
+    // .epp round-trip: pitch_lock persists and still drives the mix.
+    let project = fixture.path().join("pitch.epp");
+    engine.save_project(project.to_str().unwrap()).unwrap();
+    engine.load_project(project.to_str().unwrap()).unwrap();
+    seed(&mut engine);
+    let reopened = engine.get_timeline_state().unwrap();
+    let clip_after = reopened.tracks.iter().flat_map(|t| &t.clips).find(|c| c.id == clip.id).unwrap();
+    assert!(clip_after.pitch_lock, "pitch_lock must survive .epp round-trip");
+    assert_eq!(engine.mix_audio_at_time(0, 2000).unwrap().samples, locked.samples);
+}
+
+#[test]
 fn legacy_project_settings_without_master_volume_default_to_full_gain() {
     use editors_pro_engine::project::ProjectSettings;
 
@@ -179,6 +301,8 @@ fn voiceover_ducks_background_across_chunks_and_survives_reopen() {
             media_type: "Audio".into(),
             duration_ms: Some(duration),
             width: None, height: None, file_size_bytes: 0, codec: None, bitrate: None,
+            detected_fps: None, detected_color_matrix: String::new(),
+            detected_color_range: String::new(), detected_rotation_degrees: 0,
         }).unwrap();
     }
     let seed = |engine: &mut EditorsProEngine| {
@@ -319,6 +443,205 @@ mod codecs {
         assert!((decoded.frame_count() as i64 - 18_000).abs() <= 1024, "Only one final AAC frame may be padded: {}", decoded.frame_count());
     }
 
+    /// Click-burst program: silence except a 10 ms full-scale burst
+    /// starting at `click_ms`. Onset detection on the decoded file
+    /// measures encoder-priming compensation end to end.
+    fn click_program(rate: u32, total_ms: u64, click_ms: u64) -> Vec<f32> {
+        let total = (rate as u64 * total_ms / 1000) as usize;
+        let start = (rate as u64 * click_ms / 1000) as usize;
+        let mut samples = vec![0.0f32; total * 2];
+        for i in 0..(rate as usize / 100) {
+            if start + i < total {
+                samples[(start + i) * 2] = 0.9;
+                samples[(start + i) * 2 + 1] = 0.9;
+            }
+        }
+        samples
+    }
+
+    fn burst_onset_frames(samples: &[f32]) -> Option<i64> {
+        samples
+            .chunks_exact(2)
+            .position(|frame| frame[0].abs() > 0.1 || frame[1].abs() > 0.1)
+            .map(|index| index as i64)
+    }
+
+    fn decoded_onset_offset(path: &Path, expected_frames: i64) -> (i64, usize) {
+        let mut decoder = AudioDecoder::new();
+        decoder.open(path.to_str().unwrap()).unwrap();
+        let decoded = decoder.decode_all(48_000, 2).unwrap();
+        let onset = burst_onset_frames(&decoded.samples)
+            .unwrap_or_else(|| panic!("no burst decoded from {}", path.display()));
+        (onset - expected_frames, decoded.frame_count())
+    }
+
+    fn file_contains(path: &Path, needle: &[u8]) -> bool {
+        let bytes = std::fs::read(path).unwrap();
+        bytes.windows(needle.len()).any(|window| window == needle)
+    }
+
+    /// AAC encoder-delay compensation, measured through the real
+    /// encoder + muxer + our decoder:
+    ///
+    /// * The native AAC encoder stamps its first packet
+    ///   `pts = -initial_padding` (-1024 samples); `AudioEncoder`
+    ///   reports it via `encoder_delay_samples()`.
+    /// * MP4/MOV muxer turns that into an `elst` edit list; the
+    ///   demuxer/decoder skip the priming. Decoded onset must land
+    ///   within a fraction of an AAC frame of where the click was
+    ///   fed in (measured: exactly 0 samples at t=0 and t=500 ms).
+    /// * Matroska has no edit list; the negative first pts is carried
+    ///   in block timestamps (ms) and `AudioDecoder` honours it by
+    ///   dropping the priming frames (before that fix the MKV onset
+    ///   was 1023 samples / 21.3 ms late; external players that only
+    ///   honour timestamps behave the same way, players that ignore
+    ///   both edit lists and negative timestamps hear ~21 ms late —
+    ///   a documented player-variance limitation, MP4/MOV delivery
+    ///   is exact for edit-list-aware players).
+    ///
+    /// Host FFmpeg has no libx264, so the MP4/MKV legs mux a native
+    /// mpeg4 video stream next to the real `AudioEncoder`; the video
+    /// codec is irrelevant to the audio signalling under test, and
+    /// the first video packet pts (0) is asserted for A/V alignment.
+    #[test]
+    fn aac_encoder_delay_is_signalled_and_trimmed_on_decode() {
+        ff::init().unwrap();
+        let directory = tempfile::tempdir().unwrap();
+
+        // --- audio-only M4A: click at 0 and at 500 ms ---
+        for click_ms in [0u64, 500] {
+            let path = directory.path().join(format!("click{click_ms}.m4a"));
+            let mut output = ff::format::output(&path).unwrap();
+            let mut encoder = AudioEncoder::new(48_000, 2, 192).unwrap();
+            encoder.add_stream(&mut output).unwrap();
+            assert_eq!(
+                encoder.encoder_delay_samples(),
+                1024,
+                "native AAC priming reported by the encoder context"
+            );
+            output.write_header().unwrap();
+            encoder
+                .encode_samples(&mut output, &click_program(48_000, 1000, click_ms))
+                .unwrap();
+            encoder.flush(&mut output).unwrap();
+            output.write_trailer().unwrap();
+            drop(output);
+
+            assert!(file_contains(&path, b"elst"), "MP4/MOV edit list must be written");
+            // First audio packet must carry the negative priming pts.
+            let mut input = ff::format::input(&path).unwrap();
+            let mut first_pts = None;
+            for (stream, packet) in input.packets() {
+                if stream.parameters().medium() == ff::media::Type::Audio {
+                    first_pts = packet.pts();
+                    break;
+                }
+            }
+            assert_eq!(first_pts, Some(-1024), "first AAC packet pts = -initial_padding");
+            drop(input);
+
+            let expected = (48_000u64 * click_ms / 1000) as i64;
+            let (offset, frames) = decoded_onset_offset(&path, expected);
+            println!("m4a click@{click_ms}ms: onset offset = {offset} samples");
+            assert!(
+                offset.abs() <= 256,
+                "decoded onset must track the fed click (offset {offset} samples)"
+            );
+            assert!(
+                (frames as i64 - 48_000).abs() <= 1024,
+                "decoded length stays within one AAC frame of the program: {frames}"
+            );
+        }
+
+        // --- MP4 and MKV with a video stream: click at 0 ---
+        for ext in ["mp4", "mkv"] {
+            let path = directory.path().join(format!("avclick.{ext}"));
+            let mut output = ff::format::output(&path).unwrap();
+            let vcodec = ff::encoder::find_by_name("mpeg4").expect("native mpeg4 video encoder");
+            let mut vstream = output.add_stream(vcodec).unwrap();
+            let vidx = vstream.index();
+            let mut venc = ff::codec::context::Context::new_with_codec(vcodec)
+                .encoder()
+                .video()
+                .unwrap();
+            venc.set_width(64);
+            venc.set_height(64);
+            venc.set_frame_rate(Some(ff::Rational::new(10, 1)));
+            venc.set_bit_rate(200_000);
+            venc.set_format(ff::format::Pixel::YUV420P);
+            venc.set_time_base(ff::Rational::new(1, 10));
+            vstream.set_time_base(ff::Rational::new(1, 10));
+            let venc = venc.open().unwrap();
+            vstream.set_parameters(&venc);
+            let mut aenc = AudioEncoder::new(48_000, 2, 192).unwrap();
+            aenc.add_stream(&mut output).unwrap();
+            output.write_header().unwrap();
+            let mut venc = venc;
+            for i in 0..10i64 {
+                let mut frame = ff::frame::Video::new(ff::format::Pixel::YUV420P, 64, 64);
+                frame.set_pts(Some(i));
+                for plane in 0..3 {
+                    for byte in frame.data_mut(plane).iter_mut() {
+                        *byte = 128;
+                    }
+                }
+                venc.send_frame(&frame).unwrap();
+                let otb = output.stream(vidx).unwrap().time_base();
+                let etb = venc.time_base();
+                let mut packet = ff::Packet::empty();
+                while venc.receive_packet(&mut packet).is_ok() {
+                    packet.set_stream(vidx);
+                    if packet.duration() <= 0 {
+                        packet.set_duration(1);
+                    }
+                    packet.rescale_ts(etb, otb);
+                    packet.write_interleaved(&mut output).unwrap();
+                }
+            }
+            aenc.encode_samples(&mut output, &click_program(48_000, 1000, 0))
+                .unwrap();
+            venc.send_eof().unwrap();
+            {
+                let otb = output.stream(vidx).unwrap().time_base();
+                let etb = venc.time_base();
+                let mut packet = ff::Packet::empty();
+                while venc.receive_packet(&mut packet).is_ok() {
+                    packet.set_stream(vidx);
+                    if packet.duration() <= 0 {
+                        packet.set_duration(1);
+                    }
+                    packet.rescale_ts(etb, otb);
+                    packet.write_interleaved(&mut output).unwrap();
+                }
+            }
+            aenc.flush(&mut output).unwrap();
+            output.write_trailer().unwrap();
+            drop(output);
+
+            if ext == "mp4" {
+                assert!(file_contains(&path, b"elst"), "MP4 edit list must be written");
+            }
+            // A/V alignment: first video packet presents at pts 0.
+            let mut input = ff::format::input(&path).unwrap();
+            let mut first_video_pts = None;
+            for (stream, packet) in input.packets() {
+                if stream.parameters().medium() == ff::media::Type::Video {
+                    first_video_pts = packet.pts();
+                    break;
+                }
+            }
+            assert_eq!(first_video_pts, Some(0), "first video packet pts must be 0");
+            drop(input);
+
+            let (offset, frames) = decoded_onset_offset(&path, 0);
+            println!("{ext} click@0: onset offset = {offset} samples, frames={frames}");
+            assert!(
+                offset.abs() <= 256,
+                "{ext} decoded onset must track t=0 (offset {offset} samples)"
+            );
+        }
+    }
+
     #[cfg(target_os = "android")]
     #[test]
     fn voiceover_ducking_survives_aac_export() {
@@ -395,8 +718,8 @@ mod codecs {
         assert!(tone(&decoded, 440, 540, 1, 880.0) > 0.06);
         assert!(tone(&decoded, 120, 220, 1, 880.0) < 0.015);
 
-        engine.set_clip_audio(&music_clip, Some(0.5), None).unwrap();
-        engine.set_clip_audio(&voice_clip, None, Some(true)).unwrap();
+        engine.set_clip_audio(&music_clip, Some(0.5), None, None).unwrap();
+        engine.set_clip_audio(&voice_clip, None, Some(true), None).unwrap();
         let output = fixture.path().join("clip-controls.mp4");
         assert!(engine.export_video(output.to_str().unwrap(), settings, &|_| {}).unwrap().success);
         decoder.open(output.to_str().unwrap()).unwrap();

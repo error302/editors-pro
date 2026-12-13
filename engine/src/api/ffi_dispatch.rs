@@ -242,7 +242,61 @@ fn leak_cstring(s: &str) -> *mut c_char {
 /// interactive engine, its export progress, or its cancellation state here.
 fn dispatch_saved_project(method: &str, args: &serde_json::Value) -> Option<String> {
     use crate::api::project_preview;
+    use crate::project::archive as project_archive;
+    use std::path::Path;
     match method {
+        // OTIO export from a saved .epp (never touches the active
+        // engine). Without an `epp_path` this falls through to the
+        // active-project `export_otio` in dispatch_method.
+        "export_otio" if args.get("epp_path").is_some() => {
+            let epp_path = args.get("epp_path").and_then(|v| v.as_str());
+            let output_path = args.get("output_path").and_then(|v| v.as_str());
+            Some(match (epp_path, output_path) {
+                (Some(epp), Some(out)) => to_json_string((|| -> Result<String, String> {
+                    let project = crate::project::Project::load_from_epp(Path::new(epp))?;
+                    let json = crate::project::otio_export::project_to_otio_json(&project);
+                    if let Some(parent) = Path::new(out).parent() {
+                        if !parent.as_os_str().is_empty() {
+                            std::fs::create_dir_all(parent).map_err(|e| {
+                                format!("Could not create OTIO export directory: {e}")
+                            })?;
+                        }
+                    }
+                    std::fs::write(out, json)
+                        .map_err(|e| format!("Could not write OTIO file: {e}"))?;
+                    Ok(out.to_string())
+                })()),
+                _ => to_json_err("missing 'epp_path' or 'output_path'"),
+            })
+        }
+        "export_project_archive" => Some(match serde_json::from_value::<
+            project_archive::ExportArchiveRequest,
+        >(args.clone())
+        {
+            Ok(request) => to_json_string(project_archive::export_archive_from_epp(
+                Path::new(&request.epp_path),
+                Path::new(&request.output_path),
+            )),
+            Err(error) => to_json_err(format!("Invalid archive export request: {error}")),
+        }),
+        "inspect_project_archive" => {
+            let path = args.get("archive_path").and_then(|v| v.as_str());
+            Some(match path {
+                Some(path) => to_json_string(project_archive::inspect_archive(Path::new(path))),
+                None => to_json_err("missing 'archive_path'"),
+            })
+        }
+        "import_project_archive" => Some(match serde_json::from_value::<
+            project_archive::ImportArchiveRequest,
+        >(args.clone())
+        {
+            Ok(request) => to_json_string(project_archive::import_archive(
+                Path::new(&request.archive_path),
+                Path::new(&request.destination_dir),
+                request.project_id.as_deref(),
+            )),
+            Err(error) => to_json_err(format!("Invalid archive import request: {error}")),
+        }),
         "inspect_saved_project" => Some(match args.get("project_path").and_then(|value| value.as_str()) {
             Some(path) => to_json_string(project_preview::inspect_saved_project(path)),
             None => to_json_err("missing 'project_path'"),
@@ -298,10 +352,15 @@ fn dispatch_method(
             let update = || -> Result<(), String> {
                 let clip_id = args.get("clip_id").and_then(|value| value.as_str())
                     .ok_or("missing 'clip_id'")?.to_owned();
-                api.update_text_overlay(clip_id,
+                api.update_text_overlay(clip_id.clone(),
                     optional_text_arg(args, "content")?, optional_text_arg(args, "font_family")?,
                     optional_float_arg(args, "font_size")?, optional_text_arg(args, "color_hex")?,
-                    optional_float_arg(args, "position_x")?, optional_float_arg(args, "position_y")?)
+                    optional_float_arg(args, "position_x")?, optional_float_arg(args, "position_y")?)?;
+                // Optional style-preset extras land as their own undo step.
+                match args.get("extras") {
+                    Some(extras) => api.set_text_extras(clip_id, extras.to_string()),
+                    None => Ok(()),
+                }
             };
             to_json_string(update())
         }
@@ -355,7 +414,54 @@ fn dispatch_method(
                     .map(|value| value as f32).ok_or("invalid clip volume")).transpose()?;
                 let muted = args.get("muted").map(|value|
                     value.as_bool().ok_or("invalid clip mute state")).transpose()?;
-                api.set_clip_audio(clip_id, volume, muted)
+                let pitch_lock = args.get("pitch_lock").map(|value|
+                    value.as_bool().ok_or("invalid clip pitch-lock state")).transpose()?;
+                api.set_clip_audio(clip_id, volume, muted, pitch_lock)
+            };
+            to_json_string(update())
+        }
+        "set_clip_frame_blend_slowmo" => {
+            let update = || {
+                let clip_id = args.get("clip_id").and_then(serde_json::Value::as_str)
+                    .ok_or("missing 'clip_id'")?;
+                let enabled = args.get("enabled").and_then(serde_json::Value::as_bool)
+                    .ok_or("missing or invalid 'enabled'")?;
+                api.set_clip_frame_blend_slowmo(clip_id, enabled)
+            };
+            to_json_string(update())
+        }
+        "estimate_multicam_audio_sync" => {
+            let estimate = || {
+                let reference_track_id = args.get("reference_track_id").and_then(serde_json::Value::as_str)
+                    .ok_or("missing 'reference_track_id'")?;
+                let target_track_id = args.get("target_track_id").and_then(serde_json::Value::as_str)
+                    .ok_or("missing 'target_track_id'")?;
+                api.estimate_multicam_audio_sync(reference_track_id, target_track_id)
+            };
+            to_json_string(estimate())
+        }
+        "shift_track_clips" => {
+            let shift = || {
+                let track_id = args.get("track_id").and_then(serde_json::Value::as_str)
+                    .ok_or("missing 'track_id'")?;
+                let shift_ms = args.get("shift_ms").and_then(serde_json::Value::as_i64)
+                    .ok_or("missing or invalid 'shift_ms'")?;
+                api.shift_track_clips(track_id, shift_ms)
+            };
+            to_json_string(shift())
+        }
+        "set_clip_interpretation" => {
+            let update = || {
+                let clip_id = args.get("clip_id").and_then(serde_json::Value::as_str)
+                    .ok_or("missing 'clip_id'")?;
+                let interpretation: crate::decoder::color_scaler::FootageInterpretation =
+                    serde_json::from_value(
+                        args.get("interpretation")
+                            .ok_or("missing 'interpretation'")?
+                            .clone(),
+                    )
+                    .map_err(|e| format!("invalid interpretation: {e}"))?;
+                api.set_clip_interpretation(clip_id, interpretation)
             };
             to_json_string(update())
         }
@@ -426,6 +532,14 @@ fn dispatch_method(
                 None => return to_json_err("missing 'path'"),
             };
             to_json_string(api.load_project(path))
+        }
+        "export_otio" => to_json_string(api.export_otio()),
+        "export_project_archive" if args.get("epp_path").is_none() => {
+            let output_path = match args.get("output_path").and_then(|v| v.as_str()) {
+                Some(p) => p.to_string(),
+                None => return to_json_err("missing 'output_path'"),
+            };
+            to_json_string(api.export_project_archive(output_path))
         }
         "get_project_info" => to_json_ok(&api.get_project_info()),
         "get_timeline_duration" => to_json_ok(&api.get_timeline_duration()),
@@ -665,6 +779,17 @@ fn dispatch_method(
             to_json_string::<()>(api.set_master_volume(volume))
         }
         "get_master_volume" => to_json_ok(&api.get_master_volume()),
+        "set_loudness_target_lufs" => {
+            let target_lufs = match args.get("target_lufs") {
+                Some(v) if !v.is_null() => match v.as_f64() {
+                    Some(n) => Some(n as f32),
+                    None => return to_json_err("invalid 'target_lufs'"),
+                },
+                _ => None,
+            };
+            to_json_string::<()>(api.set_loudness_target_lufs(target_lufs))
+        }
+        "get_loudness_target_lufs" => to_json_ok(&api.get_loudness_target_lufs()),
         "set_track_volume" => {
             let track_id = match args.get("track_id").and_then(|v| v.as_str()) {
                 Some(t) => t.to_string(),
@@ -766,7 +891,25 @@ fn dispatch_method(
             let position_y = parse_f32(args, "position_y");
             let start_ms = parse_u64(args, "start_ms");
             let duration_ms = parse_u64(args, "duration_ms");
-            to_json_string(api.add_text_clip(track_id, text, font_family, font_size, color_hex, position_x, position_y, start_ms, duration_ms))
+            let added = api.add_text_clip(track_id, text, font_family, font_size, color_hex, position_x, position_y, start_ms, duration_ms);
+            // Optional style-preset extras (background box, outline, shadow,
+            // animation) ride along as one JSON object; absent = plain text.
+            let styled = match (&added, args.get("extras")) {
+                (Ok(info), Some(extras)) => api.set_text_extras(info.id.clone(), extras.to_string()).map(|()| info.clone()),
+                _ => added,
+            };
+            to_json_string(styled)
+        }
+        "set_text_extras" => {
+            let clip_id = match args.get("clip_id").and_then(|v| v.as_str()) {
+                Some(c) => c.to_string(),
+                None => return to_json_err("missing 'clip_id'"),
+            };
+            let extras = match args.get("extras") {
+                Some(e) => e.to_string(),
+                None => return to_json_err("missing 'extras'"),
+            };
+            to_json_string::<()>(api.set_text_extras(clip_id, extras))
         }
         "set_text_position" => {
             let clip_id = match args.get("clip_id").and_then(|v| v.as_str()) {
@@ -1220,6 +1363,28 @@ fn dispatch_method(
 
         // Color scopes (engine/src/analysis/scopes.rs)
         "timeline_scopes" => to_json_string(api.timeline_scopes(parse_u64(args, "time_ms"))),
+        "match_clip_color" => {
+            let reference_clip_id = match args.get("reference_clip_id").and_then(|v| v.as_str()) {
+                Some(c) => c.to_string(),
+                None => return to_json_err("missing 'reference_clip_id'"),
+            };
+            let target_clip_id = match args.get("target_clip_id").and_then(|v| v.as_str()) {
+                Some(c) => c.to_string(),
+                None => return to_json_err("missing 'target_clip_id'"),
+            };
+            to_json_string(api.match_clip_color(
+                reference_clip_id,
+                target_clip_id,
+                parse_u64(args, "at_time_ms"),
+            ))
+        }
+        "auto_balance_clip" => {
+            let clip_id = match args.get("clip_id").and_then(|v| v.as_str()) {
+                Some(c) => c.to_string(),
+                None => return to_json_err("missing 'clip_id'"),
+            };
+            to_json_string(api.auto_balance_clip(clip_id, parse_u64(args, "at_time_ms")))
+        }
         "compute_scopes" => {
             let frame_b64 = args.get("frame").and_then(|v| v.as_str()).unwrap_or("");
             let width = args.get("width").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
@@ -1572,6 +1737,11 @@ fn dispatch_method(
                 }
                 None => to_json_err(String::from("invalid base64 samples")),
             }
+        }
+
+        // Whole-timeline loudness measurement (same pass normalization uses).
+        "measure_timeline_loudness" => {
+            to_json_string(api.measure_timeline_loudness())
         }
 
         // Get the last computed loudness reading (null if no audio analyzed).

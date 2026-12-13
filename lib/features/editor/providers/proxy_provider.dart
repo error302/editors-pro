@@ -8,8 +8,10 @@ import 'dart:developer' as developer;
 
 import 'package:editors_pro/src/rust/api/bridge_api.dart' show ProxyInfo;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 import '../../../core/services/engine_service.dart';
+import '../../onboarding/providers/onboarding_provider.dart';
 
 // ─── Data Classes ──────────────────────────────────────────────────
 
@@ -166,7 +168,35 @@ class ProxyInfoData {
 /// All methods call the engine bridge API and update the state
 /// accordingly.  Errors are caught and stored in [ProxyState.errorMessage].
 class ProxyNotifier extends StateNotifier<ProxyState> {
-  ProxyNotifier() : super(const ProxyState());
+  ProxyNotifier({SharedPreferences? prefs})
+      : _prefs = prefs,
+        super(_initialState(prefs));
+
+  final SharedPreferences? _prefs;
+
+  static const _qualityKey = 'proxy_quality';
+  static const _autoProxyKey = 'proxy_auto_enabled';
+  static const _qualities = ['Off', '360p', '480p', '720p'];
+
+  /// The engine keeps proxy settings only in memory (they reset on every
+  /// app start), so the persisted preference is the source of truth:
+  /// it seeds the initial state and is re-applied to the engine by
+  /// [loadSettings]. Without prefs (some tests) the engine is trusted.
+  static ProxyState _initialState(SharedPreferences? prefs) {
+    if (prefs == null) return const ProxyState();
+    final storedQuality = prefs.get(_qualityKey);
+    final quality = storedQuality is String
+        ? _qualities.firstWhere(
+            (q) => q.toLowerCase() == storedQuality.toLowerCase(),
+            orElse: () => '480p',
+          )
+        : '480p';
+    final storedAuto = prefs.get(_autoProxyKey);
+    return ProxyState(
+      quality: quality,
+      autoProxyEnabled: storedAuto is bool ? storedAuto : true,
+    );
+  }
 
   /// Load current settings from the engine.
   Future<void> loadSettings() async {
@@ -174,21 +204,35 @@ class ProxyNotifier extends StateNotifier<ProxyState> {
       final engine = EngineService.instance;
       if (!engine.isInitialized) return;
 
-      final quality = await engine.getProxyQuality();
-      final autoProxy = await engine.isAutoProxyEnabled();
+      if (_prefs != null) {
+        // Re-apply the persisted preference: a fresh engine starts at its
+        // defaults (480p / auto-proxy on) regardless of past sessions.
+        await engine.setProxyQuality(state.quality);
+        await engine.setAutoProxy(state.autoProxyEnabled);
+      }
+
       final count = await engine.getProxyCount();
       final cacheSize = await engine.getProxyCacheSize();
       final pending = await engine.getPendingProxyCount();
 
       if (!mounted) return;
-      state = state.copyWith(
-        quality: quality,
-        autoProxyEnabled: autoProxy,
-        activeProxyCount: count,
-        pendingProxyCount: pending,
-        isGenerating: pending > 0,
-        cacheSizeBytes: cacheSize,
-      );
+      if (_prefs == null) {
+        state = state.copyWith(
+          quality: await engine.getProxyQuality(),
+          autoProxyEnabled: await engine.isAutoProxyEnabled(),
+          activeProxyCount: count,
+          pendingProxyCount: pending,
+          isGenerating: pending > 0,
+          cacheSizeBytes: cacheSize,
+        );
+      } else {
+        state = state.copyWith(
+          activeProxyCount: count,
+          pendingProxyCount: pending,
+          isGenerating: pending > 0,
+          cacheSizeBytes: cacheSize,
+        );
+      }
     } catch (e) {
       developer.log(
         'loadSettings failed: $e',
@@ -199,41 +243,100 @@ class ProxyNotifier extends StateNotifier<ProxyState> {
 
   /// Set the proxy quality level.
   ///
-  /// Valid values: "Off", "360p", "480p", "720p"
-  Future<void> setQuality(String quality) async {
+  /// Valid values: "Off", "360p", "480p", "720p" (matching the engine's
+  /// `display_name`/`from_str_lossy` spellings). Returns `true` only when
+  /// the preference was persisted and, if the engine is up, verified there
+  /// by reading it back — `EngineService` swallows bridge errors, so the
+  /// read-back is what makes failures visible instead of fake success.
+  /// When the engine is not initialized yet the preference is still saved
+  /// and applied by the next [loadSettings].
+  Future<bool> setQuality(String quality) async {
+    if (!_qualities.contains(quality)) {
+      if (mounted) {
+        state = state.copyWith(
+          errorMessage: 'Unknown proxy quality: $quality',
+        );
+      }
+      return false;
+    }
     try {
       final engine = EngineService.instance;
-      if (!engine.isInitialized) return;
-
-      await engine.setProxyQuality(quality);
-      if (!mounted) return;
-      state = state.copyWith(quality: quality);
+      if (engine.isInitialized) {
+        await engine.setProxyQuality(quality);
+        final applied = await engine.getProxyQuality();
+        if (applied.toLowerCase() != quality.toLowerCase()) {
+          if (mounted) {
+            state = state.copyWith(
+              errorMessage: 'Failed to set proxy quality.',
+            );
+          }
+          return false;
+        }
+      }
+      final prefs = _prefs;
+      if (prefs != null && !await prefs.setString(_qualityKey, quality)) {
+        if (engine.isInitialized) {
+          // Best-effort rollback so the engine does not keep a quality
+          // the UI/prefs rejected.
+          await engine.setProxyQuality(state.quality);
+        }
+        if (mounted) {
+          state = state.copyWith(
+            errorMessage: 'Could not save proxy quality.',
+          );
+        }
+        return false;
+      }
+      if (!mounted) return true;
+      state = state.copyWith(quality: quality, clearError: true);
+      return true;
     } catch (e) {
-      developer.log(
-        'setQuality failed: $e',
-        name: 'ProxyNotifier',
-      );
-      if (!mounted) return;
-      state = state.copyWith(errorMessage: 'Failed to set quality: $e');
+      developer.log('setQuality failed: $e', name: 'ProxyNotifier');
+      if (mounted) {
+        state = state.copyWith(errorMessage: 'Failed to set quality: $e');
+      }
+      return false;
     }
   }
 
-  /// Enable or disable automatic proxy generation on import.
-  Future<void> setAutoProxy(bool enabled) async {
+  /// Enable or disable automatic proxy generation on import. Returns
+  /// `true` only when persisted and (engine up) verified by read-back;
+  /// see [setQuality].
+  Future<bool> setAutoProxy(bool enabled) async {
     try {
       final engine = EngineService.instance;
-      if (!engine.isInitialized) return;
-
-      await engine.setAutoProxy(enabled);
-      if (!mounted) return;
-      state = state.copyWith(autoProxyEnabled: enabled);
+      if (engine.isInitialized) {
+        await engine.setAutoProxy(enabled);
+        if (await engine.isAutoProxyEnabled() != enabled) {
+          if (mounted) {
+            state = state.copyWith(
+              errorMessage: 'Failed to toggle auto-proxy.',
+            );
+          }
+          return false;
+        }
+      }
+      final prefs = _prefs;
+      if (prefs != null && !await prefs.setBool(_autoProxyKey, enabled)) {
+        if (engine.isInitialized) {
+          await engine.setAutoProxy(state.autoProxyEnabled);
+        }
+        if (mounted) {
+          state = state.copyWith(
+            errorMessage: 'Could not save auto-proxy setting.',
+          );
+        }
+        return false;
+      }
+      if (!mounted) return true;
+      state = state.copyWith(autoProxyEnabled: enabled, clearError: true);
+      return true;
     } catch (e) {
-      developer.log(
-        'setAutoProxy failed: $e',
-        name: 'ProxyNotifier',
-      );
-      if (!mounted) return;
-      state = state.copyWith(errorMessage: 'Failed to toggle auto-proxy: $e');
+      developer.log('setAutoProxy failed: $e', name: 'ProxyNotifier');
+      if (mounted) {
+        state = state.copyWith(errorMessage: 'Failed to toggle auto-proxy: $e');
+      }
+      return false;
     }
   }
 
@@ -349,14 +452,24 @@ class ProxyNotifier extends StateNotifier<ProxyState> {
 
       await engine.clearProxyCache();
 
-      if (!mounted) return true;
+      // EngineService.clearProxyCache swallows bridge failures and
+      // returns 0, so success is verified by re-reading the cache size:
+      // only report success when the engine now agrees it is empty.
+      final size = await engine.getProxyCacheSize();
+      final count = await engine.getProxyCount();
+      final pending = await engine.getPendingProxyCount();
+      final cleared = size == 0;
+      if (!mounted) return cleared;
       state = state.copyWith(
-        activeProxyCount: 0,
-        pendingProxyCount: 0,
-        cacheSizeBytes: 0,
-        proxyInfo: {},
+        activeProxyCount: count,
+        pendingProxyCount: pending,
+        isGenerating: pending > 0,
+        cacheSizeBytes: size,
+        proxyInfo: cleared ? {} : state.proxyInfo,
+        clearError: cleared,
+        errorMessage: cleared ? null : 'Failed to clear cache',
       );
-      return true;
+      return cleared;
     } catch (e) {
       developer.log(
         'clearProxyCache failed: $e',
@@ -397,6 +510,18 @@ class ProxyNotifier extends StateNotifier<ProxyState> {
 // ─── Provider ──────────────────────────────────────────────────────
 
 /// Provider that exposes [ProxyNotifier] and the current [ProxyState].
+///
+/// Uses the app's SharedPreferences when the top-level scope provides it
+/// (production `main.dart` does); in tests without that override the
+/// notifier falls back to engine-only state instead of throwing.
 final proxyProvider = StateNotifierProvider<ProxyNotifier, ProxyState>(
-  (ref) => ProxyNotifier(),
+  (ref) {
+    SharedPreferences? prefs;
+    try {
+      prefs = ref.read(sharedPreferencesProvider);
+    } catch (_) {
+      prefs = null;
+    }
+    return ProxyNotifier(prefs: prefs);
+  },
 );

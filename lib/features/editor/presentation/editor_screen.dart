@@ -9,6 +9,7 @@ import 'dart:typed_data' show ByteData, Endian, Uint8List;
 // Phase F.3 + F.4 + F.5: top-level FFI wrappers
 import 'package:editors_pro/src/rust/api/bridge_api.dart'
     show
+        AutoBalanceParams,
         applyEqToSamples,
         markersAdd,
         markersGet,
@@ -21,6 +22,7 @@ import 'package:editors_pro/src/rust/api/bridge_api.dart'
         getTrackEqSettings,
         setAudioSamples,
         getCurrentLoudness,
+        measureTimelineLoudness,
         setActiveLut,
         clearActiveLut,
         getActiveLut;
@@ -1306,7 +1308,58 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
       autoRefresh: false,
       isStale: _scopesData != null && _scopesAppliedKey != key,
       onRequestRefresh: () => _refreshScopes(context),
+      onAutoBalance: () => _applyAutoBalance(context),
+      autoBalanceDisabledReason: _autoBalanceDisabledReason(state),
     );
+  }
+
+  /// Why one-tap auto-balance is unavailable right now, or null when
+  /// it can run: needs a target clip (selection or playhead), a
+  /// measured frame, and paused playback (the engine re-measures the
+  /// composed frame, which races the live preview while playing).
+  String? _autoBalanceDisabledReason(EditorState state) {
+    if (state.isPlaying) return 'Pause playback to auto-balance';
+    if (state.selectedClipId == null) {
+      final project = ref.read(currentProjectProvider);
+      final timeMs = state.currentTimeMs;
+      final hasPlayheadClip = project?.tracks.any((track) =>
+              track.trackType == TrackType.video &&
+              !track.locked &&
+              track.visible &&
+              track.clips.any((clip) =>
+                  !clip.locked &&
+                  timeMs >= clip.startMs &&
+                  timeMs < clip.startMs + clip.durationMs)) ??
+          false;
+      if (!hasPlayheadClip) {
+        return 'Select a clip or move the playhead over one';
+      }
+    }
+    if (_scopesData == null || scopesDataIsEmpty(_scopesData!)) {
+      return 'No frame measured yet — tap Refresh';
+    }
+    return null;
+  }
+
+  Future<void> _applyAutoBalance(BuildContext context) async {
+    final messenger = ScaffoldMessenger.of(context);
+    final AutoBalanceParams? params =
+        await ref.read(editorProvider.notifier).applyAutoBalance();
+    if (!context.mounted) return;
+    if (params == null) {
+      messenger.showSnackBar(SnackBar(
+          content: Text(ref.read(editorProvider).lastError ??
+              'Auto balance failed')));
+    } else if (params.isNearNeutral) {
+      messenger.showSnackBar(SnackBar(
+          content: Text(
+              'Already balanced — median luma ${params.medianLuma.round()}/255')));
+    } else {
+      messenger.showSnackBar(SnackBar(
+          content: Text(
+              'Auto balance applied — median luma ${params.medianLuma.round()}/255 '
+              'driven toward 118/255${params.shadowsLift ? ', shadows lifted' : ''}')));
+    }
   }
 
   String _scopesKeyFor(EditorState state) =>
@@ -1459,8 +1512,11 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
             await _deleteMarker(markerId);
           },
           onJumpToMarker: (markerId) {
-            final marker = markers.firstWhere((m) => m.id == markerId);
-            _seekToMs(marker.timeMs);
+            // The marker may have been deleted after this list was
+            // built; a stale jump is a no-op, not a crash.
+            final marker =
+                markers.where((m) => m.id == markerId).firstOrNull;
+            if (marker != null) _seekToMs(marker.timeMs);
           },
         );
       },
@@ -2935,6 +2991,10 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
                   fileSizeBytes: assetInfo.fileSizeBytes.toInt(),
                   codec: assetInfo.codec,
                   bitrate: assetInfo.bitrate?.toInt(),
+                  detectedFps: assetInfo.detectedFps,
+                  detectedColorMatrix: assetInfo.detectedColorMatrix,
+                  detectedColorRange: assetInfo.detectedColorRange,
+                  detectedRotationDegrees: assetInfo.detectedRotationDegrees,
                 );
             importedCount++;
 
@@ -3473,9 +3533,24 @@ class _LoudnessMeterDialogState extends State<_LoudnessMeterDialog> {
                   Expanded(
                     child: Text(
                       'Reads from the engine audio cache. Play the timeline '
-                      'to populate; loudness updates every 500ms.',
+                      'or tap Measure timeline for the integrated reading.',
                       style: TextStyle(fontSize: 11, color: Colors.grey[600]),
                     ),
+                  ),
+                  TextButton.icon(
+                    onPressed: () async {
+                      try {
+                        await measureTimelineLoudness();
+                        await _refresh();
+                      } catch (e) {
+                        developer.log(
+                          'measure timeline loudness failed: $e',
+                          name: 'LoudnessMeter',
+                        );
+                      }
+                    },
+                    icon: const Icon(Icons.straighten, size: 16),
+                    label: const Text('Measure timeline'),
                   ),
                 ],
               ),

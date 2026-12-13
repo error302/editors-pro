@@ -105,29 +105,59 @@ impl EppFormat {
         let manifest_json = serde_json::to_string_pretty(&manifest)
             .map_err(|e| format!("Manifest serialization failed: {}", e))?;
 
-        // Atomic write: write to a temp file first, then rename
-        let temp_path = path.with_extension("epp.tmp");
+        // Atomic write: write to a uniquely named temp file in the same
+        // directory, fsync, then rename over the destination. A unique
+        // name (pid + uuid) means two overlapping saves to the same path
+        // can never share a half-written temp file; a kill mid-save
+        // leaves either the old .epp or a complete new one, never a
+        // truncated destination.
+        let file_stem = path
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "project".to_string());
+        let temp_path = path.with_file_name(format!(
+            "{}.{}.{}.epp.tmp",
+            file_stem,
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        // Best-effort sweep of the legacy deterministic temp name left by
+        // a killed save from an older build.
+        let _ = std::fs::remove_file(path.with_extension("epp.tmp"));
 
-        let file = std::fs::File::create(&temp_path)
-            .map_err(|e| format!("Failed to create temp file: {}", e))?;
-        let mut zip = zip::ZipWriter::new(file);
-        let options = zip::write::SimpleFileOptions::default()
-            .compression_method(zip::CompressionMethod::Deflated);
+        let write_result = (|| -> Result<(), String> {
+            let file = std::fs::File::create(&temp_path)
+                .map_err(|e| format!("Failed to create temp file: {}", e))?;
+            let mut zip = zip::ZipWriter::new(file);
+            let options = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
 
-        // Write project data
-        zip.start_file("project.json", options)
-            .map_err(|e| format!("Failed to create project.json entry: {}", e))?;
-        zip.write_all(json.as_bytes())
-            .map_err(|e| format!("Failed to write project.json: {}", e))?;
+            // Write project data
+            zip.start_file("project.json", options)
+                .map_err(|e| format!("Failed to create project.json entry: {}", e))?;
+            zip.write_all(json.as_bytes())
+                .map_err(|e| format!("Failed to write project.json: {}", e))?;
 
-        // Write manifest
-        zip.start_file("manifest.json", options)
-            .map_err(|e| format!("Failed to create manifest.json entry: {}", e))?;
-        zip.write_all(manifest_json.as_bytes())
-            .map_err(|e| format!("Failed to write manifest.json: {}", e))?;
+            // Write manifest
+            zip.start_file("manifest.json", options)
+                .map_err(|e| format!("Failed to create manifest.json entry: {}", e))?;
+            zip.write_all(manifest_json.as_bytes())
+                .map_err(|e| format!("Failed to write manifest.json: {}", e))?;
 
-        zip.finish()
-            .map_err(|e| format!("Failed to finalize zip: {}", e))?;
+            let finished = zip
+                .finish()
+                .map_err(|e| format!("Failed to finalize zip: {}", e))?;
+            // Flush the archive bytes to storage before the rename so a
+            // power loss cannot publish a zero-length/partial .epp.
+            finished
+                .sync_all()
+                .map_err(|e| format!("Failed to flush project file: {}", e))?;
+            Ok(())
+        })();
+        if let Err(error) = write_result {
+            let _ = std::fs::remove_file(&temp_path);
+            return Err(error);
+        }
 
         // Atomic rename
         std::fs::rename(&temp_path, path)
@@ -167,28 +197,33 @@ impl EppFormat {
             let manifest: EppManifest = serde_json::from_str(&manifest_json)
                 .map_err(|e| format!("Failed to parse manifest.json: {}", e))?;
 
+            // Integrity is enforced, not merely logged: a checksum or
+            // size mismatch means the bytes on disk are not the bytes that
+            // were saved, and silently opening such a project risks
+            // editing (and re-saving) corrupted state as if it were the
+            // user's work. Legacy archives without a manifest keep the
+            // skip-path below.
             let expected_checksum = u32::from_str_radix(&manifest.checksum, 16)
-                .unwrap_or(0);
+                .map_err(|_| "Corrupt .epp file: manifest checksum is not valid hex".to_string())?;
 
             let actual_crc32 = u32::from_str_radix(&actual_checksum, 16)
                 .unwrap_or(0);
 
-            if expected_checksum != 0 && actual_crc32 != expected_checksum {
-                log::warn!(
-                    "CRC32 mismatch in .epp file: expected {:08x}, got {:08x}. File may be corrupted.",
+            if actual_crc32 != expected_checksum {
+                return Err(format!(
+                    "Corrupt .epp file: CRC32 mismatch (manifest {:08x}, data {:08x}). The project file may be damaged.",
                     expected_checksum, actual_crc32
-                );
-                // We still load the project but warn about corruption (graceful degradation)
-            } else {
-                log::info!("CRC32 checksum verified: {}", actual_checksum);
+                ));
             }
+            log::info!("CRC32 checksum verified: {}", actual_checksum);
 
             // Verify data size
             if manifest.data_size != json.len() as u64 {
-                log::warn!(
-                    "Data size mismatch in .epp file: expected {} bytes, got {} bytes",
-                    manifest.data_size, json.len()
-                );
+                return Err(format!(
+                    "Corrupt .epp file: size mismatch (manifest {} bytes, project data {} bytes)",
+                    manifest.data_size,
+                    json.len()
+                ));
             }
         } else {
             log::info!("No manifest.json found in archive (legacy format), skipping CRC32 check");
@@ -299,5 +334,78 @@ mod tests {
         assert_eq!(deserialized.version, 1);
         assert_eq!(deserialized.checksum, "abcdef01");
         assert_eq!(deserialized.data_size, 1024);
+    }
+
+    fn write_epp_with_manifest(
+        path: &std::path::Path,
+        project_json: &str,
+        manifest_checksum: &str,
+        manifest_size: u64,
+    ) {
+        let manifest = EppManifest {
+            version: FORMAT_VERSION,
+            checksum: manifest_checksum.to_string(),
+            engine_version: env!("CARGO_PKG_VERSION").to_string(),
+            data_size: manifest_size,
+        };
+        let manifest_json = serde_json::to_string_pretty(&manifest).unwrap();
+        let file = std::fs::File::create(path).unwrap();
+        let mut zip = zip::ZipWriter::new(file);
+        let options = zip::write::SimpleFileOptions::default();
+        zip.start_file("project.json", options).unwrap();
+        zip.write_all(project_json.as_bytes()).unwrap();
+        zip.start_file("manifest.json", options).unwrap();
+        zip.write_all(manifest_json.as_bytes()).unwrap();
+        zip.finish().unwrap();
+    }
+
+    #[test]
+    fn crc_mismatch_is_an_honest_error_not_a_silent_load() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("corrupt.epp");
+        let format = EppFormat::from_project(&super::super::Project::new("CRC victim"));
+        let json = serde_json::to_string_pretty(&format).unwrap();
+        write_epp_with_manifest(&path, &json, "deadbeef", json.len() as u64);
+        let error = EppFormat::load(&path).err().expect("CRC mismatch must fail");
+        assert!(error.contains("CRC32 mismatch"), "unexpected error: {error}");
+    }
+
+    #[test]
+    fn size_mismatch_is_an_honest_error() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("corrupt.epp");
+        let format = EppFormat::from_project(&super::super::Project::new("Size victim"));
+        let json = serde_json::to_string_pretty(&format).unwrap();
+        let checksum = compute_checksum(json.as_bytes());
+        write_epp_with_manifest(&path, &json, &checksum, (json.len() + 1) as u64);
+        let error = EppFormat::load(&path).err().expect("size mismatch must fail");
+        assert!(error.contains("size mismatch"), "unexpected error: {error}");
+    }
+
+    #[test]
+    fn truncated_epp_fails_without_panicking() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("truncated.epp");
+        let format = EppFormat::from_project(&super::super::Project::new("Truncated"));
+        format.save(&path).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        std::fs::write(&path, &bytes[..bytes.len() / 2]).unwrap();
+        assert!(EppFormat::load(&path).is_err());
+    }
+
+    #[test]
+    fn save_never_leaves_temp_files_behind() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("clean.epp");
+        let format = EppFormat::from_project(&super::super::Project::new("Clean"));
+        format.save(&path).unwrap();
+        // Overwrite save (the rename-over-existing path) also stays tidy.
+        format.save(&path).unwrap();
+        let names: Vec<String> = std::fs::read_dir(temp.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec!["clean.epp".to_string()], "temp files left behind: {names:?}");
+        assert!(EppFormat::load(&path).is_ok());
     }
 }

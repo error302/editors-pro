@@ -65,6 +65,10 @@ class ProjectInfo {
   /// when the engine response predates the field.
   final double masterVolume;
 
+  /// Persisted loudness-normalization target in LUFS, or null (Off)
+  /// when the engine response predates the field or it is unset.
+  final double? loudnessTargetLufs;
+
   const ProjectInfo({
     required this.id,
     required this.name,
@@ -75,6 +79,7 @@ class ProjectInfo {
     this.trackCount = 0,
     this.mediaCount = 0,
     this.masterVolume = 1.0,
+    this.loudnessTargetLufs,
   });
 
   factory ProjectInfo.fromJson(Map<String, dynamic> json) => ProjectInfo(
@@ -87,6 +92,8 @@ class ProjectInfo {
         trackCount: json['track_count'] as int? ?? 0,
         mediaCount: json['media_count'] as int? ?? 0,
         masterVolume: (json['master_volume'] as num?)?.toDouble() ?? 1.0,
+        loudnessTargetLufs:
+            (json['loudness_target_lufs'] as num?)?.toDouble(),
       );
 }
 
@@ -133,6 +140,37 @@ class TrackInfo {
       );
 }
 
+/// Per-clip "interpret footage" overrides (engine FootageInterpretation).
+/// Values are the engine's serde strings; fps null = Auto.
+class FootageInterpretationInfo {
+  final String colorMatrix;
+  final String colorRange;
+  final String rotation;
+  final double? fps;
+
+  const FootageInterpretationInfo({
+    this.colorMatrix = 'auto',
+    this.colorRange = 'auto',
+    this.rotation = 'auto',
+    this.fps,
+  });
+
+  factory FootageInterpretationInfo.fromJson(Map<String, dynamic> json) =>
+      FootageInterpretationInfo(
+        colorMatrix: json['color_matrix'] as String? ?? 'auto',
+        colorRange: json['color_range'] as String? ?? 'auto',
+        rotation: json['rotation']?.toString() ?? 'auto',
+        fps: (json['fps'] as num?)?.toDouble(),
+      );
+
+  Map<String, dynamic> toJson() => {
+        'color_matrix': colorMatrix,
+        'color_range': colorRange,
+        'rotation': rotation,
+        if (fps != null) 'fps': fps,
+      };
+}
+
 /// Phase F.5: Clip state info parsed from the engine's TrackStateDto.clips.
 /// Includes asset_id, which the EQ immediate-apply workflow needs.
 class ClipStateInfo {
@@ -143,6 +181,8 @@ class ClipStateInfo {
   final int trimStartMs;
   final int trimEndMs;
   final double speed;
+  final bool frameBlendSlowmo;
+  final bool pitchLock;
   final double opacity;
   final double volume;
   final bool muted;
@@ -150,6 +190,7 @@ class ClipStateInfo {
   final List<EffectInfo> effects;
   final TransitionInfo? transitionIn;
   final TransitionInfo? transitionOut;
+  final FootageInterpretationInfo interpret;
 
   const ClipStateInfo({
     required this.id,
@@ -159,6 +200,8 @@ class ClipStateInfo {
     this.trimStartMs = 0,
     this.trimEndMs = 0,
     this.speed = 1.0,
+    this.frameBlendSlowmo = false,
+    this.pitchLock = false,
     this.opacity = 1.0,
     this.volume = 1.0,
     this.muted = false,
@@ -166,6 +209,7 @@ class ClipStateInfo {
     this.effects = const [],
     this.transitionIn,
     this.transitionOut,
+    this.interpret = const FootageInterpretationInfo(),
   });
 
   factory ClipStateInfo.fromJson(Map<String, dynamic> json) => ClipStateInfo(
@@ -176,6 +220,8 @@ class ClipStateInfo {
         trimStartMs: (json['trim_start_ms'] as num?)?.toInt() ?? 0,
         trimEndMs: (json['trim_end_ms'] as num?)?.toInt() ?? 0,
         speed: (json['speed'] as num?)?.toDouble() ?? 1.0,
+        frameBlendSlowmo: json['frame_blend_slowmo'] as bool? ?? false,
+        pitchLock: json['pitch_lock'] as bool? ?? false,
         opacity: (json['opacity'] as num?)?.toDouble() ?? 1.0,
         volume: (json['volume'] as num?)?.toDouble() ?? 1.0,
         muted: json['muted'] as bool? ?? false,
@@ -192,6 +238,11 @@ class ClipStateInfo {
           final Map<String, dynamic> info => TransitionInfo.fromJson(info),
           _ => null,
         },
+        interpret: switch (json['interpret']) {
+          final Map<String, dynamic> info =>
+            FootageInterpretationInfo.fromJson(info),
+          _ => const FootageInterpretationInfo(),
+        },
       );
 }
 
@@ -204,8 +255,11 @@ class ClipInfo {
   final int durationMs;
   final int trimStartMs;
   final int trimEndMs;
+  final bool frameBlendSlowmo;
+  final bool pitchLock;
   final Map<String, dynamic> properties;
   final List<EffectInfo> effects;
+  final FootageInterpretationInfo interpret;
 
   const ClipInfo({
     required this.id,
@@ -215,8 +269,11 @@ class ClipInfo {
     required this.durationMs,
     this.trimStartMs = 0,
     this.trimEndMs = 0,
+    this.frameBlendSlowmo = false,
+    this.pitchLock = false,
     this.properties = const {},
     this.effects = const [],
+    this.interpret = const FootageInterpretationInfo(),
   });
 
   factory ClipInfo.fromJson(Map<String, dynamic> json) => ClipInfo(
@@ -227,11 +284,41 @@ class ClipInfo {
         durationMs: json['duration_ms'] as int,
         trimStartMs: json['trim_start_ms'] as int? ?? 0,
         trimEndMs: json['trim_end_ms'] as int? ?? 0,
+        frameBlendSlowmo: json['frame_blend_slowmo'] as bool? ?? false,
+        pitchLock: json['pitch_lock'] as bool? ?? false,
         properties:
             Map<String, dynamic>.from(json['properties'] as Map? ?? const {}),
         effects: (json['effects'] as List? ?? const [])
             .map((e) => EffectInfo.fromJson(e as Map<String, dynamic>))
             .toList(),
+        interpret: switch (json['interpret']) {
+          final Map<String, dynamic> info =>
+            FootageInterpretationInfo.fromJson(info),
+          _ => const FootageInterpretationInfo(),
+        },
+      );
+}
+
+/// Result of `estimateMulticamAudioSync` (analysis only; apply with
+/// `shiftTrackClips`). `offsetMs` positive means the matched moment
+/// carries a later source timestamp in the target angle's file;
+/// `shiftMs` is the timeline shift aligning target to reference.
+class MulticamAudioSyncEstimate {
+  final double offsetMs;
+  final int shiftMs;
+  final double confidence;
+
+  const MulticamAudioSyncEstimate({
+    required this.offsetMs,
+    required this.shiftMs,
+    required this.confidence,
+  });
+
+  factory MulticamAudioSyncEstimate.fromJson(Map<String, dynamic> json) =>
+      MulticamAudioSyncEstimate(
+        offsetMs: (json['offset_ms'] as num?)?.toDouble() ?? 0.0,
+        shiftMs: (json['shift_ms'] as num?)?.toInt() ?? 0,
+        confidence: (json['confidence'] as num?)?.toDouble() ?? 0.0,
       );
 }
 
@@ -247,6 +334,10 @@ class MediaAssetInfo {
   final int fileSizeBytes;
   final String? codec;
   final int? bitrate;
+  final double? detectedFps;
+  final String detectedColorMatrix;
+  final String detectedColorRange;
+  final int detectedRotationDegrees;
 
   const MediaAssetInfo({
     required this.id,
@@ -259,6 +350,10 @@ class MediaAssetInfo {
     this.fileSizeBytes = 0,
     this.codec,
     this.bitrate,
+    this.detectedFps,
+    this.detectedColorMatrix = '',
+    this.detectedColorRange = '',
+    this.detectedRotationDegrees = 0,
   });
 
   factory MediaAssetInfo.fromJson(Map<String, dynamic> json) => MediaAssetInfo(
@@ -272,6 +367,11 @@ class MediaAssetInfo {
         fileSizeBytes: json['file_size_bytes'] as int? ?? 0,
         codec: json['codec'] as String?,
         bitrate: json['bitrate'] as int?,
+        detectedFps: (json['detected_fps'] as num?)?.toDouble(),
+        detectedColorMatrix: json['detected_color_matrix'] as String? ?? '',
+        detectedColorRange: json['detected_color_range'] as String? ?? '',
+        detectedRotationDegrees:
+            (json['detected_rotation_degrees'] as num?)?.toInt() ?? 0,
       );
 
   Map<String, dynamic> toJson() => {
@@ -285,6 +385,10 @@ class MediaAssetInfo {
         'file_size_bytes': fileSizeBytes,
         'codec': codec,
         'bitrate': bitrate,
+        'detected_fps': detectedFps,
+        'detected_color_matrix': detectedColorMatrix,
+        'detected_color_range': detectedColorRange,
+        'detected_rotation_degrees': detectedRotationDegrees,
       };
 }
 
@@ -514,6 +618,108 @@ class StabilizationAnalysisInfo {
         samples: (json['samples'] as num?)?.toInt() ?? 0,
         stepMs: (json['step_ms'] as num?)?.toInt() ?? 0,
         maxCorrection: (json['max_correction'] as num?)?.toDouble() ?? 0.0,
+      );
+}
+
+/// Derived clip-to-clip color-match parameters, in the existing
+/// filters' own units (engine `analysis/auto_enhance.rs`):
+/// brightness/contrast/temperature are −1..1 filter params,
+/// saturation is the 0..3 filter param (neutral 1), and
+/// [exposureStops] is the clamped log2 luma ratio the stack targets.
+class ColorMatchParams {
+  final double exposureStops;
+  final double brightness;
+  final double contrast;
+  final double temperature;
+  final double saturation;
+
+  const ColorMatchParams({
+    required this.exposureStops,
+    required this.brightness,
+    required this.contrast,
+    required this.temperature,
+    required this.saturation,
+  });
+
+  factory ColorMatchParams.fromJson(Map<String, dynamic> json) =>
+      ColorMatchParams(
+        exposureStops: (json['exposure_stops'] as num?)?.toDouble() ?? 0.0,
+        brightness: (json['brightness'] as num?)?.toDouble() ?? 0.0,
+        contrast: (json['contrast'] as num?)?.toDouble() ?? 0.0,
+        temperature: (json['temperature'] as num?)?.toDouble() ?? 0.0,
+        saturation: (json['saturation'] as num?)?.toDouble() ?? 1.0,
+      );
+
+  /// True when every filter param is within the UI's skip threshold
+  /// of neutral (applying would add visible no-op effects).
+  bool get isNearNeutral =>
+      brightness.abs() < 0.005 &&
+      contrast.abs() < 0.005 &&
+      temperature.abs() < 0.005 &&
+      (saturation - 1).abs() < 0.005;
+}
+
+/// Derived one-tap auto-balance parameters for a single clip
+/// (engine `analysis/auto_enhance.rs`): drive the median luma toward
+/// 118/255 with Brightness (and a Contrast shadows lift first when
+/// [shadowsLift] is true).
+class AutoBalanceParams {
+  final double exposureStops;
+  final double brightness;
+  final double contrast;
+  final double medianLuma;
+  final double clippedBlackFraction;
+  final bool shadowsLift;
+
+  const AutoBalanceParams({
+    required this.exposureStops,
+    required this.brightness,
+    required this.contrast,
+    required this.medianLuma,
+    required this.clippedBlackFraction,
+    required this.shadowsLift,
+  });
+
+  factory AutoBalanceParams.fromJson(Map<String, dynamic> json) =>
+      AutoBalanceParams(
+        exposureStops: (json['exposure_stops'] as num?)?.toDouble() ?? 0.0,
+        brightness: (json['brightness'] as num?)?.toDouble() ?? 0.0,
+        contrast: (json['contrast'] as num?)?.toDouble() ?? 0.0,
+        medianLuma: (json['median_luma'] as num?)?.toDouble() ?? 0.0,
+        clippedBlackFraction:
+            (json['clipped_black_fraction'] as num?)?.toDouble() ?? 0.0,
+        shadowsLift: json['shadows_lift'] as bool? ?? false,
+      );
+
+  /// True when there is nothing meaningful to apply.
+  bool get isNearNeutral => brightness.abs() < 0.005 && !shadowsLift;
+}
+
+/// Whole-timeline loudness measurement plus the gain the project's
+/// current target would apply after the master fader.
+class TimelineLoudnessMeasurement {
+  final double integratedLufs;
+  final double peakDb;
+  final double truePeak;
+  final double gainDb;
+  final double? targetLufs;
+
+  const TimelineLoudnessMeasurement({
+    required this.integratedLufs,
+    required this.peakDb,
+    required this.truePeak,
+    required this.gainDb,
+    this.targetLufs,
+  });
+
+  factory TimelineLoudnessMeasurement.fromJson(Map<String, dynamic> json) =>
+      TimelineLoudnessMeasurement(
+        integratedLufs:
+            (json['integrated_lufs'] as num?)?.toDouble() ?? -70.0,
+        peakDb: (json['peak_db'] as num?)?.toDouble() ?? -70.0,
+        truePeak: (json['true_peak'] as num?)?.toDouble() ?? 0.0,
+        gainDb: (json['gain_db'] as num?)?.toDouble() ?? 0.0,
+        targetLufs: (json['target_lufs'] as num?)?.toDouble(),
       );
 }
 
@@ -1295,6 +1501,23 @@ class EditorsProEngineApi {
     return (dimensions['width'] as int, dimensions['height'] as int);
   }
 
+  /// Like [probePhoto], plus RAW honesty flags: `isRawPreview` is true
+  /// when the engine decoded a camera RAW file's embedded JPEG preview
+  /// (older engines omit the keys, which read as false/null here).
+  Future<({int width, int height, bool isRawPreview, String? rawFormat})>
+      probePhotoInfo(String source) async {
+    final dimensions = await _call<Map<String, dynamic>>('probe_photo', {
+      'source': source,
+    });
+    final rawFormat = dimensions['raw_format'];
+    return (
+      width: dimensions['width'] as int,
+      height: dimensions['height'] as int,
+      isRawPreview: dimensions['is_raw_preview'] == true,
+      rawFormat: rawFormat is String && rawFormat.isNotEmpty ? rawFormat : null,
+    );
+  }
+
   Future<(int, int)> renderPhoto({
     required String source,
     required String destination,
@@ -1359,6 +1582,12 @@ class EditorsProEngineApi {
   Future<ProjectInfo> loadProject({required String filePath}) async {
     final result = await _call<dynamic>('load_project', {'path': filePath});
     return ProjectInfo.fromJson(result as Map<String, dynamic>);
+  }
+
+  /// Export the active project as OpenTimelineIO JSON (subset).
+  /// File-based export from a saved .epp is [exportOtioToFile].
+  Future<String> exportOtioJson() async {
+    return await _call<String>('export_otio', {});
   }
 
   /// Get information about the current project.
@@ -1438,11 +1667,58 @@ class EditorsProEngineApi {
     required String clipId,
     double? volume,
     bool? muted,
+    bool? pitchLock,
   }) =>
       _call<void>('set_clip_audio', {
         'clip_id': clipId,
         if (volume != null) 'volume': volume,
         if (muted != null) 'muted': muted,
+        if (pitchLock != null) 'pitch_lock': pitchLock,
+      });
+
+  /// Set per-clip "interpret footage" overrides (one undo step):
+  /// forced matrix/range win over stream tags, manual rotation
+  /// wins over container metadata, fps conforms VFR sources.
+  Future<void> setClipInterpretation({
+    required String clipId,
+    required FootageInterpretationInfo interpretation,
+  }) =>
+      _call<void>('set_clip_interpretation', {
+        'clip_id': clipId,
+        'interpretation': interpretation.toJson(),
+      });
+
+  /// Toggle frame-blend slow motion on a clip (one undo step).
+  Future<void> setClipFrameBlendSlowmo({
+    required String clipId,
+    required bool enabled,
+  }) =>
+      _call<void>('set_clip_frame_blend_slowmo', {
+        'clip_id': clipId,
+        'enabled': enabled,
+      });
+
+  /// Measure multicam audio sync between two angle tracks
+  /// (analysis only; apply the result with [shiftTrackClips]).
+  Future<MulticamAudioSyncEstimate> estimateMulticamAudioSync({
+    required String referenceTrackId,
+    required String targetTrackId,
+  }) async {
+    final result = await _call<dynamic>('estimate_multicam_audio_sync', {
+      'reference_track_id': referenceTrackId,
+      'target_track_id': targetTrackId,
+    });
+    return MulticamAudioSyncEstimate.fromJson(result as Map<String, dynamic>);
+  }
+
+  /// Shift every clip on a track by [shiftMs] (one undo step).
+  Future<void> shiftTrackClips({
+    required String trackId,
+    required int shiftMs,
+  }) =>
+      _call<void>('shift_track_clips', {
+        'track_id': trackId,
+        'shift_ms': shiftMs,
       });
 
   /// Swap the clip's media while keeping its timeline interval.
@@ -1604,6 +1880,33 @@ class EditorsProEngineApi {
 
   Future<Map<String, dynamic>> timelineScopes(int timeMs) =>
       _call<Map<String, dynamic>>('timeline_scopes', {'time_ms': timeMs});
+
+  /// Derive color-match params moving [targetClipId] toward
+  /// [referenceClipId]'s measured stats. Measurement only.
+  Future<ColorMatchParams> matchClipColor({
+    required String referenceClipId,
+    required String targetClipId,
+    required int atTimeMs,
+  }) async {
+    final result = await _call<Map<String, dynamic>>('match_clip_color', {
+      'reference_clip_id': referenceClipId,
+      'target_clip_id': targetClipId,
+      'at_time_ms': atTimeMs,
+    });
+    return ColorMatchParams.fromJson(result);
+  }
+
+  /// Derive one-tap auto-balance params for [clipId]. Measurement only.
+  Future<AutoBalanceParams> autoBalanceClip({
+    required String clipId,
+    required int atTimeMs,
+  }) async {
+    final result = await _call<Map<String, dynamic>>('auto_balance_clip', {
+      'clip_id': clipId,
+      'at_time_ms': atTimeMs,
+    });
+    return AutoBalanceParams.fromJson(result);
+  }
 
   Future<typed_data.Uint8List> getFrame({required BigInt timeMs}) async {
     final result = await _call<dynamic>('get_frame', {
@@ -1811,6 +2114,30 @@ class EditorsProEngineApi {
   Future<double> getMasterVolume() async {
     final result = await _call<dynamic>('get_master_volume', {});
     return (result as num).toDouble();
+  }
+
+  /// Set the export loudness-normalization target in LUFS
+  /// (null = Off). Persisted by the engine and applied after the
+  /// master fader in the shared mix path.
+  Future<void> setLoudnessTargetLufs({required double? targetLufs}) async {
+    return await _call<void>('set_loudness_target_lufs', {
+      'target_lufs': targetLufs,
+    });
+  }
+
+  /// Current loudness-normalization target in LUFS (null = Off).
+  Future<double?> getLoudnessTargetLufs() async {
+    final result = await _call<dynamic>('get_loudness_target_lufs', {});
+    if (result == null) return null;
+    return (result as num).toDouble();
+  }
+
+  /// Measure the project's mixed loudness over the full timeline and
+  /// the gain the current target would apply.
+  Future<TimelineLoudnessMeasurement> measureTimelineLoudness() async {
+    final result =
+        await _call<Map<String, dynamic>>('measure_timeline_loudness', {});
+    return TimelineLoudnessMeasurement.fromJson(result);
   }
 
   /// Set the volume level for a track.
@@ -2098,6 +2425,10 @@ class EditorsProEngineApi {
   // ─── Text Overlay Operations ─────────────────────────────────────
 
   /// Add a text clip to a track.
+  ///
+  /// [styleExtras] is the flat engine property map for background box,
+  /// outline, shadow and animation (see `TextClipProperties.styleExtras`);
+  /// omit it for a plain text clip.
   Future<ClipInfo> addTextClip({
     required String trackId,
     required String text,
@@ -2108,6 +2439,7 @@ class EditorsProEngineApi {
     required double positionY,
     required int startMs,
     required int durationMs,
+    Map<String, dynamic>? styleExtras,
   }) async {
     final result = await _call<dynamic>('add_text_clip', {
       'track_id': trackId,
@@ -2119,8 +2451,20 @@ class EditorsProEngineApi {
       'position_y': positionY,
       'start_ms': startMs.toString(),
       'duration_ms': durationMs.toString(),
+      if (styleExtras != null && styleExtras.isNotEmpty) 'extras': styleExtras,
     });
     return ClipInfo.fromJson(result as Map<String, dynamic>);
+  }
+
+  /// Merge style extras into an existing text clip, as one undo step.
+  Future<void> setTextExtras({
+    required String clipId,
+    required Map<String, dynamic> styleExtras,
+  }) async {
+    return await _call<void>('set_text_extras', {
+      'clip_id': clipId,
+      'extras': styleExtras,
+    });
   }
 
   /// Set the position of a text overlay clip.
@@ -2152,6 +2496,9 @@ class EditorsProEngineApi {
   }
 
   /// Atomically change text fields, preserving values omitted by the caller.
+  ///
+  /// [styleExtras] (background box, outline, shadow, animation) are merged
+  /// after the base fields; a null group leader removes that group.
   Future<void> updateTextOverlay({
     required String clipId,
     String? content,
@@ -2160,6 +2507,7 @@ class EditorsProEngineApi {
     String? colorHex,
     double? positionX,
     double? positionY,
+    Map<String, dynamic>? styleExtras,
   }) async {
     return await _call<void>('update_text_overlay', {
       'clip_id': clipId,
@@ -2169,6 +2517,7 @@ class EditorsProEngineApi {
       if (colorHex != null) 'color_hex': colorHex,
       if (positionX != null) 'position_x': positionX,
       if (positionY != null) 'position_y': positionY,
+      if (styleExtras != null && styleExtras.isNotEmpty) 'extras': styleExtras,
     });
   }
 
@@ -3276,6 +3625,17 @@ Future<void> setAudioSamples({
   });
 }
 
+/// Measure the project's mixed loudness over the full timeline
+/// (same pass loudness normalization uses) and publish the
+/// integrated reading to the engine's current-loudness cache.
+///
+/// Engine method: `measure_timeline_loudness`.
+Future<Map<String, dynamic>> measureTimelineLoudness() async {
+  final result = await RustLib.instance.api
+      ._call<dynamic>('measure_timeline_loudness', {});
+  return (result as Map).cast<String, dynamic>();
+}
+
 /// Get the last computed loudness reading. Returns null if no audio has
 /// been analyzed yet. Polled by the Audio Meter Bridge.
 ///
@@ -3378,6 +3738,67 @@ Future<Map<String, dynamic>> cloneSavedProject({
     'output_path': outputPath,
     'project_id': projectId,
     'name': name,
+  });
+  return (value as Map).cast<String, dynamic>();
+}
+
+// ─── Interchange: OTIO export + portable project archives ─────────────
+// These operate on saved files in Rust and never disturb the active
+// editing project (same pattern as cloneSavedProject above). They are
+// top-level functions because EngineService exposes a single engine API
+// instance and the FFI dispatcher routes them before taking its lock.
+
+/// Write the OTIO JSON for the project saved at [eppPath] to
+/// [outputPath]; returns [outputPath].
+Future<String> exportOtioToFile({
+  required String eppPath,
+  required String outputPath,
+}) async {
+  return await RustLib.instance.api._call<String>('export_otio', {
+    'epp_path': eppPath,
+    'output_path': outputPath,
+  });
+}
+
+/// Export the project saved at [eppPath] with its media to the zip at
+/// [outputPath]; returns the archive manifest (missing media, if any,
+/// is listed under `missing_asset_ids`).
+Future<Map<String, dynamic>> exportProjectArchiveFromEpp({
+  required String eppPath,
+  required String outputPath,
+}) async {
+  final value =
+      await RustLib.instance.api._call<dynamic>('export_project_archive', {
+    'epp_path': eppPath,
+    'output_path': outputPath,
+  });
+  return (value as Map).cast<String, dynamic>();
+}
+
+/// Read a project archive's manifest without restoring it.
+Future<Map<String, dynamic>> inspectProjectArchive({
+  required String archivePath,
+}) async {
+  final value =
+      await RustLib.instance.api._call<dynamic>('inspect_project_archive', {
+    'archive_path': archivePath,
+  });
+  return (value as Map).cast<String, dynamic>();
+}
+
+/// Restore the archive at [archivePath] into [destinationDir] (the app
+/// projects directory) under [projectId]; returns the restored project
+/// (serialized), its canonical epp path and any missing asset IDs.
+Future<Map<String, dynamic>> importProjectArchiveFile({
+  required String archivePath,
+  required String destinationDir,
+  required String projectId,
+}) async {
+  final value =
+      await RustLib.instance.api._call<dynamic>('import_project_archive', {
+    'archive_path': archivePath,
+    'destination_dir': destinationDir,
+    'project_id': projectId,
   });
   return (value as Map).cast<String, dynamic>();
 }

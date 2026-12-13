@@ -8,6 +8,7 @@ pub mod decoder;
 pub mod ducking;
 pub mod effects;
 pub mod mixer;
+pub mod time_stretch;
 pub mod transcription;
 pub mod waveform;
 

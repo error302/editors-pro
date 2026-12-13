@@ -1050,6 +1050,150 @@ pub fn bilinear_sample(data: &[u8], width: u32, height: u32, x: f64, y: f64) -> 
     [result[0] as u8, result[1] as u8, result[2] as u8, result[3] as u8]
 }
 
+/// Anti-aliased resize of packed RGBA8 data.
+///
+/// Two stages: (1) while both dimensions need >=1.5x reduction,
+/// halve with a sequential 2x2 box average (each halving touches
+/// the source once with plain adds); (2) centre-aligned bilinear
+/// resample of what remains to the target size. Stage 1 does the
+/// anti-aliasing work — a 1-px checkerboard averages to mid-grey
+/// instead of aliasing to black/white speckle — while stage 2
+/// costs only 4 taps per output pixel regardless of ratio. The
+/// composed kernel (box convolved with tent) differs from the
+/// exact area average by a slightly wider footprint; visually it
+/// is moiré-free at preview/thumbnail/export-fit sizes, which is
+/// what this is for (the old point-bilinear/nearest paths aliased
+/// on fine detail: text, fences, fabric).
+///
+/// Host release timing on noisy synthetic frames (see
+/// `aa_resize_timing_prints_only`): this staged form measured
+/// roughly 2-5x faster than an exact separable area pass at the
+/// same sizes (which itself was ~25 ms at 1080p->720p in an
+/// uncontended run), versus ~1 ms for nearest-neighbour — proper
+/// downscaling must touch every source pixel, point sampling
+/// only touches output pixels. Absolute host numbers during
+/// concurrent build load are unreliable; re-measure on device
+/// before tuning the preview cap around this cost. Same-size
+/// input is copied verbatim.
+/// Insufficient input data yields a zero-filled output of the
+/// requested size rather than panicking — callers validate their
+/// buffers first, this is only a defensive floor.
+pub fn resize_rgba_antialiased(
+    data: &[u8],
+    src_width: u32,
+    src_height: u32,
+    dst_width: u32,
+    dst_height: u32,
+) -> Vec<u8> {
+    let dst_len = dst_width as usize * dst_height as usize * 4;
+    if src_width == 0 || src_height == 0 || dst_width == 0 || dst_height == 0 {
+        return vec![0u8; dst_len];
+    }
+    let needed = src_width as usize * src_height as usize * 4;
+    if data.len() < needed {
+        return vec![0u8; dst_len];
+    }
+    if src_width == dst_width && src_height == dst_height {
+        return data[..needed].to_vec();
+    }
+    let src = &data[..needed];
+
+    fn box2x2(src: &[u8], w: usize, h: usize) -> (Vec<u8>, usize, usize) {
+        let (nw, nh) = ((w + 1) / 2, (h + 1) / 2);
+        let mut out = vec![0u8; nw * nh * 4];
+        for y in 0..nh {
+            for x in 0..nw {
+                let mut acc = [0u32; 4];
+                let mut count = 0u32;
+                for dy in 0..2usize {
+                    let sy = y * 2 + dy;
+                    if sy >= h {
+                        break;
+                    }
+                    for dx in 0..2usize {
+                        let sx = x * 2 + dx;
+                        if sx >= w {
+                            break;
+                        }
+                        let idx = (sy * w + sx) * 4;
+                        for ch in 0..4 {
+                            acc[ch] += src[idx + ch] as u32;
+                        }
+                        count += 1;
+                    }
+                }
+                let o = (y * nw + x) * 4;
+                for ch in 0..4 {
+                    out[o + ch] = ((acc[ch] + count / 2) / count) as u8;
+                }
+            }
+        }
+        (out, nw, nh)
+    }
+
+    let mut owned: Vec<u8> = Vec::new();
+    let mut cur: &[u8] = src;
+    let (mut cur_w, mut cur_h) = (src_width, src_height);
+    while cur_w as u64 * 2 >= dst_width as u64 * 3
+        && cur_h as u64 * 2 >= dst_height as u64 * 3
+        && cur_w > 1
+        && cur_h > 1
+    {
+        let (next, nw, nh) = box2x2(cur, cur_w as usize, cur_h as usize);
+        owned = next;
+        cur = &owned;
+        cur_w = nw as u32;
+        cur_h = nh as u32;
+        if cur_w == dst_width && cur_h == dst_height {
+            return owned;
+        }
+    }
+    let src = cur;
+    let (sw, sh) = (cur_w as usize, cur_h as usize);
+    let (dw, dh) = (dst_width as usize, dst_height as usize);
+    if sw == dw && sh == dh {
+        return src.to_vec();
+    }
+
+    // Bilinear resample, centre-aligned so output pixel centres
+    // map to source centres. Column sampling is shared per row.
+    let ratio_x = sw as f32 / dw as f32;
+    let ratio_y = sh as f32 / dh as f32;
+    let columns: Vec<(usize, usize, f32)> = (0..dw)
+        .map(|x| {
+            let sx = ((x as f32 + 0.5) * ratio_x - 0.5).clamp(0.0, (sw - 1) as f32);
+            let x0 = sx.floor() as usize;
+            (x0, (x0 + 1).min(sw - 1), sx - x0 as f32)
+        })
+        .collect();
+
+    let mut out = vec![0u8; dst_len];
+    for dy in 0..dh {
+        let sy = ((dy as f32 + 0.5) * ratio_y - 0.5).clamp(0.0, (sh - 1) as f32);
+        let y0 = sy.floor() as usize;
+        let y1 = (y0 + 1).min(sh - 1);
+        let fy = sy - y0 as f32;
+        let top_row = y0 * sw * 4;
+        let bottom_row = y1 * sw * 4;
+        for (dx, &(x0, x1, fx)) in columns.iter().enumerate() {
+            let left = x0 * 4;
+            let right = x1 * 4;
+            let o = (dy * dw + dx) * 4;
+            for ch in 0..4 {
+                let v00 = src[top_row + left + ch] as f32;
+                let v10 = src[top_row + right + ch] as f32;
+                let v01 = src[bottom_row + left + ch] as f32;
+                let v11 = src[bottom_row + right + ch] as f32;
+                let top = v00 * (1.0 - fx) + v10 * fx;
+                let bottom = v01 * (1.0 - fx) + v11 * fx;
+                let value = top * (1.0 - fy) + bottom * fy;
+                out[o + ch] = value.round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+    out
+}
+
 // ─── Unit tests ──────────────────────────────────────────────────────────────
 
 #[cfg(test)]
@@ -1089,6 +1233,88 @@ mod tests {
         assert!((smootherstep(0.0, 1.0, 0.0)).abs() < 1e-9);
         assert!((smootherstep(0.0, 1.0, 1.0) - 1.0).abs() < 1e-9);
         assert!((smootherstep(0.0, 1.0, 0.5) - 0.5).abs() < 0.01);
+    }
+
+    #[test]
+    fn area_resize_checkerboard_averages_instead_of_aliasing() {
+        // 4x4 1-px checkerboard -> 2x2: every output covers two black
+        // and two white pixels. Nearest-neighbour would return pure
+        // black or white (moiré); area averaging returns mid-grey.
+        let mut data = Vec::with_capacity(4 * 4 * 4);
+        for y in 0..4u32 {
+            for x in 0..4u32 {
+                let v = if (x + y) % 2 == 0 { 0u8 } else { 255u8 };
+                data.extend_from_slice(&[v, v, v, 255]);
+            }
+        }
+        let out = resize_rgba_antialiased(&data, 4, 4, 2, 2);
+        assert_eq!(out.len(), 2 * 2 * 4);
+        for pixel in out.chunks_exact(4) {
+            assert!(
+                (pixel[0] as i32 - 128).abs() <= 1 && pixel[3] == 255,
+                "checkerboard must average to ~128, got {pixel:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn area_resize_preserves_solid_colour_at_any_ratio() {
+        let data: Vec<u8> = (0..6 * 4).flat_map(|_| [10u8, 120, 250, 255]).collect();
+        for (dw, dh) in [(3, 2), (7, 5), (1, 1)] {
+            let out = resize_rgba_antialiased(&data, 6, 4, dw, dh);
+            assert!(out.chunks_exact(4).all(|p| p == [10, 120, 250, 255]));
+        }
+    }
+
+    #[test]
+    fn area_resize_fractional_edges_weight_partial_pixels() {
+        // 3 -> 2 horizontally (ratio 1.5 in x only, so no box stage):
+        // centre-aligned bilinear samples at src 0.25 and 1.75.
+        // (Exact area averages would be 43/213; the staged kernel
+        // differs by design — see resize_rgba_antialiased docs.)
+        let data: Vec<u8> = [0u8, 128, 255].iter().flat_map(|&v| [v, v, v, 255]).collect();
+        let out = resize_rgba_antialiased(&data, 3, 1, 2, 1);
+        assert_eq!(out[0], 32, "0*0.75 + 128*0.25");
+        assert_eq!(out[4], 223, "128*0.25 + 255*0.75 = 223.25");
+    }
+
+    #[test]
+    fn area_resize_same_size_is_identity_and_short_data_is_zeroed() {
+        let data: Vec<u8> = (0..16u8).collect();
+        assert_eq!(resize_rgba_antialiased(&data, 2, 2, 2, 2), data);
+        let out = resize_rgba_antialiased(&[1, 2, 3], 4, 4, 2, 2);
+        assert_eq!(out, vec![0u8; 16]);
+    }
+
+    #[test]
+    #[ignore = "host timing sanity: cargo test --release --no-default-features aa_resize_timing -- --ignored --nocapture"]
+    fn aa_resize_timing_prints_only() {
+        // No threshold assertions: prints host numbers for a human to
+        // compare against the old NN/point-bilinear paths (whose
+        // replicas are timed in api::bridge_api::perf_measure_tests).
+        let mut state: u32 = 0x2545_F491;
+        let mut next = move || {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (state >> 24) as u8
+        };
+        for (sw, sh, dw, dh) in [(1920u32, 1080u32, 720, 405), (1920, 1080, 1280, 720), (3840, 2160, 1280, 720)] {
+            let mut data = vec![0u8; sw as usize * sh as usize * 4];
+            for px in data.chunks_exact_mut(4) {
+                px[0] = next();
+                px[1] = next();
+                px[2] = next();
+                px[3] = 255;
+            }
+            let start = std::time::Instant::now();
+            let reps = 15;
+            for _ in 0..reps {
+                std::hint::black_box(resize_rgba_antialiased(&data, sw, sh, dw, dh));
+            }
+            eprintln!(
+                "area resize {sw}x{sh}->{dw}x{dh}: {:.3} ms/iter",
+                start.elapsed().as_secs_f64() * 1e3 / reps as f64
+            );
+        }
     }
 
     #[test]

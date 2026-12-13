@@ -20,8 +20,12 @@ class _PhotoLabScreenState extends ConsumerState<PhotoLabScreen> {
   bool _importing = false;
   bool _deleting = false;
   bool _applyingPreset = false;
+  bool _syncingAdjustments = false;
+  double? _syncProgress;
+  bool _openingEditor = false;
   Set<String>? _selected;
-  bool get _busy => _importing || _deleting || _applyingPreset;
+  bool get _busy =>
+      _importing || _deleting || _applyingPreset || _syncingAdjustments;
 
   Future<void> _batchPreset() async {
     final ids = _selected?.toSet();
@@ -108,8 +112,121 @@ class _PhotoLabScreenState extends ConsumerState<PhotoLabScreen> {
     }
   }
 
+  /// "Apply current edit to…": copies the chosen source photo's
+  /// adjustments (tone/WB/detail/B&W/grading/curves/HSL only — crop,
+  /// geometry, masks and clone spots stay per-photo) onto the
+  /// selected projects, with progress and per-file failures leaving
+  /// the failed projects selected for retry.
+  Future<void> _syncAdjustments() async {
+    final ids = _selected?.toSet();
+    if (_busy || ids == null || ids.isEmpty) return;
+    final repository = ref.read(photoProjectsProvider);
+    List<PhotoProject> projects;
+    try {
+      projects = await _projects;
+    } catch (_) {
+      return;
+    }
+    if (!mounted || projects.isEmpty) return;
+    final source = await showModalBottomSheet<PhotoProject>(
+      context: context,
+      showDragHandle: true,
+      useSafeArea: true,
+      builder: (sheet) => ListView(
+        children: [
+          const ListTile(
+            title: Text('Sync adjustments from…'),
+            subtitle: Text(
+                'Copies color and detail settings only. Crop, rotation, '
+                'masks and retouching stay on each photo.'),
+          ),
+          for (final project in projects)
+            ListTile(
+              title: Text(project.name,
+                  maxLines: 1, overflow: TextOverflow.ellipsis),
+              subtitle: const Text('Use adjustments from this photo'),
+              onTap: () => Navigator.pop(sheet, project),
+            ),
+        ],
+      ),
+    );
+    if (source == null || !mounted) return;
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialog) => AlertDialog(
+        title: Text('Sync adjustments from ${source.name}?'),
+        content: Text('Apply its color and detail settings to '
+            '${ids.length} selected '
+            '${ids.length == 1 ? 'photo project' : 'photo projects'}? '
+            'Crop, rotation, masks and retouching are unchanged.'),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.pop(dialog, false),
+              child: const Text('Cancel')),
+          FilledButton(
+              onPressed: () => Navigator.pop(dialog, true),
+              child: const Text('Sync adjustments')),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+    setState(() {
+      _syncingAdjustments = true;
+      _syncProgress = 0;
+    });
+    try {
+      final failed = await repository.applySyncedAdjustments(
+        ids,
+        source.recipe,
+        onProgress: (done, total) {
+          if (mounted) {
+            setState(() => _syncProgress = total == 0 ? null : done / total);
+          }
+        },
+      );
+      if (!mounted) return;
+      final refreshed = await repository.list();
+      if (!mounted) return;
+      final retry =
+          failed.intersection(refreshed.map((photo) => photo.id).toSet());
+      setState(() {
+        _selected = retry.isEmpty ? null : retry;
+        _projects = Future.value(refreshed);
+      });
+      final remaining = ids.length - failed.length;
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+        content: Text(failed.isEmpty
+            ? 'Adjustments synced to $remaining '
+                '${remaining == 1 ? 'photo' : 'photos'}.'
+            : 'Adjustments synced to $remaining. Could not update '
+                '${failed.length}.'
+                '${retry.isEmpty ? '' : ' Retry the selected projects.'}'),
+      ));
+    } catch (_) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Could not sync adjustments.')),
+        );
+      }
+    } finally {
+      if (mounted) {
+        setState(() {
+          _syncingAdjustments = false;
+          _syncProgress = null;
+        });
+      }
+    }
+  }
+
   Future<void> _open(PhotoProject project) async {
-    await context.push('/photo-lab/${project.id}');
+    // Rapid double-taps must not stack duplicate editor routes.
+    if (_openingEditor) return;
+    _openingEditor = true;
+    try {
+      await context.push('/photo-lab/${project.id}');
+    } finally {
+      _openingEditor = false;
+    }
     if (mounted)
       setState(() => _projects = ref.read(photoProjectsProvider).list());
   }
@@ -207,7 +324,8 @@ class _PhotoLabScreenState extends ConsumerState<PhotoLabScreen> {
       body: SafeArea(
         child: Column(
           children: [
-            if (_importing || _applyingPreset) const LinearProgressIndicator(),
+            if (_importing || _applyingPreset || _syncingAdjustments)
+              LinearProgressIndicator(value: _syncProgress),
             Expanded(
               child: FutureBuilder<List<PhotoProject>>(
                 future: _projects,
@@ -258,7 +376,9 @@ class _PhotoLabScreenState extends ConsumerState<PhotoLabScreen> {
                         leading: const Icon(Icons.photo_outlined),
                         title: Text(project.name,
                             maxLines: 1, overflow: TextOverflow.ellipsis),
-                        subtitle: Text('${project.width} × ${project.height}'),
+                        subtitle: Text(
+                            '${project.width} × ${project.height}'
+                            '${project.isRawPreview ? ' · RAW preview${project.rawFormat == null ? '' : ' (${project.rawFormat})'}' : ''}'),
                         trailing: PopupMenuButton<String>(
                           tooltip: 'Photo project options',
                           enabled: !_busy,
@@ -285,10 +405,22 @@ class _PhotoLabScreenState extends ConsumerState<PhotoLabScreen> {
               icon: const Icon(Icons.add),
               label: const Text('Import photo'),
             )
-          : FloatingActionButton.extended(
-              onPressed: _busy || selected.isEmpty ? null : _batchPreset,
-              icon: const Icon(Icons.palette_outlined),
-              label: const Text('Apply preset'),
+          : Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                FloatingActionButton.extended(
+                  onPressed:
+                      _busy || selected.isEmpty ? null : _syncAdjustments,
+                  icon: const Icon(Icons.sync_alt),
+                  label: const Text('Sync adjustments'),
+                ),
+                const SizedBox(height: 8),
+                FloatingActionButton.extended(
+                  onPressed: _busy || selected.isEmpty ? null : _batchPreset,
+                  icon: const Icon(Icons.palette_outlined),
+                  label: const Text('Apply preset'),
+                ),
+              ],
             ),
     );
   }

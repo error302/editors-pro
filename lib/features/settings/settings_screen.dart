@@ -190,8 +190,8 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                           ? 'Light'
                           : settings.themeMode == 'dark'
                               ? 'Dark'
-                              : 'Follow system',
-                      options: const ['Follow system', 'Light', 'Dark'],
+                              : 'System',
+                      options: const ['System', 'Light', 'Dark'],
                       onChanged: (v) {
                         final mode = switch (v) {
                           'Light' => 'light',
@@ -383,7 +383,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                           style: context.textTheme.bodyMedium,
                         ),
                         subtitle: Text(
-                          'View synced projects and resolve conflicts',
+                          'View synced projects',
                           style: context.textTheme.bodySmall,
                         ),
                         trailing: const Icon(
@@ -415,9 +415,21 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                         style: context.textTheme.bodySmall,
                       ),
                       value: proxyState.autoProxyEnabled,
-                      onChanged: (v) => unawaited(
-                        ref.read(proxyProvider.notifier).setAutoProxy(v),
-                      ),
+                      onChanged: (v) async {
+                        final ok = await ref
+                            .read(proxyProvider.notifier)
+                            .setAutoProxy(v);
+                        if (!ok && context.mounted) {
+                          ScaffoldMessenger.of(context).showSnackBar(
+                            const SnackBar(
+                              content: Text(
+                                'Could not update auto-generate proxies. '
+                                'The previous setting is unchanged.',
+                              ),
+                            ),
+                          );
+                        }
+                      },
                     ),
                     const Divider(height: 1),
                     ListTile(
@@ -438,10 +450,19 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                           DropdownMenuItem(value: '480p', child: Text('480p')),
                           DropdownMenuItem(value: '720p', child: Text('720p')),
                         ],
-                        onChanged: (v) {
-                          if (v != null) {
-                            unawaited(
-                              ref.read(proxyProvider.notifier).setQuality(v),
+                        onChanged: (v) async {
+                          if (v == null) return;
+                          final ok = await ref
+                              .read(proxyProvider.notifier)
+                              .setQuality(v);
+                          if (!ok && context.mounted) {
+                            ScaffoldMessenger.of(context).showSnackBar(
+                              SnackBar(
+                                content: Text(
+                                  'Could not set proxy quality to $v. '
+                                  'The previous quality is still selected.',
+                                ),
+                              ),
                             );
                           }
                         },
@@ -468,12 +489,14 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                                 final cleared = await ref
                                     .read(proxyProvider.notifier)
                                     .clearProxyCache();
-                                if (!mounted) return;
+                                if (!context.mounted) return;
                                 ScaffoldMessenger.of(context).showSnackBar(
                                   SnackBar(
-                                    content: Text(cleared
-                                        ? 'Proxy cache cleared.'
-                                        : 'Could not clear the proxy cache.'),
+                                    content: Text(
+                                      cleared
+                                          ? 'Proxy cache cleared.'
+                                          : 'Could not clear the proxy cache.',
+                                    ),
                                   ),
                                 );
                               }
@@ -531,9 +554,10 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                 _SettingsCard(
                   children: [
                     const ListTile(
-                      title: Text('Auto Captions unavailable'),
+                      title: Text('Auto transcription unavailable'),
                       subtitle: Text(
-                        'The current caption demo generates placeholder text; real audio transcription is not available.',
+                        'Speech recognition is not built into this app. '
+                        'Import SRT/VTT captions in the editor instead.',
                       ),
                       enabled: false,
                     ),
@@ -829,17 +853,39 @@ class _SettingsDropdown extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    // The dropdown sits full-width under its label instead of trailing
+    // it: DropdownButton sizes itself to its widest item, which at phone
+    // width with enlarged text consumed the entire tile width and
+    // overflowed. Stacked, the label keeps its own line and the value
+    // gets the whole tile width (items ellipsize only in extremis).
     return ListTile(
-      title: Text(label, style: context.textTheme.bodyMedium),
-      trailing: DropdownButton<String>(
-        value: value,
-        underline: const SizedBox.shrink(),
-        items: options
-            .map((o) => DropdownMenuItem(value: o, child: Text(o)))
-            .toList(),
-        onChanged: (v) {
-          if (v != null) onChanged(v);
-        },
+      title: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Text(label, style: context.textTheme.bodyMedium),
+          DropdownButton<String>(
+            value: value,
+            isDense: true,
+            isExpanded: true,
+            underline: const SizedBox.shrink(),
+            items: options
+                .map(
+                  (o) => DropdownMenuItem(
+                    value: o,
+                    child: Text(
+                      o,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ),
+                )
+                .toList(),
+            onChanged: (v) {
+              if (v != null) onChanged(v);
+            },
+          ),
+        ],
       ),
     );
   }
@@ -873,7 +919,17 @@ class _SettingsSlider extends StatelessWidget {
           Row(
             mainAxisAlignment: MainAxisAlignment.spaceBetween,
             children: [
-              Text(label, style: context.textTheme.bodyMedium),
+              // Flexible so the label wraps/ellipsizes instead of
+              // overflowing the row at enlarged text scales.
+              Expanded(
+                child: Text(
+                  label,
+                  style: context.textTheme.bodyMedium,
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ),
+              const SizedBox(width: 12),
               Text(
                 '${value.round()} $unit',
                 style: context.textTheme.bodySmall?.copyWith(

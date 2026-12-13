@@ -25,6 +25,70 @@ import 'transform_handles.dart';
 
 enum SafeZoneType { actionSafe, titleSafe, centerCross, thirds, centerMarker }
 
+/// Bounds for the playback preview's long edge, in encoder pixels.
+///
+/// The floor keeps the historical 720p-max behaviour on small
+/// windows; the ceiling stops a 4K desktop/monitor from asking the
+/// bridge for multi-megapixel JPEGs at 60 fps. Between them the cap
+/// tracks the *displayed* size (see [previewLongEdgeForDisplay]):
+/// a flagship phone in landscape shows the preview ~1900 physical
+/// pixels wide, where the old hard 720 cap upscaled >2.6× and looked
+/// noticeably soft next to the paused full-size frame.
+const int previewMinLongEdge = 720;
+const int previewMaxLongEdge = 1280;
+
+/// Long-edge cap for playback preview, derived from the size the
+/// canvas will actually occupy on screen.
+///
+/// The canvas is contain-fitted into the viewport; the displayed
+/// long edge (in physical pixels) is the natural request size —
+/// larger only wastes encode/wire time, smaller upscales. Clamped
+/// to [previewMinLongEdge]..[previewMaxLongEdge]. An unknown
+/// viewport (before first layout) falls back to the floor.
+int previewLongEdgeForDisplay({
+  required double viewportWidth,
+  required double viewportHeight,
+  required double devicePixelRatio,
+  required int canvasWidth,
+  required int canvasHeight,
+}) {
+  if (viewportWidth <= 0 ||
+      viewportHeight <= 0 ||
+      devicePixelRatio <= 0 ||
+      canvasWidth <= 0 ||
+      canvasHeight <= 0) {
+    return previewMinLongEdge;
+  }
+  final viewportAspect = viewportWidth / viewportHeight;
+  final canvasAspect = canvasWidth / canvasHeight;
+  final double displayedLong;
+  if (viewportAspect >= canvasAspect) {
+    // Height-constrained: displayed height == viewport height.
+    displayedLong = math.max(viewportHeight, viewportHeight * canvasAspect);
+  } else {
+    // Width-constrained: displayed width == viewport width.
+    displayedLong = math.max(viewportWidth, viewportWidth / canvasAspect);
+  }
+  final physical = (displayedLong * devicePixelRatio).round();
+  return physical.clamp(previewMinLongEdge, previewMaxLongEdge);
+}
+
+/// The `maxWidth` argument for `getFramePreview`: the encoder caps
+/// by *width*, so convert the long-edge budget through the canvas
+/// aspect (portrait 1080×1920 at a 1280 long edge asks for width
+/// 720). Never exceeds the canvas width — the encoder keeps the
+/// canvas size when the cap is above it, so this is only a cleaner
+/// cache key, not an upscale.
+int previewWidthArgForLongEdge(
+    int longEdge, int canvasWidth, int canvasHeight) {
+  if (canvasWidth <= 0 || canvasHeight <= 0 || longEdge <= 0) {
+    return math.max(1, longEdge);
+  }
+  final byLongEdge =
+      (longEdge * canvasWidth / math.max(canvasWidth, canvasHeight)).round();
+  return math.min(canvasWidth, math.max(1, byLongEdge));
+}
+
 /// Video preview viewport — displays the current frame rendered by the
 /// Rust engine and provides playback controls.
 ///
@@ -87,6 +151,28 @@ class _PreviewViewportState extends ConsumerState<PreviewViewport> {
 
   /// Timer for continuous frame fetching during playback.
   Timer? _playbackDecodeTimer;
+
+  /// Last measured size of the preview area (logical pixels), used
+  /// to size playback preview requests to the display. Set from the
+  /// LayoutBuilder in [build]; null before first layout.
+  Size? _viewportSize;
+
+  /// Display metrics captured in [didChangeDependencies]. Read from
+  /// stored fields (not `MediaQuery.of(context)`) in [_requestFrame]
+  /// because the playhead listener fires during `initState`, where
+  /// inherited-widget lookups are illegal.
+  double _devicePixelRatio = 1;
+  Size? _screenSize;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final media = MediaQuery.maybeOf(context);
+    if (media != null) {
+      _devicePixelRatio = media.devicePixelRatio;
+      _screenSize = media.size;
+    }
+  }
 
   /// Last timeline frame index requested during playback. Playback advances
   /// the playhead faster than the project frame rate, so without this the
@@ -214,11 +300,27 @@ class _PreviewViewportState extends ConsumerState<PreviewViewport> {
     final generation = _frameGeneration;
     // Bound the long edge, including portrait projects. The native preview
     // renders the same composition, then resizes and encodes it as JPEG.
+    // The cap tracks the displayed size (clamped 720..1280) instead of
+    // a hard 720: on a flagship phone landscape the preview occupies
+    // ~1900 physical px, so 720 upscaled >2.6x and looked soft next
+    // to the paused full-size PNG. Paused requests stay full-size
+    // (previewWidth 0 below) regardless of this cap.
     final width = project?.width ?? 1920;
     final height = project?.height ?? 1080;
+    final viewport = _viewportSize ?? _screenSize;
     final previewWidth =
         ref.read(editorProvider).isPlaying && widget.frameLoader == null
-            ? math.max(1, (720 * width / math.max(width, height)).round())
+            ? previewWidthArgForLongEdge(
+                previewLongEdgeForDisplay(
+                  viewportWidth: viewport?.width ?? 0,
+                  viewportHeight: viewport?.height ?? 0,
+                  devicePixelRatio: _devicePixelRatio,
+                  canvasWidth: width,
+                  canvasHeight: height,
+                ),
+                width,
+                height,
+              )
             : 0;
     final cacheKey = (timeMs, previewWidth);
 
@@ -330,144 +432,158 @@ class _PreviewViewportState extends ConsumerState<PreviewViewport> {
           // Overlay toggle toolbar (above preview)
           if (!widget.compact) _buildOverlayToolbar(context, editorState),
 
-          // Preview area
+          // Preview area. The LayoutBuilder records the measured
+          // size so playback preview requests can be sized to the
+          // display (see previewLongEdgeForDisplay) instead of a
+          // hard-coded cap.
           Expanded(
-            child: Center(
-              child: AspectRatio(
-                aspectRatio:
-                    (project?.width ?? 1920) / (project?.height ?? 1080),
-                child: Container(
-                  decoration: BoxDecoration(
-                    color: StudioColors.videoCanvas,
-                    // Outer radius; the clipped frame inside uses outer − 1
-                    // (the border width) so corners stay concentric.
-                    borderRadius: BorderRadius.circular(StudioRadius.control),
-                    border: Border.all(color: StudioColors.hairline, width: 1),
-                  ),
-                  child: ClipRRect(
-                    borderRadius:
-                        BorderRadius.circular(StudioRadius.control - 1),
-                    child: Stack(
-                      children: [
-                      // Video frame display
-                      Center(child: _buildPreviewContent(context, editorState)),
-
-                      // Proxy state is visible on phone and desktop alike.
-                      const Positioned(
-                        top: StudioSpace.x2,
-                        left: StudioSpace.x2,
-                        child: ProxyStatusBadge(),
+            child: LayoutBuilder(
+              builder: (context, constraints) {
+                _viewportSize = constraints.biggest;
+                return Center(
+                  child: AspectRatio(
+                    aspectRatio:
+                        (project?.width ?? 1920) / (project?.height ?? 1080),
+                    child: Container(
+                      decoration: BoxDecoration(
+                        color: StudioColors.videoCanvas,
+                        // Outer radius; the clipped frame inside uses outer − 1
+                        // (the border width) so corners stay concentric.
+                        borderRadius:
+                            BorderRadius.circular(StudioRadius.control),
+                        border:
+                            Border.all(color: StudioColors.hairline, width: 1),
                       ),
+                      child: ClipRRect(
+                        borderRadius:
+                            BorderRadius.circular(StudioRadius.control - 1),
+                        child: Stack(
+                          children: [
+                            // Video frame display
+                            Center(
+                                child:
+                                    _buildPreviewContent(context, editorState)),
 
-                      // Safe zones overlay
-                      if (_showSafeZones)
-                        SafeZonesOverlay(config: _safeZoneConfig),
+                            // Proxy state is visible on phone and desktop alike.
+                            const Positioned(
+                              top: StudioSpace.x2,
+                              left: StudioSpace.x2,
+                              child: ProxyStatusBadge(),
+                            ),
 
-                      // Performance overlay (toggled from the toolbar above)
-                      if (_showPerformanceOverlay)
-                        const PerformanceOverlayWidget(),
+                            // Safe zones overlay
+                            if (_showSafeZones)
+                              SafeZonesOverlay(config: _safeZoneConfig),
 
-                      // Text overlay handles for selected text clips
-                      _buildTextOverlayHandles(context, editorState),
+                            // Performance overlay (toggled from the toolbar above)
+                            if (_showPerformanceOverlay)
+                              const PerformanceOverlayWidget(),
 
-                      // Transform handles for selected clips (move, scale, rotate)
-                      _buildTransformHandles(context, editorState),
+                            // Text overlay handles for selected text clips
+                            _buildTextOverlayHandles(context, editorState),
 
-                      // Playback controls overlay
-                      if (!widget.compact &&
-                          !editorState.isPlaying &&
-                          editorState.selectedClipId == null)
-                        Center(
-                          child: TweenAnimationBuilder<double>(
-                            tween: Tween(begin: 0.92, end: 1),
-                            duration: const Duration(milliseconds: 200),
-                            curve: Curves.easeOut,
-                            builder: (context, scale, child) =>
-                                Transform.scale(scale: scale, child: child),
-                            child: StudioPressable(
-                              scale: 0.97,
-                              semanticLabel: 'Play',
-                              onTap: () => ref
-                                  .read(editorProvider.notifier)
-                                  .togglePlayback(),
-                              child: Container(
-                                width: 64,
-                                height: 64,
-                                decoration: BoxDecoration(
-                                  color: StudioColors.control,
-                                  shape: BoxShape.circle,
-                                  border: Border.all(
-                                    color: Colors.white.withValues(alpha: 0.28),
-                                    width: 1,
-                                  ),
-                                  boxShadow: [
-                                    BoxShadow(
-                                      color:
-                                          Colors.black.withValues(alpha: 0.45),
-                                      blurRadius: 16,
-                                      offset: const Offset(0, 4),
+                            // Transform handles for selected clips (move, scale, rotate)
+                            _buildTransformHandles(context, editorState),
+
+                            // Playback controls overlay
+                            if (!widget.compact &&
+                                !editorState.isPlaying &&
+                                editorState.selectedClipId == null)
+                              Center(
+                                child: TweenAnimationBuilder<double>(
+                                  tween: Tween(begin: 0.92, end: 1),
+                                  duration: const Duration(milliseconds: 200),
+                                  curve: Curves.easeOut,
+                                  builder: (context, scale, child) =>
+                                      Transform.scale(
+                                          scale: scale, child: child),
+                                  child: StudioPressable(
+                                    scale: 0.97,
+                                    semanticLabel: 'Play',
+                                    onTap: () => ref
+                                        .read(editorProvider.notifier)
+                                        .togglePlayback(),
+                                    child: Container(
+                                      width: 64,
+                                      height: 64,
+                                      decoration: BoxDecoration(
+                                        color: StudioColors.control,
+                                        shape: BoxShape.circle,
+                                        border: Border.all(
+                                          color: Colors.white
+                                              .withValues(alpha: 0.28),
+                                          width: 1,
+                                        ),
+                                        boxShadow: [
+                                          BoxShadow(
+                                            color: Colors.black
+                                                .withValues(alpha: 0.45),
+                                            blurRadius: 16,
+                                            offset: const Offset(0, 4),
+                                          ),
+                                        ],
+                                      ),
+                                      child: const Icon(
+                                        Icons.play_arrow,
+                                        color: StudioColors.canvas,
+                                        size: 36,
+                                      ),
                                     ),
-                                  ],
-                                ),
-                                child: const Icon(
-                                  Icons.play_arrow,
-                                  color: StudioColors.canvas,
-                                  size: 36,
+                                  ),
                                 ),
                               ),
-                            ),
-                          ),
-                        ),
 
-                      // Playback speed indicator
-                      if (editorState.playbackSpeed != 1.0)
-                        Positioned(
-                          top: StudioSpace.x2,
-                          right: StudioSpace.x2,
-                          child: Container(
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: StudioSpace.x2,
-                              vertical: 3,
-                            ),
-                            decoration: BoxDecoration(
-                              color:
-                                  StudioColors.elevated.withValues(alpha: 0.88),
-                              borderRadius:
-                                  BorderRadius.circular(StudioRadius.capsule),
-                              border: Border.all(
-                                  color: StudioColors.hairline, width: 1),
-                            ),
-                            child: Text(
-                              '${editorState.playbackSpeed}x',
-                              style: const TextStyle(
-                                color: StudioColors.textPrimary,
-                                fontSize: 11,
-                                fontWeight: FontWeight.w600,
-                                fontFeatures: StudioText.tabular,
+                            // Playback speed indicator
+                            if (editorState.playbackSpeed != 1.0)
+                              Positioned(
+                                top: StudioSpace.x2,
+                                right: StudioSpace.x2,
+                                child: Container(
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: StudioSpace.x2,
+                                    vertical: 3,
+                                  ),
+                                  decoration: BoxDecoration(
+                                    color: StudioColors.elevated
+                                        .withValues(alpha: 0.88),
+                                    borderRadius: BorderRadius.circular(
+                                        StudioRadius.capsule),
+                                    border: Border.all(
+                                        color: StudioColors.hairline, width: 1),
+                                  ),
+                                  child: Text(
+                                    '${editorState.playbackSpeed}x',
+                                    style: const TextStyle(
+                                      color: StudioColors.textPrimary,
+                                      fontSize: 11,
+                                      fontWeight: FontWeight.w600,
+                                      fontFeatures: StudioText.tabular,
+                                    ),
+                                  ),
+                                ),
                               ),
-                            ),
-                          ),
-                        ),
 
-                      // Decoding indicator
-                      if (_fetchingFrame && _currentFrameBytes == null)
-                        const Positioned(
-                          bottom: StudioSpace.x2,
-                          right: StudioSpace.x2,
-                          child: SizedBox(
-                            width: 14,
-                            height: 14,
-                            child: CircularProgressIndicator(
-                              strokeWidth: 2,
-                              color: StudioColors.control,
-                            ),
-                          ),
+                            // Decoding indicator
+                            if (_fetchingFrame && _currentFrameBytes == null)
+                              const Positioned(
+                                bottom: StudioSpace.x2,
+                                right: StudioSpace.x2,
+                                child: SizedBox(
+                                  width: 14,
+                                  height: 14,
+                                  child: CircularProgressIndicator(
+                                    strokeWidth: 2,
+                                    color: StudioColors.control,
+                                  ),
+                                ),
+                              ),
+                          ],
                         ),
-                      ],
+                      ),
                     ),
                   ),
-                ),
-              ),
+                );
+              },
             ),
           ),
 
@@ -502,100 +618,106 @@ class _PreviewViewportState extends ConsumerState<PreviewViewport> {
               materialTapTargetSize: MaterialTapTargetSize.shrinkWrap),
           child: Padding(
             padding: const EdgeInsets.symmetric(horizontal: StudioSpace.x1),
-          child: Row(
-            children: [
-              Expanded(
-                child: Semantics(
-                  label: 'Playhead time',
-                  child: FittedBox(
-                      fit: BoxFit.scaleDown,
-                      child: Text(
-                        Duration(milliseconds: state.currentTimeMs).formatted,
-                        textAlign: TextAlign.center,
-                        style: StudioText.timecode.copyWith(
-                          color: StudioColors.textPrimary,
-                          fontWeight: FontWeight.w600,
-                        ),
-                      )),
+            child: Row(
+              children: [
+                Expanded(
+                  child: Semantics(
+                    label: 'Playhead time',
+                    child: FittedBox(
+                        fit: BoxFit.scaleDown,
+                        child: Text(
+                          Duration(milliseconds: state.currentTimeMs).formatted,
+                          textAlign: TextAlign.center,
+                          style: StudioText.timecode.copyWith(
+                            color: StudioColors.textPrimary,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        )),
+                  ),
                 ),
-              ),
-              IconButton(
-                tooltip: 'Previous frame',
-                padding: EdgeInsets.zero,
-                constraints: const BoxConstraints(minWidth: 36, minHeight: 36),
-                onPressed:
-                    hasMedia && state.currentTimeMs > 0 ? () => step(-1) : null,
-                icon: const Icon(Icons.skip_previous, size: 20),
-              ),
-              IconButton.filled(
-                tooltip: state.isPlaying ? 'Pause' : 'Play',
-                padding: EdgeInsets.zero,
-                constraints: const BoxConstraints(minWidth: 40, minHeight: 36),
-                style: IconButton.styleFrom(
-                  backgroundColor: StudioColors.control,
-                  foregroundColor: StudioColors.canvas,
-                  disabledBackgroundColor: StudioColors.elevated,
-                  disabledForegroundColor: StudioColors.textTertiary,
+                IconButton(
+                  tooltip: 'Previous frame',
+                  padding: EdgeInsets.zero,
+                  constraints:
+                      const BoxConstraints(minWidth: 36, minHeight: 36),
+                  onPressed: hasMedia && state.currentTimeMs > 0
+                      ? () => step(-1)
+                      : null,
+                  icon: const Icon(Icons.skip_previous, size: 20),
                 ),
-                onPressed: hasMedia ? editor.togglePlayback : null,
-                icon: Icon(state.isPlaying ? Icons.pause : Icons.play_arrow,
-                    size: 22),
-              ),
-              IconButton(
-                tooltip: 'Next frame',
-                padding: EdgeInsets.zero,
-                constraints: const BoxConstraints(minWidth: 36, minHeight: 36),
-                onPressed: hasMedia && state.currentTimeMs < state.durationMs
-                    ? () => step(1)
-                    : null,
-                icon: const Icon(Icons.skip_next, size: 20),
-              ),
-              Expanded(
-                child: Semantics(
-                  label: 'Project duration',
-                  child: FittedBox(
-                      fit: BoxFit.scaleDown,
-                      child: Text(
-                        Duration(milliseconds: state.durationMs).formatted,
-                        textAlign: TextAlign.center,
-                        style: StudioText.timecode
-                            .copyWith(color: StudioColors.textSecondary),
-                      )),
+                IconButton.filled(
+                  tooltip: state.isPlaying ? 'Pause' : 'Play',
+                  padding: EdgeInsets.zero,
+                  constraints:
+                      const BoxConstraints(minWidth: 40, minHeight: 36),
+                  style: IconButton.styleFrom(
+                    backgroundColor: StudioColors.control,
+                    foregroundColor: StudioColors.canvas,
+                    disabledBackgroundColor: StudioColors.elevated,
+                    disabledForegroundColor: StudioColors.textTertiary,
+                  ),
+                  onPressed: hasMedia ? editor.togglePlayback : null,
+                  icon: Icon(state.isPlaying ? Icons.pause : Icons.play_arrow,
+                      size: 22),
                 ),
-              ),
-              GestureDetector(
-                onLongPress: _showSafeZonePicker,
-                child: IconButton(
-                  tooltip: 'Safe zones',
-                  isSelected: _showSafeZones,
-                  color: _showSafeZones
+                IconButton(
+                  tooltip: 'Next frame',
+                  padding: EdgeInsets.zero,
+                  constraints:
+                      const BoxConstraints(minWidth: 36, minHeight: 36),
+                  onPressed: hasMedia && state.currentTimeMs < state.durationMs
+                      ? () => step(1)
+                      : null,
+                  icon: const Icon(Icons.skip_next, size: 20),
+                ),
+                Expanded(
+                  child: Semantics(
+                    label: 'Project duration',
+                    child: FittedBox(
+                        fit: BoxFit.scaleDown,
+                        child: Text(
+                          Duration(milliseconds: state.durationMs).formatted,
+                          textAlign: TextAlign.center,
+                          style: StudioText.timecode
+                              .copyWith(color: StudioColors.textSecondary),
+                        )),
+                  ),
+                ),
+                GestureDetector(
+                  onLongPress: _showSafeZonePicker,
+                  child: IconButton(
+                    tooltip: 'Safe zones',
+                    isSelected: _showSafeZones,
+                    color: _showSafeZones
+                        ? StudioColors.control
+                        : StudioColors.textSecondary,
+                    padding: EdgeInsets.zero,
+                    constraints:
+                        const BoxConstraints(minWidth: 36, minHeight: 36),
+                    onPressed: () =>
+                        setState(() => _showSafeZones = !_showSafeZones),
+                    icon: const Icon(Icons.crop_free, size: 17),
+                  ),
+                ),
+                // Real per-track/master meters. The desktop layout exposes this
+                // in the viewer toolbar; phones need it here or the meters are
+                // unreachable on the primary target.
+                IconButton(
+                  tooltip: 'Audio meters',
+                  isSelected: state.showAudioMeterBridge,
+                  color: state.showAudioMeterBridge
                       ? StudioColors.control
                       : StudioColors.textSecondary,
                   padding: EdgeInsets.zero,
                   constraints:
                       const BoxConstraints(minWidth: 36, minHeight: 36),
-                  onPressed: () =>
-                      setState(() => _showSafeZones = !_showSafeZones),
-                  icon: const Icon(Icons.crop_free, size: 17),
+                  onPressed: () => ref
+                      .read(editorProvider.notifier)
+                      .toggleAudioMeterBridge(),
+                  icon: const Icon(Icons.graphic_eq, size: 17),
                 ),
-              ),
-              // Real per-track/master meters. The desktop layout exposes this
-              // in the viewer toolbar; phones need it here or the meters are
-              // unreachable on the primary target.
-              IconButton(
-                tooltip: 'Audio meters',
-                isSelected: state.showAudioMeterBridge,
-                color: state.showAudioMeterBridge
-                    ? StudioColors.control
-                    : StudioColors.textSecondary,
-                padding: EdgeInsets.zero,
-                constraints: const BoxConstraints(minWidth: 36, minHeight: 36),
-                onPressed: () =>
-                    ref.read(editorProvider.notifier).toggleAudioMeterBridge(),
-                icon: const Icon(Icons.graphic_eq, size: 17),
-              ),
-            ],
-          ),
+              ],
+            ),
           ),
         ),
       ),
@@ -673,7 +795,8 @@ class _PreviewViewportState extends ConsumerState<PreviewViewport> {
             label: 'Perf',
             isActive: _showPerformanceOverlay,
             onTap: () {
-              setState(() => _showPerformanceOverlay = !_showPerformanceOverlay);
+              setState(
+                  () => _showPerformanceOverlay = !_showPerformanceOverlay);
             },
           ),
 
@@ -721,8 +844,7 @@ class _PreviewViewportState extends ConsumerState<PreviewViewport> {
               ),
               title: const Text(
                 'Safe Zone Types',
-                style:
-                    TextStyle(color: StudioColors.textPrimary, fontSize: 16),
+                style: TextStyle(color: StudioColors.textPrimary, fontSize: 16),
               ),
               content: Column(
                 mainAxisSize: MainAxisSize.min,

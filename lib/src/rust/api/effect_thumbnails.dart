@@ -43,15 +43,21 @@ class EffectThumbnailService {
     required String clipId,
     required EffectThumbnailKind kind,
     required String gradeId,
-    double intensity = 1,
     required int timeMs,
+    double intensity = 1,
+    int revision = 0,
   }) {
     if (clipId.isEmpty || gradeId.isEmpty) return Future.value(null);
     if (!EngineService.instance.isInitialized) return Future.value(null);
 
     // Bucket the playhead so a scrub does not invalidate every tile.
+    // The render revision is part of the key: a tile is rendered over
+    // the clip's *current* effect chain, so editing any effect on
+    // the clip changes what its tiles should show even at the same
+    // playhead second — without the revision the disk cache served
+    // the pre-edit grade indefinitely.
     final bucket = timeMs ~/ 1000;
-    final key = _key(clipId, kind, gradeId, intensity, bucket);
+    final key = _key(clipId, kind, gradeId, intensity, bucket, revision);
     final memoryHit = _memory[key];
     if (memoryHit != null) return Future.value(memoryHit);
     final pending = _pending[key];
@@ -72,8 +78,22 @@ class EffectThumbnailService {
 
   /// Drops cached artwork for a clip whose grade changed underneath it.
   void invalidateClip(String clipId) {
-    _memory.removeWhere((key, _) => key.startsWith('$clipId|'));
-    _pending.removeWhere((key, _) => key.startsWith('$clipId|'));
+    // Keys are 'v3|$clipId|…' — the prefix must include the version
+    // segment or this matched nothing at all.
+    bool matches(String key) => key.startsWith('v3|$clipId|');
+    _memory.removeWhere((key, _) => matches(key));
+    _pending.removeWhere((key, _) => matches(key));
+    // Disk entries are keyed by hash, so forgetting the map entry
+    // alone would leave the file to be re-found by hash on the next
+    // load; delete the files too.
+    final stale = _diskPaths.entries
+        .where((entry) => matches(entry.key))
+        .map((entry) => entry.value)
+        .toList();
+    _diskPaths.removeWhere((key, _) => matches(key));
+    for (final file in stale) {
+      file.delete().ignore();
+    }
   }
 
   String _key(
@@ -82,9 +102,10 @@ class EffectThumbnailService {
     String gradeId,
     double intensity,
     int bucket,
+    int revision,
   ) =>
-      'v2|$clipId|${kind.name}:$gradeId|${(intensity * 100).round()}|$bucket|'
-      '$maxWidth';
+      'v3|$clipId|${kind.name}:$gradeId|${(intensity * 100).round()}|$bucket|'
+      'r$revision|$maxWidth';
 
   Future<T> _enqueue<T>(Future<T> Function() task) {
     final result = _queue.then((_) async {

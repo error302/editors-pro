@@ -38,6 +38,18 @@ class MediaLibraryService {
     '.webp',
     '.bmp',
     '.gif',
+    // Camera RAW stills (PhotoLab imports; the engine edits the embedded
+    // JPEG preview and flags it via the probe's RAW honesty fields).
+    '.cr3',
+    '.cr2',
+    '.nef',
+    '.arw',
+    '.dng',
+    '.raf',
+    '.orf',
+    '.rw2',
+    '.pef',
+    '.srw',
   };
 
   final Directory? _storageDirectory;

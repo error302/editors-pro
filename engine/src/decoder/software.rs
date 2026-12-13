@@ -7,6 +7,11 @@
 use ffmpeg_next as ffmpeg;
 
 use super::{FrameData, VideoInfo};
+#[cfg(feature = "ffmpeg")]
+use super::{
+    av_time_base_to_ms, display_transform_for_stream, displayed_dimensions, pts_to_ms,
+    source_ms_to_av_time_base, start_offset_ms_for, stream_duration_to_ms, DisplayTransform,
+};
 
 /// Software-only video decoder using FFmpeg
 #[cfg(feature = "ffmpeg")]
@@ -34,6 +39,19 @@ pub struct SoftwareDecoder {
     scaler_src_format: Option<ffmpeg::format::Pixel>,
     scaler_src_width: u32,
     scaler_src_height: u32,
+    /// Resolved swscale colour coefficients + range the cached
+    /// scaler was configured with (see `color_scaler`): a raw
+    /// `Context::get` scaler always assumes BT.601 limited, which
+    /// mis-decodes tagged BT.709/full-range sources.
+    scaler_coeffs: i32,
+    scaler_src_full_range: bool,
+    /// Signed start offset in ms (Task A), shared semantics with the
+    /// hardware decoder: source_time 0 == first presented frame.
+    start_offset_ms: i64,
+    /// Display rotation applied to scaled RGBA output (Task B).
+    display_transform: DisplayTransform,
+    /// Per-clip "interpret footage" overrides (see `color_scaler`).
+    interpretation: super::color_scaler::FootageInterpretation,
 }
 
 #[cfg(feature = "ffmpeg")]
@@ -53,6 +71,43 @@ impl SoftwareDecoder {
             scaler_src_format: None,
             scaler_src_width: 0,
             scaler_src_height: 0,
+            scaler_coeffs: 0,
+            scaler_src_full_range: false,
+            start_offset_ms: 0,
+            display_transform: DisplayTransform::Rot0,
+            interpretation: super::color_scaler::FootageInterpretation::default(),
+        }
+    }
+
+    /// Apply per-clip interpretation overrides. Unlike the hardware
+    /// decoder (which caches raw frames), this decoder caches scaled
+    /// RGBA, so a change must also drop pending/selected frames.
+    pub fn set_interpretation(
+        &mut self,
+        interpretation: super::color_scaler::FootageInterpretation,
+    ) {
+        if self.interpretation != interpretation {
+            self.interpretation = interpretation;
+            self.scaler = None;
+            self.scaler_src_format = None;
+            self.scaler_src_width = 0;
+            self.scaler_src_height = 0;
+            self.scaler_coeffs = 0;
+            self.scaler_src_full_range = false;
+            self.pending_frame = None;
+            self.selected_frame = None;
+            self.last_frame_request = None;
+        }
+    }
+
+    /// Manual rotation override wins over container metadata.
+    fn effective_display_transform(&self) -> DisplayTransform {
+        match self.interpretation.manual_rotation_degrees() {
+            Some(90) => DisplayTransform::Clockwise90,
+            Some(180) => DisplayTransform::Rot180,
+            Some(270) => DisplayTransform::Clockwise270,
+            Some(_) => DisplayTransform::Rot0,
+            None => self.display_transform,
         }
     }
 
@@ -69,48 +124,54 @@ impl SoftwareDecoder {
             .ok_or("No video stream found")?;
         let video_idx = video_stream.index();
 
-        let context = ffmpeg::codec::context::Context::from_parameters(video_stream.parameters())
+        let context = super::software_decoder_context_from_parameters(video_stream.parameters())
             .map_err(|e| format!("Decoder context error: {}", e))?;
 
-        let decoder = context
+        let mut decoder = context
             .decoder()
             .video()
             .map_err(|e| format!("Video decoder error: {}", e))?;
+        super::force_software_formats(&mut decoder);
 
         let frame_rate = video_stream.avg_frame_rate();
         let fps = frame_rate.numerator() as f32 / frame_rate.denominator().max(1) as f32;
 
-        // Phase A fix: guard against AV_NOPTS_VALUE (defined as INT64_MIN in
-        // libavutil) which would overflow when cast to u64 and multiplied by
-        // 1000. We compare against the literal value to avoid depending on
-        // whether `ffmpeg::sys::AV_NOPTS_VALUE` is exposed as a `i64` const
-        // vs. a `u64` const across ffmpeg-sys-next versions.
-        const AV_NOPTS_VALUE: i64 = i64::MIN;
-        let container_duration = format_context.duration();
-        let duration_ms: u64 = if container_duration > 0 && container_duration != AV_NOPTS_VALUE {
-            (container_duration as u64)
-                .saturating_mul(1000)
-                .checked_div(ffmpeg::sys::AV_TIME_BASE as u64)
-                .unwrap_or(0)
-        } else {
-            0
-        };
+        // Task A: source-time basis (shared helpers in decoder/mod.rs,
+        // identical to the hardware decoder). av_time_base_to_ms maps
+        // AV_NOPTS_VALUE/negative container durations to 0 so the
+        // stream-duration fallback below engages.
+        let start_offset_ms = start_offset_ms_for(&video_stream, &format_context);
+        let display_transform = display_transform_for_stream(&video_stream);
+        let (display_width, display_height) =
+            displayed_dimensions(decoder.width(), decoder.height(), display_transform);
+        if display_transform.degrees_cw() != 0 {
+            log::info!(
+                "Software decoder: display rotation {}° CW (stored {}x{} presented {}x{})",
+                display_transform.degrees_cw(),
+                decoder.width(),
+                decoder.height(),
+                display_width,
+                display_height
+            );
+        }
+        let duration_ms = av_time_base_to_ms(format_context.duration());
 
         let audio_stream = format_context
             .streams()
             .find(|s| s.parameters().medium() == ffmpeg::media::Type::Audio);
 
         let video_info = VideoInfo {
-            width: decoder.width(),
-            height: decoder.height(),
+            width: display_width,
+            height: display_height,
             fps,
             duration_ms: if duration_ms > 0 {
                 duration_ms
             } else {
-                let dur = video_stream.duration() as f64
-                    * video_stream.time_base().numerator() as f64
-                    / video_stream.time_base().denominator().max(1) as f64;
-                (dur * 1000.0) as u64
+                stream_duration_to_ms(
+                    video_stream.duration(),
+                    video_stream.time_base().numerator() as i64,
+                    video_stream.time_base().denominator() as i64,
+                )
             },
             codec_name: decoder
                 .codec()
@@ -154,28 +215,46 @@ impl SoftwareDecoder {
         self.scaler_src_format = None;
         self.scaler_src_width = 0;
         self.scaler_src_height = 0;
+        self.scaler_coeffs = 0;
+        self.scaler_src_full_range = false;
+        self.start_offset_ms = start_offset_ms;
+        self.display_transform = display_transform;
 
         Ok(())
     }
 
-    /// Return a scaler suitable for the decoder's current output format,
-    /// rebuilding it only when the source format/dimensions change.
-    /// Phase B optimization: avoids creating a fresh scaler per frame.
-    fn scaler_for_current_decoder(
+    /// Return a scaler suitable for the decoded frame's format,
+    /// dimensions AND colour tags, rebuilding it only when any of
+    /// those change. Phase B optimization: avoids creating a fresh
+    /// scaler per frame. Colour tags come from the decoded frame
+    /// itself (authoritative over the decoder context), resolved
+    /// through `color_scaler` — see that module for why a raw
+    /// `Context::get` scaler (always BT.601 limited) is wrong for
+    /// tagged BT.709 / full-range sources.
+    fn scaler_for_decoded_frame(
         &mut self,
+        frame: &ffmpeg::util::frame::Video,
     ) -> Result<&mut ffmpeg::software::scaling::context::Context, String> {
-        let decoder = self.decoder.as_ref().ok_or("No decoder")?;
-        let src_format = decoder.format();
-        let src_width = decoder.width();
-        let src_height = decoder.height();
+        let src_format = frame.format();
+        let src_width = frame.width();
+        let src_height = frame.height();
+        let (coeffs, src_full) = super::color_scaler::resolve_for_frame_with_override(
+            frame.color_space(),
+            frame.color_range(),
+            src_format,
+            src_height,
+            &self.interpretation,
+        );
 
         let needs_rebuild = self.scaler.is_none()
             || self.scaler_src_format != Some(src_format)
             || self.scaler_src_width != src_width
-            || self.scaler_src_height != src_height;
+            || self.scaler_src_height != src_height
+            || self.scaler_coeffs != coeffs
+            || self.scaler_src_full_range != src_full;
 
         if needs_rebuild {
-            let new_scaler = ffmpeg::software::scaling::context::Context::get(
+            let mut new_scaler = ffmpeg::software::scaling::context::Context::get(
                 src_format,
                 src_width,
                 src_height,
@@ -185,10 +264,19 @@ impl SoftwareDecoder {
                 ffmpeg::software::scaling::Flags::BILINEAR,
             )
             .map_err(|e| format!("Scaler error: {}", e))?;
+            super::color_scaler::configure_scaler(
+                &mut new_scaler,
+                coeffs,
+                src_full,
+                coeffs,
+                true,
+            );
             self.scaler = Some(new_scaler);
             self.scaler_src_format = Some(src_format);
             self.scaler_src_width = src_width;
             self.scaler_src_height = src_height;
+            self.scaler_coeffs = coeffs;
+            self.scaler_src_full_range = src_full;
         }
 
         Ok(self.scaler.as_mut().expect("scaler was just initialized"))
@@ -197,8 +285,9 @@ impl SoftwareDecoder {
     /// Seek to a specific timestamp in milliseconds
     pub fn seek_to(&mut self, time_ms: u64) -> Result<(), String> {
         let format_context = self.format_context.as_mut().ok_or("Not open")?;
-        // Input::seek uses stream -1 and therefore AV_TIME_BASE microseconds.
-        let target = time_ms.saturating_mul(1000).min(i64::MAX as u64) as i64;
+        // Input::seek takes absolute AV_TIME_BASE units (stream -1);
+        // convert from the source-time basis with the Task A offset.
+        let target = source_ms_to_av_time_base(time_ms, self.start_offset_ms);
         format_context
             .seek(target, ..target)
             .map_err(|e| format!("Seek failed: {}", e))?;
@@ -267,15 +356,22 @@ impl SoftwareDecoder {
                     .map_err(|e| format!("Drain decoder error: {}", e))?,
             }
         }
+        // timestamp() is best_effort_timestamp (presentation order);
+        // shift into the source-time basis (Task A).
         let pts = decoded
             .timestamp()
             .or(decoded.pts())
             .ok_or("Decoded frame has no timestamp")?;
-        let pts_ms = (pts * tb.numerator() as i64 * 1000) / tb.denominator().max(1) as i64;
-        self.scaler_for_current_decoder()?
+        let pts_ms = pts_to_ms(
+            pts,
+            tb.numerator() as i64,
+            tb.denominator() as i64,
+            self.start_offset_ms,
+        );
+        self.scaler_for_decoded_frame(&decoded)?
             .run(&decoded, &mut scaled)
             .map_err(|e| format!("Scale error: {}", e))?;
-        self.current_position_ms = pts_ms.max(0) as u64;
+        self.current_position_ms = pts_ms;
         let mut frame = FrameData::with_pool(scaled.width(), scaled.height());
         frame.truncate_to_frame_size();
         let row_bytes = scaled.width() as usize * 4;
@@ -285,6 +381,10 @@ impl SoftwareDecoder {
             frame.data[destination..destination + row_bytes]
                 .copy_from_slice(&scaled.data(0)[source..source + row_bytes]);
         }
+        // Task B: rotate the scaled RGBA copy (scaler stays unrotated).
+        // A clip's manual rotation override replaces the container
+        // transform (manual wins — never both).
+        frame.apply_display_transform(self.effective_display_transform());
         frame.timestamp_ms = self.current_position_ms;
         frame.is_keyframe = decoded.is_key();
         Ok(Some(frame))
@@ -345,6 +445,10 @@ impl SoftwareDecoder {
         self.scaler_src_format = None;
         self.scaler_src_width = 0;
         self.scaler_src_height = 0;
+        self.scaler_coeffs = 0;
+        self.scaler_src_full_range = false;
+        self.start_offset_ms = 0;
+        self.display_transform = DisplayTransform::Rot0;
         log::info!("Software decoder closed");
     }
 }
@@ -400,4 +504,10 @@ impl SoftwareDecoder {
     }
 
     pub fn close(&mut self) {}
+
+    pub fn set_interpretation(
+        &mut self,
+        _interpretation: super::color_scaler::FootageInterpretation,
+    ) {
+    }
 }

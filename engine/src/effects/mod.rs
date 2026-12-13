@@ -49,7 +49,6 @@ pub use transitions::{Transition, TransitionType};
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "snake_case")]
 pub enum EffectType {
-    Filter,
     Transition,
     TextOverlay,
     ChromaKey,
@@ -62,6 +61,12 @@ pub enum EffectType {
     FilmGrain,
     Stabilization,
     ColorGrading,
+    /// Unknown/newer effect types deserialize as `Filter`: the pipeline
+    /// then looks the effect up by name, warns, and skips it, so a project
+    /// saved by a newer engine still opens instead of failing to load.
+    /// Must stay the last variant for serde's `other` fallback.
+    #[serde(other)]
+    Filter,
 }
 
 /// An effect that can be applied to a clip

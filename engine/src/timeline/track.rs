@@ -12,10 +12,13 @@ use crate::effects::transitions::Transition;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TrackType {
-    Video,
     Audio,
     Text,
     Effect,
+    /// Unknown/newer track types deserialize as `Video` instead of
+    /// failing the load. Must stay last for serde's `other` fallback.
+    #[serde(other)]
+    Video,
 }
 
 impl std::fmt::Display for TrackType {
@@ -43,18 +46,33 @@ pub struct Track {
     pub is_overlay: bool,
     /// Clips arranged on this track in temporal order
     pub clips: Vec<Clip>,
-    /// Whether the track is locked (prevents editing)
+    /// Whether the track is locked (prevents editing). `#[serde(default)]`
+    /// keeps .epp files saved before lock/mute existed loading with the
+    /// documented defaults (unlocked, visible, unmuted, unity gain, centre).
+    #[serde(default)]
     pub locked: bool,
     /// Whether the track is visible/audible
+    #[serde(default = "default_true")]
     pub visible: bool,
     /// Whether the track is muted
+    #[serde(default)]
     pub muted: bool,
     /// Track volume level (0.0 to 2.0, 1.0 = normal)
+    #[serde(default = "default_track_volume")]
     pub volume: f32,
     /// Track pan (-1.0 to 1.0, 0.0 = center)
+    #[serde(default)]
     pub pan: f32,
     /// Vertical order on the timeline (0 = topmost)
     pub order_index: u32,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_track_volume() -> f32 {
+    1.0
 }
 
 impl Track {

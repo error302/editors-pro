@@ -661,6 +661,109 @@ impl Command for SetTrackLockedCommand {
     }
 }
 
+/// Shift every clip on one track by the same signed delta, as a single
+/// undoable edit (used by multicam audio sync: aligning angle B must not
+/// take one undo step per clip). Keyframes move with their clips via
+/// `Clip::shift_to`. Rejected atomically — before anything mutates —
+/// when the track/clips are locked, any clip would move before the
+/// timeline start, or any keyframe/end would overflow.
+#[derive(Debug, Clone)]
+pub struct ShiftTrackClipsCommand {
+    pub track_id: String,
+    /// Signed timeline delta in milliseconds (positive = later).
+    pub shift_ms: i64,
+    previous_starts: Vec<(String, u64)>,
+}
+
+impl ShiftTrackClipsCommand {
+    pub fn new(track_id: String, shift_ms: i64) -> Self {
+        Self { track_id, shift_ms, previous_starts: Vec::new() }
+    }
+
+    fn shifted_start(start_ms: u64, shift_ms: i64) -> Result<u64, String> {
+        let next = start_ms as i128 + shift_ms as i128;
+        if next < 0 || next >= u64::MAX as i128 {
+            return Err("Shift would move a clip off the timeline".into());
+        }
+        Ok(next as u64)
+    }
+}
+
+impl Command for ShiftTrackClipsCommand {
+    fn execute(&mut self, timeline: &mut Timeline) -> Result<CommandResult, String> {
+        let track = timeline
+            .find_track(&self.track_id)
+            .ok_or_else(|| format!("Track {} not found", self.track_id))?;
+        if track.locked {
+            return Err("Track is locked".into());
+        }
+        if track.clips.iter().any(|clip| clip.is_edit_locked()) {
+            return Err("A clip on this track is locked".into());
+        }
+        // Plan and preflight every clip on clones so a failure (negative
+        // start, keyframe overflow) leaves the timeline untouched.
+        let mut plan: Vec<(String, u64)> = Vec::with_capacity(track.clips.len());
+        for clip in &track.clips {
+            let new_start = Self::shifted_start(clip.start_ms, self.shift_ms)?;
+            let mut probe = clip.clone();
+            probe.shift_to(new_start)?;
+            plan.push((clip.id.clone(), clip.start_ms));
+        }
+        self.previous_starts = plan;
+        let affected_clip_ids: Vec<String> = {
+            let track = timeline
+                .find_track_mut(&self.track_id)
+                .ok_or_else(|| format!("Track {} not found", self.track_id))?;
+            let mut affected = Vec::with_capacity(track.clips.len());
+            for clip in &mut track.clips {
+                let new_start = Self::shifted_start(clip.start_ms, self.shift_ms)?;
+                clip.shift_to(new_start)?;
+                affected.push(clip.id.clone());
+            }
+            affected
+        };
+        timeline.recalculate_duration();
+        Ok(CommandResult {
+            success: true,
+            message: format!("Track shifted by {}ms", self.shift_ms),
+            affected_clip_ids,
+        })
+    }
+
+    fn undo(&mut self, timeline: &mut Timeline) -> Result<CommandResult, String> {
+        if self.previous_starts.is_empty() {
+            return Err("Track shift has not executed".into());
+        }
+        // Preflight on clones, then restore every original start.
+        for (clip_id, old_start) in &self.previous_starts {
+            let clip = timeline
+                .find_clip(clip_id)
+                .map(|(_, clip)| clip)
+                .ok_or_else(|| format!("Clip {clip_id} not found"))?;
+            let mut probe = clip.clone();
+            probe.shift_to(*old_start)?;
+        }
+        let mut affected = Vec::with_capacity(self.previous_starts.len());
+        for (clip_id, old_start) in &self.previous_starts {
+            let clip = timeline
+                .find_clip_mut(clip_id)
+                .ok_or_else(|| format!("Clip {clip_id} not found"))?;
+            clip.shift_to(*old_start)?;
+            affected.push(clip_id.clone());
+        }
+        timeline.recalculate_duration();
+        Ok(CommandResult {
+            success: true,
+            message: "Track shift undone".into(),
+            affected_clip_ids: affected,
+        })
+    }
+
+    fn description(&self) -> String {
+        "Shift track clips".into()
+    }
+}
+
 /// Atomically replace a clip's effects, retaining the complete stack for undo.
 #[derive(Debug, Clone)]
 pub struct ReplaceClipEffectsCommand {
@@ -1056,6 +1159,24 @@ impl Command for SetSpeedCurveCommand {
                 }
                 shifted.push((clip.id.clone(), clip.start_ms, new_start as u64));
             }
+        }
+
+        // Preflight every mutation on clones so a ripple failure (e.g. a
+        // far-future keyframe overflowing when shifted) rejects the whole
+        // command with the timeline untouched, instead of leaving the
+        // target clip retimed with only some followers shifted and no
+        // undo entry (the history only records successful executions).
+        clip_start
+            .checked_add(new_duration)
+            .ok_or("Speed change would move the clip off the timeline")?;
+        for (id, _old_start, new_start) in &shifted {
+            let mut probe = timeline.tracks[track_idx]
+                .clips
+                .iter()
+                .find(|c| c.id == *id)
+                .ok_or_else(|| format!("Clip {id} not found"))?
+                .clone();
+            probe.shift_to(*new_start)?;
         }
 
         // Apply: curve + retimed duration on the target clip, then ripple.

@@ -13,11 +13,15 @@ pub mod managers;
 pub mod project_preview;
 
 #[cfg(test)]
+mod auto_enhance_tests;
+#[cfg(test)]
 mod bridge_api_tests;
 #[cfg(test)]
 mod commands_tests;
 #[cfg(test)]
 mod proxy_async_tests;
+#[cfg(test)]
+mod frame_blend_tests;
 #[cfg(test)]
 mod still_cache_tests;
 use serde::{Deserialize, Serialize};
@@ -29,6 +33,7 @@ use crate::audio::mixer::{
     measure_audio_meters, AudioBuffer, AudioMixer, AudioMetersResult, TrackAudioSource,
     VolumeEnvelope,
 };
+use crate::audio::time_stretch::{tape_resample_pcm, time_stretch_pcm};
 use crate::audio::waveform::WaveformData;
 use crate::decoder::hardware::HardwareDecoder;
 use crate::decoder::VideoInfo;
@@ -47,11 +52,11 @@ use crate::timeline::clip::Clip;
 use crate::timeline::command::{
     AddClipCommand, AddEffectCommand, AddKeyframeCommand, AddOverlayCommand, Command,
     CommandHistory, MoveClipCommand, RemoveClipCommand, RemoveEffectCommand, RemoveKeyframeCommand,
-    SetEffectParameterCommand, SetSpeedCurveCommand, SetTrackLockedCommand, SetTrackMutedCommand, SetTrackVolumeCommand, SetTransitionBoundary, SplitClipCommand,
+    SetEffectParameterCommand, SetSpeedCurveCommand, SetTrackLockedCommand, SetTrackMutedCommand, SetTrackVolumeCommand, SetTransitionBoundary, ShiftTrackClipsCommand, SplitClipCommand,
     ToggleTrackVisibilityCommand, TrimClipCommand, UpdateKeyframeCommand,
 };
 use crate::timeline::edit::{
-    ClipAudioCommand, ClipEditCommand, ClipEditOperation, ReplaceClipSourceCommand, RollCutCommand,
+    ClipAudioCommand, ClipEditCommand, ClipEditOperation, ClipFrameBlendCommand, ReplaceClipSourceCommand, RollCutCommand,
     SlideClipCommand,
 };
 use crate::timeline::keyframe::{Keyframe, KEYFRAME_PROPERTIES};
@@ -66,6 +71,144 @@ static EXTERNAL_EXPORT_CANCEL_REQUESTED: std::sync::atomic::AtomicBool =
 fn overlay_sample_time(clip: &Clip, time_ms: u64) -> u64 {
     let last = clip.start_ms.saturating_add(clip.duration_ms.saturating_sub(1));
     time_ms.clamp(clip.start_ms, last)
+}
+
+// ─── Frame-blend slow motion ─────────────────────────────────────────
+//
+// Audit of the pre-existing path: `decode_asset_frame` computed
+// `trim_start + (relative as f32 * speed_at(relative)) as u64` —
+// integer-millisecond truncation — and the decoder returns the last
+// frame whose timestamp is <= that request. At 0.25x on a 30 fps
+// source the exact source position advances ~8 ms per output frame
+// while source frames are ~33 ms apart, so each source frame is
+// shown ~4 times in a row (judder), then jumps.
+//
+// The blend path below (opt-in per clip, constant speed < 1.0 only)
+// instead brackets the exact (fractional) source position between
+// two neighbouring source frames — located on the nominal CFR grid
+// from the source fps, then refined against the decoded frames'
+// actual timestamps — and crossfades them by the exact fraction.
+// This is a plain alpha blend of two real frames, NOT optical-flow
+// motion estimation: fast motion ghosts, and the UI copy says so.
+// At speed >= 1.0 (or blend off, or a variable speed curve) there is
+// no plan and the original nearest-frame path runs bit-identically.
+
+/// Neighbouring source-frame bracket for one output frame.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct SlowmoBlendPlan {
+    /// Exact fractional source position in milliseconds.
+    pub exact_source_ms: f64,
+    /// Nominal index of the earlier source frame on the fps grid.
+    pub floor_frame_index: u64,
+    /// Decode request (ms) that yields the earlier frame via the
+    /// decoder's "last frame <= t" selection: trunc(exact).
+    pub floor_decode_ms: u64,
+    /// Decode request (ms) that yields the next frame: the start of
+    /// the next nominal frame interval, rounded up to whole ms.
+    pub ceil_decode_ms: u64,
+    /// Nominal blend fraction in [0, 1] toward the next frame.
+    pub fraction: f64,
+}
+
+/// Compute the blend plan for `clip` at timeline `time_ms`, or `None`
+/// when blending does not apply (toggle off, still image handled by
+/// the caller, constant speed not < 1.0, variable curve, unknown
+/// fps). Constant-speed only, by design: for a curve the exact
+/// position is the integral of speed, which the existing decode
+/// path also approximates instantaneously — blending on top of that
+/// approximation would be dishonest.
+pub(crate) fn slowmo_blend_plan(
+    clip: &Clip,
+    time_ms: u64,
+    source_fps: f32,
+) -> Option<SlowmoBlendPlan> {
+    if !clip.frame_blend_slowmo {
+        return None;
+    }
+    let speed = clip.constant_speed_for_edit().ok()?;
+    if !(speed < 1.0) {
+        return None;
+    }
+    if !source_fps.is_finite() || source_fps <= 0.0 {
+        return None;
+    }
+    let relative_ms = time_ms.saturating_sub(clip.start_ms) as f64;
+    let exact_source_ms = clip.trim_start_ms as f64 + relative_ms * speed;
+    let frame_dur_ms = 1000.0 / source_fps as f64;
+    let floor_frame_index = (exact_source_ms / frame_dur_ms).floor();
+    let floor_grid_ms = floor_frame_index * frame_dur_ms;
+    let fraction = ((exact_source_ms - floor_grid_ms) / frame_dur_ms).clamp(0.0, 1.0);
+    Some(SlowmoBlendPlan {
+        exact_source_ms,
+        floor_frame_index: floor_frame_index.max(0.0) as u64,
+        floor_decode_ms: exact_source_ms.floor().max(0.0) as u64,
+        ceil_decode_ms: (floor_grid_ms + frame_dur_ms).ceil().max(0.0) as u64,
+        fraction,
+    })
+}
+
+/// Refine the blend fraction against the decoded neighbours' actual
+/// timestamps. Falls back to the nominal grid fraction when the
+/// timestamps do not bracket the exact position (VFR).
+pub(crate) fn blend_fraction_for(
+    plan: &SlowmoBlendPlan,
+    earlier: &crate::decoder::FrameData,
+    later: &crate::decoder::FrameData,
+) -> f64 {
+    let a = earlier.timestamp_ms as f64;
+    let b = later.timestamp_ms as f64;
+    if b > a && plan.exact_source_ms >= a && plan.exact_source_ms <= b {
+        ((plan.exact_source_ms - a) / (b - a)).clamp(0.0, 1.0)
+    } else {
+        plan.fraction
+    }
+}
+
+/// Crossfade two same-size RGBA8 frames by `fraction` (0 = `earlier`
+/// exactly, 1 = `later` exactly; per-channel linear interpolation
+/// with rounding, alpha included). Mismatched sizes return `earlier`
+/// unchanged rather than a corrupt mix.
+pub(crate) fn blend_frame_data(
+    earlier: &crate::decoder::FrameData,
+    later: &crate::decoder::FrameData,
+    fraction: f64,
+) -> crate::decoder::FrameData {
+    if earlier.width != later.width
+        || earlier.height != later.height
+        || earlier.data.len() != later.data.len()
+        || !fraction.is_finite()
+    {
+        return earlier.clone();
+    }
+    if fraction <= 0.0 {
+        return earlier.clone();
+    }
+    if fraction >= 1.0 {
+        return later.clone();
+    }
+    // Fixed-point mix (fraction quantised to 1/256): for an 8.3 MB
+    // 1080p frame this integer loop is several times cheaper than
+    // per-byte f64 math, and the quantisation is far below one
+    // output level for any fraction.
+    let q = (fraction * 256.0).round().clamp(0.0, 256.0) as u32;
+    if q == 0 {
+        return earlier.clone();
+    }
+    if q >= 256 {
+        return later.clone();
+    }
+    let inv = 256 - q;
+    let mut out = crate::decoder::FrameData::blank(earlier.width, earlier.height);
+    for (dst, (a, b)) in out
+        .data
+        .iter_mut()
+        .zip(earlier.data.iter().zip(later.data.iter()))
+    {
+        *dst = ((u32::from(*a) * inv + u32::from(*b) * q + 128) >> 8) as u8;
+    }
+    out.timestamp_ms = earlier.timestamp_ms;
+    out.is_keyframe = earlier.is_keyframe;
+    out
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -104,6 +247,10 @@ struct ProxyJob {
     source_path: String,
     quality: ProxyQuality,
     cache_dir: String,
+    /// Interpretation of the clip that triggered this job (Auto for
+    /// import-time jobs): the proxy is tagged with the resolved
+    /// matrix/range so preview matches export.
+    interpretation: crate::decoder::color_scaler::FootageInterpretation,
 }
 
 /// The main engine API that Flutter interacts with
@@ -124,6 +271,13 @@ pub struct EditorsProEngine {
     export_canceled: std::sync::atomic::AtomicBool,
     /// Cached audio data keyed by asset_id for quick access
     audio_cache: std::collections::HashMap<String, AudioBuffer>,
+    /// Full-clip WSOLA-stretched audio for pitch-locked clips, keyed by
+    /// `clip|asset|trim_start|source_total_ms|speed_bits|rate|channels`.
+    /// The whole clip is stretched once (not per mix window) so chunked
+    /// export/preview windows slice a single consistent render and stay
+    /// click-free at window joins. Keyed on everything that can change
+    /// the render, so edits simply miss; bounded by clearing when full.
+    pitch_stretch_cache: std::collections::HashMap<String, AudioBuffer>,
     /// Ducking configurations per track
     ducking_configs: std::collections::HashMap<String, DuckingConfig>,
     /// Proxy manager for tracking proxy files
@@ -153,6 +307,19 @@ pub struct EditorsProEngine {
     /// never reused, and cloning multi-megabyte RGBA frames at 30–60 fps is
     /// pure overhead on the preview hot path.
     last_decode_source_time: std::collections::HashMap<String, u64>,
+    /// Source frame rate per decoded file path, learned from the
+    /// decoder when a frame-blend slow-motion clip is decoded. The
+    /// blend plan needs fps before the decoder is opened on a path
+    /// (and on frame-cache hits the decoder may be elsewhere).
+    source_fps_by_path: std::collections::HashMap<String, f32>,
+    /// One-frame holdover for frame-blend slow motion, keyed by
+    /// `"{path}:{source_frame_index}"`. Sequential slow-motion
+    /// playback would otherwise request floor(t) after ceil(t) every
+    /// output frame — a backward seek per frame. Holding the decoded
+    /// "next" frame lets the following output frame take it as its
+    /// floor frame and keep decoder requests monotonic. Cleared with
+    /// the frame cache.
+    blend_next_frames: std::collections::HashMap<String, crate::decoder::FrameData>,
     /// Single-entry cache of the last decoded still image, keyed by file
     /// path. Export renders with `cache_frames = false`, so without this
     /// every exported frame of an image clip re-decodes the full-res photo
@@ -162,7 +329,8 @@ pub struct EditorsProEngine {
     /// Cleared with the frame cache on timeline invalidation/project switch,
     /// matching the frame cache's existing staleness semantics.
     still_image_cache: Option<(String, crate::decoder::FrameData)>,
-    /// Phase F.3: timeline markers. Persisted in-memory; future versions
+    /// Phase F.3: timeline markers. Mirrored into `Project::markers` on
+    /// save and restored on project activation; future versions
     /// should serialize to the .epp project file alongside tracks + clips.
     /// See engine/src/effects/markers.rs and persona/skills/.../SKILL.md.
     marker_manager: crate::effects::markers::MarkerManager,
@@ -181,6 +349,13 @@ pub struct EditorsProEngine {
     /// short-term + momentary LUFS when the loudness analyzer supports
     /// windowed measurement.
     last_loudness: std::sync::Mutex<Option<LoudnessResult>>,
+    /// Whole-timeline loudness-normalization cache: (fingerprint,
+    /// applied gain dB, measured program stats). The fingerprint
+    /// covers the target, master gain, sample rate and everything in
+    /// the timeline/mixer state that feeds the mix, so a stale gain
+    /// is never applied after an edit. Cleared when the audio cache
+    /// is written back directly (`set_audio_samples`).
+    loudness_normalize_cache: Option<(String, f64, LoudnessResult)>,
     /// Phase F.5: active LUT applied to every frame in get_frame.
     active_lut: Option<crate::effects::lut::Lut>,
     /// Phase F.5: LUT application intensity (0.0 = no LUT, 1.0 = full).
@@ -223,6 +398,7 @@ impl EditorsProEngine {
             current_file_path: None,
             export_canceled: std::sync::atomic::AtomicBool::new(false),
             audio_cache: std::collections::HashMap::new(),
+            pitch_stretch_cache: std::collections::HashMap::new(),
             ducking_configs: std::collections::HashMap::new(),
             proxy_manager: ProxyManager::new(ProxyQuality::P480),
             cache_dir: String::new(),
@@ -233,11 +409,14 @@ impl EditorsProEngine {
             pending_proxy_assets: std::collections::HashSet::new(),
             frame_cache: crate::storage::lru_cache::LruCache::with_budget_mb(256),
             last_decode_source_time: std::collections::HashMap::new(),
+            source_fps_by_path: std::collections::HashMap::new(),
+            blend_next_frames: std::collections::HashMap::new(),
             still_image_cache: None,
             marker_manager: crate::effects::markers::MarkerManager::new(),
             track_mixer_state: std::collections::HashMap::new(),
             track_eq_settings: std::collections::HashMap::new(),
             last_loudness: std::sync::Mutex::new(None),
+            loudness_normalize_cache: None,
             active_lut: None,
             active_lut_intensity: 1.0,
             last_loudness_analysis_ms: std::sync::atomic::AtomicU64::new(0),
@@ -257,6 +436,7 @@ impl EditorsProEngine {
     pub fn invalidate_frame_cache(&mut self) {
         self.frame_cache.clear();
         self.still_image_cache = None;
+        self.blend_next_frames.clear();
     }
 
     /// Initialize the engine (must be called before any other operations)
@@ -339,6 +519,18 @@ impl EditorsProEngine {
                 asset.codec = Some(info.codec_name.clone());
                 asset.bitrate = Some(info.bitrate);
                 decoder.close();
+                // Detected colour/fps/rotation for the inspector's
+                // "Auto (709 · limited)" labels. Probe failure keeps
+                // the asset usable (labels fall back to defaults).
+                #[cfg(feature = "ffmpeg")]
+                if let Ok(tags) =
+                    crate::decoder::color_scaler::probe_video_tags(file_path)
+                {
+                    asset.detected_fps = Some(tags.fps);
+                    asset.detected_color_matrix = tags.color_matrix;
+                    asset.detected_color_range = tags.color_range;
+                    asset.detected_rotation_degrees = tags.rotation_degrees;
+                }
             }
             MediaType::Audio => {
                 let mut decoder = AudioDecoder::new();
@@ -395,17 +587,75 @@ impl EditorsProEngine {
             bitrate: info.bitrate,
             import_date: chrono::Utc::now().timestamp_millis(),
             thumbnail_path: None,
+            detected_fps: info.detected_fps,
+            detected_color_matrix: info.detected_color_matrix,
+            detected_color_range: info.detected_color_range,
+            detected_rotation_degrees: info.detected_rotation_degrees,
         };
-        let project = self.project.as_mut().ok_or("No project open")?;
+        let restored_id = restored_asset.id.clone();
+        let source_changed = {
+            let project = self.project.as_mut().ok_or("No project open")?;
+            match project
+                .media_assets
+                .iter_mut()
+                .find(|asset| asset.id == restored_id)
+            {
+                Some(existing) => {
+                    let changed = existing.file_path != restored_asset.file_path
+                        || existing.file_size_bytes != restored_asset.file_size_bytes
+                        || existing.width != restored_asset.width
+                        || existing.height != restored_asset.height
+                        || existing.duration_ms != restored_asset.duration_ms
+                        || existing.media_type != restored_asset.media_type;
+                    // Dart DB restores don't carry detected tags; don't
+                    // clobber probe data loaded from the .epp with them.
+                    let mut restored_asset = restored_asset;
+                    if restored_asset.detected_color_matrix.is_empty() {
+                        restored_asset.detected_fps = existing.detected_fps;
+                        restored_asset.detected_color_matrix =
+                            existing.detected_color_matrix.clone();
+                        restored_asset.detected_color_range =
+                            existing.detected_color_range.clone();
+                        restored_asset.detected_rotation_degrees =
+                            existing.detected_rotation_degrees;
+                    }
+                    *existing = restored_asset;
+                    changed
+                }
+                None => {
+                    project.add_media_asset(restored_asset);
+                    false
+                }
+            }
+        };
 
-        if let Some(existing) = project
-            .media_assets
-            .iter_mut()
-            .find(|asset| asset.id == restored_asset.id)
-        {
-            *existing = restored_asset;
-        } else {
-            project.add_media_asset(restored_asset);
+        if source_changed {
+            // The asset's source changed under a stable ID (missing-media
+            // relink / file replacement): decoded frames, the still-image
+            // cache, any registered proxy, and baked stabilization tracks
+            // were derived from the old bytes and must not be served for
+            // the new source. Identical metadata on project reactivation
+            // (the .epp asset restored from the DB row) does not reach
+            // here, so a normal reopen keeps its caches.
+            self.invalidate_frame_cache();
+            self.proxy_manager.remove_proxy(&restored_id);
+            self.stabilization_cache.clear();
+            if let Some(project) = self.project.as_mut() {
+                for clip in project
+                    .timeline_mut()
+                    .tracks
+                    .iter_mut()
+                    .flat_map(|track| track.clips.iter_mut())
+                {
+                    if clip.asset_id == restored_id {
+                        for effect in clip.effects.iter_mut().filter(|effect| {
+                            effect.effect_type == crate::effects::EffectType::Stabilization
+                        }) {
+                            effect.stabilization_track = None;
+                        }
+                    }
+                }
+            }
         }
 
         Ok(())
@@ -841,6 +1091,86 @@ impl EditorsProEngine {
         Ok(composed)
     }
 
+    // ─── One-tap auto-enhancements (measure composed frames) ─────────
+
+    /// Sample time used to measure a clip: `at_time_ms` when it falls
+    /// inside the clip (the usual playhead case), otherwise the clip
+    /// midpoint, so two sequential clips can both be measured even
+    /// though no single playhead position shows both.
+    fn clip_sample_time(clip: &Clip, at_time_ms: u64) -> u64 {
+        if clip.contains_time(at_time_ms) {
+            at_time_ms
+        } else {
+            clip.start_ms
+                .saturating_add(clip.duration_ms / 2)
+                .min(clip.end_ms().saturating_sub(1).max(clip.start_ms))
+        }
+    }
+
+    /// Measure the composed frame for one clip through the same
+    /// `get_frame_internal` composition preview/export use, so effects
+    /// already on every clip (and the active LUT) count in the stats.
+    fn measure_clip_stats(
+        &mut self,
+        clip_id: &str,
+        at_time_ms: u64,
+    ) -> Result<crate::analysis::auto_enhance::FrameStats, String> {
+        let clip = {
+            let project = self.project.as_ref().ok_or("No project open")?;
+            let (track, clip) = project
+                .timeline()
+                .find_clip(clip_id)
+                .ok_or_else(|| format!("Clip {clip_id} not found"))?;
+            if track.track_type != TrackType::Video {
+                return Err(format!("Clip {clip_id} is not a video clip"));
+            }
+            clip.clone()
+        };
+        let sample_time = Self::clip_sample_time(&clip, at_time_ms);
+        let frame = self
+            .get_frame_internal(sample_time, true, true, None)
+            .map_err(|e| e.to_string())?;
+        crate::analysis::auto_enhance::compute_frame_stats(
+            &frame.data,
+            frame.width as usize,
+            frame.height as usize,
+        )
+        .ok_or_else(|| format!("No frame data to measure for clip {clip_id} at {sample_time}ms"))
+    }
+
+    /// Derive color-match parameters that move `target_clip_id`'s
+    /// measured stats toward `reference_clip_id`'s. Pure measurement:
+    /// nothing is written to the timeline — the caller applies the
+    /// returned Temperature/Saturation/Contrast/Brightness params as
+    /// ordinary new clip effects.
+    pub fn match_clip_color(
+        &mut self,
+        reference_clip_id: &str,
+        target_clip_id: &str,
+        at_time_ms: u64,
+    ) -> Result<crate::analysis::auto_enhance::ColorMatchParams, String> {
+        if reference_clip_id == target_clip_id {
+            return Err("Choose a different reference clip to match to".into());
+        }
+        let reference = self.measure_clip_stats(reference_clip_id, at_time_ms)?;
+        let target = self.measure_clip_stats(target_clip_id, at_time_ms)?;
+        Ok(crate::analysis::auto_enhance::derive_color_match(
+            &reference, &target,
+        ))
+    }
+
+    /// Derive auto-balance parameters for one clip from the composed
+    /// frame at `at_time_ms` (clamped into the clip). Pure measurement:
+    /// nothing is written to the timeline.
+    pub fn auto_balance_clip(
+        &mut self,
+        clip_id: &str,
+        at_time_ms: u64,
+    ) -> Result<crate::analysis::auto_enhance::AutoBalanceParams, String> {
+        let stats = self.measure_clip_stats(clip_id, at_time_ms)?;
+        Ok(crate::analysis::auto_enhance::derive_auto_balance(&stats))
+    }
+
     fn resolve_asset_path(&self, asset: &MediaAsset, use_proxies: bool) -> String {
         if use_proxies && asset.media_type == MediaType::Video {
             self.proxy_manager
@@ -1058,7 +1388,7 @@ impl EditorsProEngine {
                 .trim_start_ms
                 .saturating_add(index.saturating_mul(step_ms))
                 .min(clip.trim_start_ms.saturating_add(source_duration_ms.saturating_sub(1)));
-            let frame = self.decode_video_file(&asset_path, source_time)?;
+            let frame = self.decode_video_file(&asset_path, source_time, &clip.interpret)?;
             let dims = (frame.width as usize, frame.height as usize);
             match analysis_dims {
                 None => {
@@ -1155,18 +1485,56 @@ impl EditorsProEngine {
         time_ms: u64,
         cache_frames: bool,
     ) -> Result<crate::decoder::FrameData, String> {
+        // Frame-blend slow motion (preview and export share this path
+        // via get_frame_internal, so they blend identically). Returns
+        // None when the plan does not apply, leaving the original
+        // nearest-frame behaviour below bit-identical.
+        if media_type != MediaType::Image {
+            if let Some(blended) =
+                self.try_decode_blended_slowmo(clip, file_path, time_ms, cache_frames)
+            {
+                return blended;
+            }
+        }
         let relative_time = time_ms.saturating_sub(clip.start_ms);
-        let source_time = if media_type == MediaType::Image {
+        let raw_source_time = if media_type == MediaType::Image {
             0
         } else {
             clip.trim_start_ms + (relative_time as f32 * clip.speed_at(relative_time)) as u64
         };
+        // "Interpret footage" fps override: conform the requested
+        // source time onto the assumed-fps grid (identity for Auto).
+        // Preview and export share this path, so both agree.
+        let source_time = clip.interpret.conform_source_time_ms(raw_source_time);
+        self.decode_asset_frame_at_source_time(
+            clip, file_path, media_type, source_time, cache_frames,
+        )
+    }
+
+    /// Decode one frame at an explicit source time. This is the
+    /// original `decode_asset_frame` body (still-image cache, proxy
+    /// fallback, frame cache) parameterised by source time so the
+    /// blend path reuses identical semantics for both neighbours.
+    #[allow(clippy::too_many_arguments)]
+    fn decode_asset_frame_at_source_time(
+        &mut self,
+        clip: &Clip,
+        file_path: &str,
+        media_type: MediaType,
+        source_time: u64,
+        cache_frames: bool,
+    ) -> Result<crate::decoder::FrameData, String> {
         // Original and proxy frames must never share a cache entry.
         // Only build the key when caching is on: export passes
         // cache_frames=false and would otherwise allocate it per frame
         // only to drop it unused.
-        let mut cache_key =
-            cache_frames.then(|| format!("{}:{}:{}", clip.asset_id, source_time, file_path));
+        let interpret_key = clip.interpret.cache_key_component();
+        let mut cache_key = cache_frames.then(|| {
+            format!(
+                "{}:{}:{}:{}",
+                clip.asset_id, source_time, file_path, interpret_key
+            )
+        });
 
         if let Some(cache_key) = &cache_key {
             if let Some(cached) = self.frame_cache.get(cache_key) {
@@ -1200,7 +1568,7 @@ impl EditorsProEngine {
             }
             frame
         } else {
-            match self.decode_video_file(file_path, source_time) {
+            match self.decode_video_file(file_path, source_time, &clip.interpret) {
                 Ok(frame) => frame,
                 Err(error) => {
                     // A registered proxy is only an optimization: reopen
@@ -1226,7 +1594,10 @@ impl EditorsProEngine {
                         self.frame_cache.remove(stale_key);
                     }
                     cache_key = cache_frames.then(|| {
-                        format!("{}:{}:{}", clip.asset_id, source_time, original_path)
+                        format!(
+                            "{}:{}:{}:{}",
+                            clip.asset_id, source_time, original_path, interpret_key
+                        )
                     });
                     if let Some(cache_key) = &cache_key {
                         if let Some(cached) = self.frame_cache.get(cache_key) {
@@ -1237,7 +1608,7 @@ impl EditorsProEngine {
                     // half-open on the bad proxy; reset before retrying.
                     self.decoder.close();
                     self.current_file_path = None;
-                    match self.decode_video_file(&original_path, source_time) {
+                    match self.decode_video_file(&original_path, source_time, &clip.interpret) {
                         Ok(frame) => frame,
                         Err(fallback_error) => {
                             return Err(format!(
@@ -1251,7 +1622,8 @@ impl EditorsProEngine {
         };
 
         if cache_frames {
-            let sequential_key = format!("{}:{}", clip.asset_id, file_path);
+            let sequential_key =
+                format!("{}:{}:{}", clip.asset_id, file_path, interpret_key);
             let sequential = self
                 .last_decode_source_time
                 .get(&sequential_key)
@@ -1278,12 +1650,161 @@ impl EditorsProEngine {
         Ok(decoded)
     }
 
+    /// Frame-blend slow-motion decode. `None` = plan does not apply
+    /// (fall through to the nearest-frame path). `Some(Ok(frame))` =
+    /// blended frame, or honestly the single floor frame when the
+    /// next frame cannot be obtained (clip tail) or fps is unknown.
+    fn try_decode_blended_slowmo(
+        &mut self,
+        clip: &Clip,
+        file_path: &str,
+        time_ms: u64,
+        cache_frames: bool,
+    ) -> Option<Result<crate::decoder::FrameData, String>> {
+        if !clip.frame_blend_slowmo {
+            return None;
+        }
+        let speed = clip.constant_speed_for_edit().ok()?;
+        if !(speed < 1.0) {
+            return None;
+        }
+        let relative_ms = time_ms.saturating_sub(clip.start_ms) as f64;
+        let exact_source_ms = clip.trim_start_ms as f64 + relative_ms * speed;
+
+        // fps: learned map first, then the open decoder when it is
+        // positioned on this file. Unknown fps -> decode the floor
+        // frame (the exact frame the nearest path would show), learn
+        // fps from the now-open decoder, and continue if possible.
+        let known_fps = self.source_fps_by_path.get(file_path).copied().or_else(|| {
+            (self.current_file_path.as_deref() == Some(file_path))
+                .then(|| self.decoder.get_video_info().map(|info| info.fps))
+                .flatten()
+        });
+
+        let plan = known_fps
+            .and_then(|fps| slowmo_blend_plan(clip, time_ms, fps));
+        let (plan, earlier) = match plan {
+            Some(plan) => {
+                let hold_key =
+                    format!("{}:{}", file_path, plan.floor_frame_index);
+                let earlier = match self.blend_next_frames.remove(&hold_key) {
+                    Some(held) => held,
+                    None => match self.decode_asset_frame_at_source_time(
+                        clip,
+                        file_path,
+                        MediaType::Video,
+                        plan.floor_decode_ms,
+                        cache_frames,
+                    ) {
+                        Ok(frame) => frame,
+                        Err(error) => return Some(Err(error)),
+                    },
+                };
+                (plan, earlier)
+            }
+            None => {
+                // No fps yet: one ordinary decode at the truncated
+                // exact position both serves this frame and opens the
+                // decoder so its fps can be learned.
+                let floor_decode_ms = exact_source_ms.floor().max(0.0) as u64;
+                let earlier = match self.decode_asset_frame_at_source_time(
+                    clip,
+                    file_path,
+                    MediaType::Video,
+                    floor_decode_ms,
+                    cache_frames,
+                ) {
+                    Ok(frame) => frame,
+                    Err(error) => return Some(Err(error)),
+                };
+                let fps = self
+                    .decoder
+                    .get_video_info()
+                    .map(|info| info.fps)
+                    .filter(|fps| fps.is_finite() && *fps > 0.0);
+                let Some(fps) = fps else {
+                    return Some(Ok(earlier));
+                };
+                if let Some(open_path) = self.current_file_path.clone() {
+                    // The decoder may have fallen back proxy->original;
+                    // key by the path actually decoded, and also by
+                    // the requested path (same file/fps).
+                    self.source_fps_by_path.insert(open_path, fps);
+                }
+                self.source_fps_by_path.insert(file_path.to_string(), fps);
+                let Some(plan) = slowmo_blend_plan(clip, time_ms, fps) else {
+                    return Some(Ok(earlier));
+                };
+                (plan, earlier)
+            }
+        };
+
+        if plan.fraction <= 1e-6 {
+            return Some(Ok(earlier));
+        }
+
+        let later = match self.decode_asset_frame_at_source_time(
+            clip,
+            file_path,
+            MediaType::Video,
+            plan.ceil_decode_ms,
+            cache_frames,
+        ) {
+            Ok(frame) => frame,
+            Err(error) => {
+                // Clip tail (no next frame): honestly show the floor
+                // frame rather than failing the output frame.
+                log::warn!(
+                    "Frame-blend: no next frame at {}ms for clip {} ({error}); showing earlier frame",
+                    plan.ceil_decode_ms,
+                    clip.id
+                );
+                return Some(Ok(earlier));
+            }
+        };
+
+        // Learn fps opportunistically whenever the decoder is open on
+        // this file, so later cache-hit frames can still plan.
+        if self.current_file_path.as_deref() == Some(file_path) {
+            if let Some(fps) = self.decoder.get_video_info().map(|info| info.fps) {
+                if fps.is_finite() && fps > 0.0 {
+                    self.source_fps_by_path.insert(file_path.to_string(), fps);
+                }
+            }
+        }
+
+        if later.timestamp_ms <= earlier.timestamp_ms {
+            // Same frame (VFR gap longer than the nominal interval):
+            // blending it with itself is the identity.
+            return Some(Ok(earlier));
+        }
+        let fraction = blend_fraction_for(&plan, &earlier, &later);
+        let blended = blend_frame_data(&earlier, &later, fraction);
+
+        // Hold the "next" frame for the following output frame (see
+        // blend_next_frames doc): keeps sequential decoder requests
+        // monotonic instead of seek-per-frame. Bounded: drop the
+        // whole holdover when it grows past a handful of entries.
+        if self.blend_next_frames.len() > 16 {
+            self.blend_next_frames.clear();
+        }
+        self.blend_next_frames
+            .insert(format!("{}:{}", file_path, plan.floor_frame_index + 1), later);
+        Some(Ok(blended))
+    }
+
     /// Decode one video frame, opening the file first when the decoder is
-    /// currently positioned on a different path.
+    /// currently positioned on a different path. The clip's
+    /// interpretation overrides are pushed into the decoder on every
+    /// call (a no-op when unchanged): forced matrix/range win over
+    /// stream tags in the scaler, manual rotation wins over
+    /// container metadata. Preview (original or proxy) and export
+    /// both go through here, so all three agree.
     fn decode_video_file(
         &mut self,
         file_path: &str,
         source_time: u64,
+        interpretation: &crate::decoder::color_scaler::FootageInterpretation,
     ) -> Result<crate::decoder::FrameData, String> {
         if self.current_file_path.as_deref() != Some(file_path) {
             self.decoder.close();
@@ -1291,6 +1812,7 @@ impl EditorsProEngine {
             self.decoder.open(file_path)?;
             self.current_file_path = Some(file_path.to_string());
         }
+        self.decoder.set_interpretation(*interpretation);
         self.decoder.decode_frame_at(source_time)
     }
 
@@ -1578,6 +2100,7 @@ impl EditorsProEngine {
         // collect_finished_proxies; stale source paths are never adopted.
         while self.proxy_result_receiver.try_recv().is_ok() {}
         if let Ok(mut reading) = self.last_loudness.lock() { *reading = None; }
+        self.loudness_normalize_cache = None;
         if let Ok(mut meters) = self.last_meters.lock() { *meters = None; }
         self.last_loudness_analysis_ms.store(0, std::sync::atomic::Ordering::Relaxed);
         self.export_canceled.store(false, std::sync::atomic::Ordering::Relaxed);
@@ -1586,6 +2109,10 @@ impl EditorsProEngine {
         self.track_mixer_state = saved.track_mixer_state;
         self.track_eq_settings = saved.track_eq_settings;
         self.ducking_configs = saved.ducking_configs;
+        // Markers travel with the project now (persisted in .epp); a new
+        // or freshly loaded project starts from exactly its own list, so
+        // markers can neither vanish on restart nor leak across projects.
+        self.marker_manager.markers = project.markers.clone();
         self.renderer.set_canvas_size(project.settings.width, project.settings.height);
         let info = ProjectInfo::from_project(&project);
         self.project = Some(project);
@@ -1599,8 +2126,10 @@ impl EditorsProEngine {
         self.project.as_ref().ok_or("No project open")?.settings.validate_for_rendering()?;
         let saved = self.snapshot_render_state();
         saved.validate()?;
+        let markers = self.marker_manager.markers.clone();
         let project = self.project.as_mut().ok_or("No project open")?;
         project.render_state = Some(saved);
+        project.markers = markers;
         project.save_as_epp(&PathBuf::from(path))
     }
 
@@ -2332,6 +2861,50 @@ impl EditorsProEngine {
         Ok(())
     }
 
+    /// Merge validated style extras (background box, outline, shadow,
+    /// animation) into a text clip's persisted properties as one undo step.
+    /// `extras_json` is the flat key/value object defined by
+    /// `crate::effects::text_render::apply_text_extras`; a null group leader
+    /// (or animation "none") removes that group.
+    pub fn set_text_extras(&mut self, clip_id: &str, extras_json: &str) -> Result<(), String> {
+        use crate::effects::text_render::apply_text_extras;
+        use crate::timeline::command::CommandResult;
+        use crate::timeline::Timeline;
+        use std::collections::HashMap;
+        #[derive(Debug)]
+        struct SetTextExtrasCommand {
+            id: String,
+            before: HashMap<String, serde_json::Value>,
+            after: HashMap<String, serde_json::Value>,
+        }
+        impl Command for SetTextExtrasCommand {
+            fn execute(&mut self, timeline: &mut Timeline) -> Result<CommandResult, String> {
+                timeline.find_clip_mut(&self.id).ok_or("Text clip no longer exists")?.properties = self.after.clone();
+                Ok(CommandResult { success: true, message: "Text style updated".into(), affected_clip_ids: vec![self.id.clone()] })
+            }
+            fn undo(&mut self, timeline: &mut Timeline) -> Result<CommandResult, String> {
+                timeline.find_clip_mut(&self.id).ok_or("Text clip no longer exists")?.properties = self.before.clone();
+                Ok(CommandResult { success: true, message: "Text style update undone".into(), affected_clip_ids: vec![self.id.clone()] })
+            }
+            fn description(&self) -> String { "Update text style extras".into() }
+        }
+        let extras: serde_json::Value = serde_json::from_str(extras_json)
+            .map_err(|error| format!("Invalid text style extras JSON: {error}"))?;
+        let project = self.project.as_mut().ok_or("No project open")?;
+        let (_, clip) = project.timeline().find_clip(clip_id).ok_or_else(|| format!("Clip {} not found", clip_id))?;
+        if clip.get_property("text_type").and_then(|value| value.as_str()) != Some("text_overlay") {
+            return Err(format!("Clip {} is not a text clip", clip_id));
+        }
+        let mut merged = serde_json::Map::from_iter(clip.properties.clone());
+        apply_text_extras(&mut merged, &extras)?;
+        let after: HashMap<String, serde_json::Value> = merged.into_iter().collect();
+        if after != clip.properties {
+            let command = SetTextExtrasCommand { id: clip_id.into(), before: clip.properties.clone(), after };
+            self.command_history.execute(Box::new(command), project.timeline_mut())?;
+        }
+        Ok(())
+    }
+
     pub fn set_text_position(&mut self, clip_id: &str, position_x: f32, position_y: f32) -> Result<(), String> {
         self.update_text_overlay(clip_id, None, None, None, None, Some(position_x), Some(position_y))
     }
@@ -2386,6 +2959,36 @@ impl EditorsProEngine {
             .unwrap_or(1.0)
     }
 
+    /// Set the export loudness-normalization target in LUFS
+    /// (`None` = Off). Persisted in `ProjectSettings` like the master
+    /// fader; applied in the shared mix path after the master gain
+    /// (see `mix_audio_at_format_inner`). Finite values outside
+    /// −40…−8 LUFS are rejected instead of silently clamped, so a UI
+    /// bug surfaces instead of exporting at an unintended level.
+    pub fn set_loudness_target_lufs(
+        &mut self,
+        target_lufs: Option<f32>,
+    ) -> Result<(), String> {
+        if let Some(value) = target_lufs {
+            if !value.is_finite() || !(-40.0..=-8.0).contains(&value) {
+                return Err("Loudness target must be finite and between -40 and -8 LUFS (or Off)".into());
+            }
+        }
+        let project = self.project.as_mut().ok_or("No project open")?;
+        project.settings.loudness_target_lufs = target_lufs;
+        self.loudness_normalize_cache = None;
+        log::info!("Set loudness target to {:?}", target_lufs);
+        Ok(())
+    }
+
+    /// Current loudness-normalization target (sanitized); `None`
+    /// (Off) when unset or no project is open.
+    pub fn get_loudness_target_lufs(&self) -> Option<f32> {
+        self.project
+            .as_ref()
+            .and_then(|project| project.settings.sanitized_loudness_target_lufs())
+    }
+
     /// Set the volume level for a track
     pub fn set_track_volume(&mut self, track_id: &str, volume: f32) -> Result<(), String> {
         let project = self.project.as_mut().ok_or("No project open")?;
@@ -2432,6 +3035,7 @@ impl EditorsProEngine {
         clip_id: &str,
         volume: Option<f32>,
         muted: Option<bool>,
+        pitch_lock: Option<bool>,
     ) -> Result<(), String> {
         if volume.is_some_and(|value| !(0.0..=2.0).contains(&value)) {
             return Err("Clip audio volume must be between 0% and 200%".into());
@@ -2449,11 +3053,307 @@ impl EditorsProEngine {
         ) {
             return Err("Select a video or audio clip".into());
         }
-        let before = (clip.volume, clip.muted);
-        let after = (volume.unwrap_or(clip.volume), muted.unwrap_or(clip.muted));
+        let before = (clip.volume, clip.muted, clip.pitch_lock);
+        let after = (
+            volume.unwrap_or(clip.volume),
+            muted.unwrap_or(clip.muted),
+            pitch_lock.unwrap_or(clip.pitch_lock),
+        );
         if before != after {
             let command = ClipAudioCommand { clip_id: clip_id.into(), before, after };
             self.command_history.execute(Box::new(command), project.timeline_mut())?;
+        }
+        Ok(())
+    }
+
+    /// Toggle frame-blend slow motion on a clip (one undo step).
+    pub fn set_clip_frame_blend_slowmo(
+        &mut self,
+        clip_id: &str,
+        enabled: bool,
+    ) -> Result<(), String> {
+        let project = self.project.as_mut().ok_or("No project open")?;
+        let (track, clip) = project.timeline().find_clip(clip_id).ok_or("Clip not found")?;
+        if track.locked || clip.is_edit_locked() {
+            return Err("Unlock the clip and its track to change slow-motion blending".into());
+        }
+        let before = clip.frame_blend_slowmo;
+        if before != enabled {
+            let command = ClipFrameBlendCommand { clip_id: clip_id.into(), before, after: enabled };
+            self.command_history.execute(Box::new(command), project.timeline_mut())?;
+        }
+        Ok(())
+    }
+
+    /// Measure the audio offset between two multicam angle tracks
+    /// (analysis only — nothing is moved). See
+    /// `crate::analysis::audio_sync` for the sign convention:
+    /// `offset_ms` positive means the matched moment carries a later
+    /// source timestamp in the target angle's file; `shift_ms` is
+    /// the timeline shift that aligns the target track to the
+    /// reference, accounting for both clips' placement and speed.
+    ///
+    /// Windows: up to 30 s of the reference clip's audio from the
+    /// common timeline region, against up to 50 s of the target
+    /// clip's audio spanning −10 s…+40 s around the corresponding
+    /// position, both downmixed/resampled to 8 kHz and correlated
+    /// by FFT. Refuses (Err) on silence or when the normalised
+    /// correlation peak is below `MIN_SYNC_CONFIDENCE` — the caller
+    /// must not guess a shift from unrelated audio.
+    pub fn estimate_multicam_audio_sync(
+        &mut self,
+        reference_track_id: &str,
+        target_track_id: &str,
+    ) -> Result<MulticamAudioSyncEstimate, String> {
+        use crate::analysis::audio_sync::{
+            downmix_mono_resampled, estimate_audio_offset, MIN_SYNC_CONFIDENCE,
+            SYNC_SAMPLE_RATE,
+        };
+        if reference_track_id == target_track_id {
+            return Err("Choose two different angle tracks to sync".into());
+        }
+        // Snapshot the earliest clip of each angle track.
+        let (reference_clip, target_clip) = {
+            let project = self.project.as_ref().ok_or("No project open")?;
+            let earliest = |track_id: &str| -> Result<Clip, String> {
+                let track = project
+                    .timeline()
+                    .find_track(track_id)
+                    .ok_or_else(|| format!("Track {track_id} not found"))?;
+                if track.track_type != TrackType::Video {
+                    return Err(format!("Track {} is not a video angle track", track.name));
+                }
+                track
+                    .clips
+                    .iter()
+                    .min_by_key(|clip| clip.start_ms)
+                    .cloned()
+                    .ok_or_else(|| format!("Track {} has no clips to sync", track.name))
+            };
+            (earliest(reference_track_id)?, earliest(target_track_id)?)
+        };
+
+        let source_at = |clip: &Clip, timeline_ms: u64| -> Result<f64, String> {
+            let relative = timeline_ms.saturating_sub(clip.start_ms);
+            let speed = clip.speed_at(relative) as f64;
+            if !speed.is_finite() || speed <= 0.0 {
+                return Err("Clip speed is invalid for audio sync".into());
+            }
+            Ok(clip.trim_start_ms as f64 + relative as f64 * speed)
+        };
+        let source_end = |clip: &Clip| -> f64 {
+            clip.trim_start_ms as f64 + clip.source_duration_ms() as f64
+        };
+
+        let common_ms = reference_clip.start_ms.max(target_clip.start_ms);
+        let ref_start = source_at(&reference_clip, common_ms)?;
+        let tgt_at_common = source_at(&target_clip, common_ms)?;
+        let ref_end = (ref_start + 30_000.0).min(source_end(&reference_clip));
+        let tgt_start = (tgt_at_common - 10_000.0).max(target_clip.trim_start_ms as f64).max(0.0);
+        let tgt_end = (tgt_at_common + 40_000.0).min(source_end(&target_clip));
+        if ref_end - ref_start < 2_000.0 || tgt_end - tgt_start < 2_000.0 {
+            return Err(
+                "The two angles overlap for less than 2 seconds; cannot measure audio sync"
+                    .into(),
+            );
+        }
+
+        let mono_window = |engine: &mut Self, asset_id: &str, start_ms: f64, end_ms: f64| {
+            let segment = {
+                let buffer = engine.cached_audio_samples(asset_id)?;
+                buffer.segment(start_ms.max(0.0) as u64, end_ms.max(0.0) as u64)
+            };
+            Ok::<Vec<f32>, String>(downmix_mono_resampled(
+                &segment.samples,
+                segment.sample_rate,
+                segment.channels,
+                SYNC_SAMPLE_RATE,
+            ))
+        };
+        let reference_audio =
+            mono_window(self, &reference_clip.asset_id.clone(), ref_start, ref_end)?;
+        let target_audio =
+            mono_window(self, &target_clip.asset_id.clone(), tgt_start, tgt_end)?;
+
+        let estimate = estimate_audio_offset(
+            &reference_audio,
+            &target_audio,
+            SYNC_SAMPLE_RATE,
+            ref_start,
+            tgt_start,
+        )
+        .ok_or_else(|| {
+            "Could not measure audio sync: one angle has silence (or inaudible audio) \
+             in the overlapping region"
+                .to_string()
+        })?;
+        if estimate.confidence < MIN_SYNC_CONFIDENCE {
+            return Err(format!(
+                "Audio sync refused: the two angles' audio does not match confidently \
+                 (confidence {:.2}, minimum {:.2} required). Align the angles manually \
+                 instead of guessing.",
+                estimate.confidence, MIN_SYNC_CONFIDENCE
+            ));
+        }
+
+        // Timeline shift aligning the same moment on both tracks:
+        //   ref.start + (a_match - ref.trim)/ref.speed
+        //     == tgt.start + shift + (b_match - tgt.trim)/tgt.speed
+        // with b_match = a_match + offset (module sign convention).
+        let a_match = ref_start;
+        let b_match = a_match + estimate.offset_ms;
+        let ref_speed = reference_clip
+            .speed_at(common_ms.saturating_sub(reference_clip.start_ms)) as f64;
+        let tgt_speed = target_clip
+            .speed_at(common_ms.saturating_sub(target_clip.start_ms)) as f64;
+        if !ref_speed.is_finite() || ref_speed <= 0.0 || !tgt_speed.is_finite() || tgt_speed <= 0.0 {
+            return Err("Clip speed is invalid for audio sync".into());
+        }
+        let shift = reference_clip.start_ms as f64
+            + (a_match - reference_clip.trim_start_ms as f64) / ref_speed
+            - target_clip.start_ms as f64
+            - (b_match - target_clip.trim_start_ms as f64) / tgt_speed;
+        if !shift.is_finite() {
+            return Err("Audio sync produced an invalid shift".into());
+        }
+        Ok(MulticamAudioSyncEstimate {
+            offset_ms: estimate.offset_ms,
+            shift_ms: shift.round() as i64,
+            confidence: estimate.confidence,
+        })
+    }
+
+    /// Shift every clip on a track by `shift_ms` as one undoable edit
+    /// (see `ShiftTrackClipsCommand`). Multicam audio sync applies
+    /// the measured `shift_ms` through here so aligning an angle is
+    /// a single undo step, however many clips it holds.
+    pub fn shift_track_clips(
+        &mut self,
+        track_id: &str,
+        shift_ms: i64,
+    ) -> Result<(), String> {
+        if shift_ms == 0 {
+            return Ok(());
+        }
+        let project = self.project.as_mut().ok_or("No project open")?;
+        let track = project
+            .timeline()
+            .find_track(track_id)
+            .ok_or_else(|| format!("Track {track_id} not found"))?;
+        if track.clips.is_empty() {
+            return Err("That track has no clips to shift".into());
+        }
+        let command = ShiftTrackClipsCommand::new(track_id.to_string(), shift_ms);
+        self.command_history
+            .execute(Box::new(command), project.timeline_mut())?;
+        log::info!("Shifted track {} by {}ms for multicam sync", track_id, shift_ms);
+        Ok(())
+    }
+
+    /// Set a clip's "interpret footage" overrides (colour
+    /// matrix/range, assumed fps, rotation) as one undo step.
+    /// Forced values win over stream/container metadata in preview,
+    /// proxy and export alike; Auto defers to the detected tags.
+    /// Changing the interpretation invalidates decoded-frame caches
+    /// and re-queues the asset proxy tagged with the new resolved
+    /// description.
+    pub fn set_clip_interpretation(
+        &mut self,
+        clip_id: &str,
+        interpretation: crate::decoder::color_scaler::FootageInterpretation,
+    ) -> Result<(), String> {
+        use crate::decoder::color_scaler::FootageInterpretation;
+        use crate::timeline::command::CommandResult;
+        use crate::timeline::Timeline;
+        #[derive(Debug)]
+        struct SetInterpretationCommand {
+            clip_id: String,
+            before: FootageInterpretation,
+            after: FootageInterpretation,
+        }
+        impl Command for SetInterpretationCommand {
+            fn execute(&mut self, timeline: &mut Timeline) -> Result<CommandResult, String> {
+                Self::apply(timeline, &self.clip_id, self.after)
+            }
+            fn undo(&mut self, timeline: &mut Timeline) -> Result<CommandResult, String> {
+                Self::apply(timeline, &self.clip_id, self.before)
+            }
+            fn description(&self) -> String {
+                "Interpret footage".into()
+            }
+        }
+        impl SetInterpretationCommand {
+            fn apply(
+                timeline: &mut Timeline,
+                clip_id: &str,
+                value: FootageInterpretation,
+            ) -> Result<CommandResult, String> {
+                let clip = timeline
+                    .find_clip_mut(clip_id)
+                    .ok_or("Clip not found")?;
+                clip.interpret = value;
+                Ok(CommandResult {
+                    success: true,
+                    message: "Footage interpretation updated".into(),
+                    affected_clip_ids: vec![clip_id.into()],
+                })
+            }
+        }
+
+        if let Some(fps) = interpretation.fps {
+            if !fps.is_finite() || !(0.1..=240.0).contains(&fps) {
+                return Err("Interpreted fps must be between 0.1 and 240 (or Auto)".into());
+            }
+        }
+        let (asset_id, before) = {
+            let project = self.project.as_ref().ok_or("No project open")?;
+            let (track, clip) = project
+                .timeline()
+                .find_clip(clip_id)
+                .ok_or("Clip not found")?;
+            if track.locked || clip.is_edit_locked() {
+                return Err("Unlock the clip and its track to interpret footage".into());
+            }
+            if track.track_type != TrackType::Video {
+                return Err("Select a video clip".into());
+            }
+            let asset = project
+                .find_media_asset(&clip.asset_id)
+                .ok_or("Clip media is unavailable")?;
+            if asset.media_type != MediaType::Video {
+                return Err("Select a video clip".into());
+            }
+            (clip.asset_id.clone(), clip.interpret)
+        };
+        if before == interpretation {
+            return Ok(());
+        }
+        let command = SetInterpretationCommand {
+            clip_id: clip_id.into(),
+            before,
+            after: interpretation,
+        };
+        {
+            let project = self.project.as_mut().ok_or("No project open")?;
+            self.command_history
+                .execute(Box::new(command), project.timeline_mut())?;
+        }
+        // Decoded RGBA under the old interpretation must not be
+        // served again (cache keys also carry the interpretation,
+        // but the still/decoder-side caches are cleared too).
+        self.invalidate_frame_cache();
+        // Retag/regenerate the shared proxy under the new resolved
+        // description when the asset is high-res enough to have one.
+        let source_path = self
+            .project
+            .as_ref()
+            .and_then(|project| project.find_media_asset(&asset_id))
+            .map(|asset| asset.file_path.clone());
+        if let Some(source_path) = source_path {
+            if self.proxy_manager.has_proxy(&asset_id) {
+                self.proxy_manager.remove_proxy(&asset_id);
+            }
+            self.queue_proxy_generation_with(&asset_id, &source_path, interpretation);
         }
         Ok(())
     }
@@ -2523,6 +3423,21 @@ impl EditorsProEngine {
         duration_ms: u64,
         sample_rate: u32,
         channels: u32,
+    ) -> Result<AudioBuffer, String> {
+        self.mix_audio_at_format_inner(start_ms, duration_ms, sample_rate, channels, true)
+    }
+
+    /// The shared mix path. `apply_loudness = false` is used only by
+    /// the loudness measurement pass itself, which must hear the mix
+    /// exactly as it stands after the master fader (and must not
+    /// recurse into its own gain computation).
+    fn mix_audio_at_format_inner(
+        &mut self,
+        start_ms: u64,
+        duration_ms: u64,
+        sample_rate: u32,
+        channels: u32,
+        apply_loudness: bool,
     ) -> Result<AudioBuffer, String> {
         if channels != 2 {
             return Err("Timeline audio export currently requires stereo output".to_string());
@@ -2601,6 +3516,26 @@ impl EditorsProEngine {
             }
         }
 
+        // Loudness normalization: one final gain after the master
+        // fader, on this same shared path, so preview and export hear
+        // identical levels. Order is deliberate — ducking/EQ/dynamics
+        // inside the mixer, then master fader, then this gain — and
+        // the gain itself is measured over the *whole* timeline
+        // (`loudness_normalize_gain_db`), never per chunk, so levels
+        // cannot pump between export chunks. Off (`None`) skips this
+        // entirely: the mixed samples are then bit-identical to a
+        // build without the feature.
+        if apply_loudness {
+            if let Some(gain_db) = self.loudness_normalize_gain_db(sample_rate, channels)? {
+                if gain_db != 0.0 {
+                    let linear = 10.0f64.powf(gain_db / 20.0) as f32;
+                    for sample in &mut mixed.samples {
+                        *sample *= linear;
+                    }
+                }
+            }
+        }
+
         // Phase F.6: measure real per-track and master meters from the audio
         // just rendered. Kept un-throttled because the measurement runs in the
         // same pass as mixing and needs to stay in sync with what is playing.
@@ -2641,6 +3576,168 @@ impl EditorsProEngine {
         Ok(mixed)
     }
 
+    /// Fingerprint of everything that can change the mixed program:
+    /// loudness target, master gain, format, timeline duration, and
+    /// per-track/per-clip mixer inputs plus EQ/ducking/pan/solo.
+    /// FNV-1a over a formatted string (std's DefaultHasher is keyed
+    /// per-process-instance and would never reproduce a match).
+    fn loudness_fingerprint(&self, sample_rate: u32, channels: u32) -> Result<String, String> {
+        let project = self.project.as_ref().ok_or("No project open")?;
+        let mut input = format!(
+            "target={:?};master={:08x};sr={};ch={};dur={};",
+            project.settings.sanitized_loudness_target_lufs().map(|v| v.to_bits()),
+            project.settings.sanitized_master_volume().to_bits(),
+            sample_rate,
+            channels,
+            project.timeline().duration_ms,
+        );
+        for track in &project.timeline().tracks {
+            input.push_str(&format!(
+                "T{}|{:?}|vol{:08x}|vis{}|mut{}|pan{:?}|solo{}|eq{:?}|duck{:?};",
+                track.id,
+                track.track_type,
+                track.volume.to_bits(),
+                track.visible,
+                track.muted,
+                self.track_mixer_state.get(&track.id).map(|s| s.pan.to_bits()),
+                self.track_mixer_state.get(&track.id).is_some_and(|s| s.solo),
+                self.track_eq_settings.get(&track.id),
+                self.ducking_configs.get(&track.id),
+            ));
+            for clip in &track.clips {
+                input.push_str(&format!(
+                    "C{}|{}|{}|{}|{}|vol{:08x}|mut{}|pitch{}|spd{:08x};",
+                    clip.id,
+                    clip.asset_id,
+                    clip.start_ms,
+                    clip.trim_start_ms,
+                    clip.end_ms(),
+                    clip.volume.to_bits(),
+                    clip.muted,
+                    clip.pitch_lock,
+                    clip.speed().to_bits(),
+                ));
+            }
+        }
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        for byte in input.as_bytes() {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        Ok(format!("{hash:016x}"))
+    }
+
+    /// Whole-timeline loudness measurement through the same mix path
+    /// export uses (`mix_audio_at_format_inner` with the loudness gain
+    /// disabled), in 500 ms chunks folded into a streaming
+    /// accumulator — the full mix is never held in memory. Returns
+    /// the measured program stats; results are cached under the
+    /// current fingerprint and published to `last_loudness` so the
+    /// meter UI shows the integrated whole-program reading.
+    fn measure_timeline_loudness_inner(
+        &mut self,
+        sample_rate: u32,
+        channels: u32,
+    ) -> Result<(f64, LoudnessResult), String> {
+        let fingerprint = self.loudness_fingerprint(sample_rate, channels)?;
+        if let Some((cached_fp, gain_db, measured)) = &self.loudness_normalize_cache {
+            if *cached_fp == fingerprint {
+                return Ok((*gain_db, measured.clone()));
+            }
+        }
+        let target = self.get_loudness_target_lufs();
+        let duration_ms = self
+            .project
+            .as_ref()
+            .ok_or("No project open")?
+            .timeline()
+            .duration_ms;
+        let mut acc = crate::analysis::loudness::LoudnessAccumulator::new();
+        let mut cursor = 0u64;
+        while cursor < duration_ms {
+            let chunk_ms = (duration_ms - cursor).min(500);
+            let mixed = self.mix_audio_at_format_inner(
+                cursor,
+                chunk_ms,
+                sample_rate,
+                channels,
+                false,
+            )?;
+            acc.add_samples(&mixed.samples, channels);
+            cursor += chunk_ms;
+        }
+        let stats = acc.finish();
+        let measured = LoudnessResult {
+            integrated_lufs: stats.lufs,
+            // Windowed readings are meaningless for a whole-program
+            // accumulated pass; report the integrated value for both
+            // rather than a fabricated short-term number. Per-chunk
+            // live readings still update `last_loudness` during
+            // playback via the throttled path in the mix.
+            short_term_lufs: stats.lufs,
+            momentary_lufs: stats.lufs,
+            rms_db: stats.rms_db,
+            peak_db: stats.peak_db,
+            true_peak_dbtp: stats.true_peak,
+        };
+        let gain_db = match target {
+            Some(target_lufs) => crate::analysis::loudness::normalization_gain_db(
+                stats.lufs,
+                stats.peak_db,
+                f64::from(target_lufs),
+            ),
+            None => 0.0,
+        };
+        if let Ok(mut guard) = self.last_loudness.lock() {
+            *guard = Some(measured.clone());
+        }
+        self.loudness_normalize_cache =
+            Some((fingerprint, gain_db, measured.clone()));
+        log::info!(
+            "Loudness measure: {:.2} LUFS, peak {:.2} dB, target {:?}, gain {:.2} dB",
+            stats.lufs, stats.peak_db, target, gain_db
+        );
+        Ok((gain_db, measured))
+    }
+
+    /// Gain (dB) to apply after the master fader, or `None` when
+    /// loudness normalization is Off. Triggers the whole-timeline
+    /// measurement pass on first use (and after any edit that changes
+    /// the fingerprint); cached afterwards.
+    fn loudness_normalize_gain_db(
+        &mut self,
+        sample_rate: u32,
+        channels: u32,
+    ) -> Result<Option<f64>, String> {
+        if self.get_loudness_target_lufs().is_none() {
+            return Ok(None);
+        }
+        let (gain_db, _) = self.measure_timeline_loudness_inner(sample_rate, channels)?;
+        Ok(Some(gain_db))
+    }
+
+    /// Measure the open project's mixed loudness over the full
+    /// timeline and report the gain the current target would apply.
+    /// This is the same pass the mix path runs lazily; calling it
+    /// explicitly lets the meters/export UI show a real integrated
+    /// number before playback or export starts.
+    pub fn measure_timeline_loudness(
+        &mut self,
+    ) -> Result<TimelineLoudnessMeasurement, String> {
+        let project = self.project.as_ref().ok_or("No project open")?;
+        let sample_rate = project.settings.sample_rate;
+        let target = project.settings.sanitized_loudness_target_lufs();
+        let (gain_db, measured) =
+            self.measure_timeline_loudness_inner(sample_rate, 2)?;
+        Ok(TimelineLoudnessMeasurement {
+            integrated_lufs: measured.integrated_lufs,
+            peak_db: measured.peak_db,
+            true_peak: measured.true_peak_dbtp,
+            gain_db,
+            target_lufs: target,
+        })
+    }
+
     fn timeline_audio_source(
         &mut self,
         track_id: &str,
@@ -2657,9 +3754,7 @@ impl EditorsProEngine {
         let mut buffer = if muted || volume <= 0.0 {
             AudioBuffer::new(44_100, 2, 0)
         } else {
-            let source_start = clip.trim_start_ms + (overlap_start - clip.start_ms);
-            let audio = self.cached_audio_samples(&clip.asset_id)?;
-            audio.segment(source_start, source_start + (overlap_end - overlap_start))
+            self.clip_audio_buffer(clip, overlap_start, overlap_end)?
         };
         if !muted && volume > 0.0 {
             // 30ms fades only where this segment truly starts/ends the
@@ -2680,6 +3775,131 @@ impl EditorsProEngine {
             solo: track_state.is_some_and(|state| state.solo),
             eq_settings: self.track_eq_settings.get(track_id).cloned(),
         })
+    }
+
+    /// Speed-aware audio for one clip window `[overlap_start, overlap_end]`
+    /// (timeline ms, already clamped to the clip).
+    ///
+    /// Historically this mapped timeline time 1:1 onto source time, so a
+    /// 0.5x clip's audio ran at 1x content rate (wrong pitch *and* wrong
+    /// content, desynced from the picture, tail truncated). The honest
+    /// mapping now:
+    ///
+    /// * constant speed 1.0 — bit-identical legacy segment path;
+    /// * `pitch_lock` + constant speed != 1.0 — the clip's whole source
+    ///   range is WSOLA-stretched once (cached) and the window is sliced
+    ///   from that render, so chunked mixes stay phase-consistent;
+    /// * everything else (tape) — the source range the speed curve
+    ///   consumes over this window (`source_consumed_ms` integral for
+    ///   variable curves) is resampled to the window length, so pitch
+    ///   shifts by the local speed like tape. Variable curves with
+    ///   `pitch_lock` set deliberately take this path: one WSOLA ratio
+    ///   cannot represent a ramp.
+    fn clip_audio_buffer(
+        &mut self,
+        clip: &Clip,
+        overlap_start: u64,
+        overlap_end: u64,
+    ) -> Result<AudioBuffer, String> {
+        let rel_start = overlap_start - clip.start_ms;
+        let rel_end = overlap_end - clip.start_ms;
+        let overlap_ms = overlap_end - overlap_start;
+        let const_speed = clip.constant_speed_for_edit().ok();
+
+        if clip.pitch_lock {
+            if let Some(speed) = const_speed {
+                if (speed - 1.0).abs() > f64::EPSILON {
+                    return self.pitch_locked_clip_buffer(clip, speed, rel_start, rel_end);
+                }
+            }
+        }
+
+        if const_speed == Some(1.0) {
+            let source_start = clip.trim_start_ms + rel_start;
+            let audio = self.cached_audio_samples(&clip.asset_id)?;
+            return Ok(audio.segment(source_start, source_start + overlap_ms));
+        }
+
+        let (src_rel_start, src_rel_end) = match const_speed {
+            Some(speed) => (rel_start as f64 * speed, rel_end as f64 * speed),
+            None => (
+                clip.speed_curve.source_consumed_ms(rel_start),
+                clip.speed_curve.source_consumed_ms(rel_end),
+            ),
+        };
+        let src_start_ms = clip
+            .trim_start_ms
+            .saturating_add(src_rel_start.max(0.0).round() as u64);
+        let src_end_ms = clip
+            .trim_start_ms
+            .saturating_add(src_rel_end.max(0.0).ceil() as u64);
+        let audio = self.cached_audio_samples(&clip.asset_id)?;
+        let segment = audio.segment(src_start_ms, src_end_ms);
+        let target_frames = ((u128::from(overlap_ms) * u128::from(segment.sample_rate)) / 1000) as usize;
+        let frames_per_output = if overlap_ms > 0 {
+            (src_rel_end - src_rel_start) / overlap_ms as f64
+        } else {
+            1.0
+        };
+        let samples = tape_resample_pcm(&segment.samples, segment.channels, frames_per_output, target_frames);
+        Ok(AudioBuffer {
+            samples,
+            sample_rate: segment.sample_rate,
+            channels: segment.channels,
+            start_ms: src_start_ms,
+            duration_ms: overlap_ms,
+        })
+    }
+
+    /// The clip's full source range WSOLA-stretched by `1/speed`
+    /// (cached; see `pitch_stretch_cache`), sliced to the requested
+    /// timeline window.
+    fn pitch_locked_clip_buffer(
+        &mut self,
+        clip: &Clip,
+        speed: f64,
+        rel_start: u64,
+        rel_end: u64,
+    ) -> Result<AudioBuffer, String> {
+        let source_total_ms = clip.source_duration_ms();
+        // Clone the source segment first so the audio-cache borrow is
+        // released before touching the stretch cache.
+        let (rate, channels, source_samples) = {
+            let audio = self.cached_audio_samples(&clip.asset_id)?;
+            let seg = audio.segment(
+                clip.trim_start_ms,
+                clip.trim_start_ms.saturating_add(source_total_ms),
+            );
+            (seg.sample_rate, seg.channels, seg.samples)
+        };
+        let key = format!(
+            "{}|{}|{}|{}|{}|{}|{}",
+            clip.id,
+            clip.asset_id,
+            clip.trim_start_ms,
+            source_total_ms,
+            speed.to_bits(),
+            rate,
+            channels,
+        );
+        let stretched = if let Some(hit) = self.pitch_stretch_cache.get(&key) {
+            hit.clone()
+        } else {
+            let samples = time_stretch_pcm(&source_samples, channels, 1.0 / speed);
+            let buf = AudioBuffer {
+                samples,
+                sample_rate: rate,
+                channels,
+                start_ms: 0,
+                duration_ms: clip.duration_ms,
+            };
+            if self.pitch_stretch_cache.len() >= 8 {
+                self.pitch_stretch_cache.clear();
+            }
+            self.pitch_stretch_cache.insert(key, buf.clone());
+            buf
+        };
+        Ok(stretched.segment(rel_start, rel_end))
     }
 
     fn duck_background_audio(
@@ -2845,6 +4065,8 @@ impl EditorsProEngine {
                         trim_start_ms: c.trim_start_ms,
                         trim_end_ms: c.trim_end_ms,
                         speed: c.speed(),
+                        frame_blend_slowmo: c.frame_blend_slowmo,
+                        pitch_lock: c.pitch_lock,
                         opacity: c.opacity,
                         volume: c.volume,
                         muted: c.muted,
@@ -2858,6 +4080,7 @@ impl EditorsProEngine {
                             .transition_out
                             .as_ref()
                             .map(TransitionInfo::from_transition),
+                        interpret: c.interpret,
                     })
                     .collect();
 
@@ -3121,11 +4344,12 @@ impl EditorsProEngine {
         let result_sender = self.proxy_result_sender.clone();
         std::thread::spawn(move || {
             while let Ok(job) = job_receiver.recv() {
-                let result = crate::proxy::generator::generate_proxy(
+                let result = crate::proxy::generator::generate_proxy_with_interpretation(
                     &job.source_path,
                     &job.asset_id,
                     job.quality,
                     &job.cache_dir,
+                    &job.interpretation,
                 );
                 if result_sender
                     .send(ProxyJobResult {
@@ -3145,8 +4369,21 @@ impl EditorsProEngine {
     /// Start queued native transcode work for an asset and return immediately.
     /// Preview continues with the original until a complete proxy is received.
     fn queue_proxy_generation(&mut self, asset_id: &str, source_path: &str) {
-        if self.proxy_manager.has_proxy(asset_id) ||
-            self.pending_proxy_assets.contains(asset_id)
+        self.queue_proxy_generation_with(
+            asset_id,
+            source_path,
+            crate::decoder::color_scaler::FootageInterpretation::default(),
+        );
+    }
+
+    fn queue_proxy_generation_with(
+        &mut self,
+        asset_id: &str,
+        source_path: &str,
+        interpretation: crate::decoder::color_scaler::FootageInterpretation,
+    ) {
+        if self.proxy_manager.has_proxy(asset_id)
+            || self.pending_proxy_assets.contains(asset_id)
         {
             return;
         }
@@ -3155,6 +4392,7 @@ impl EditorsProEngine {
             source_path: source_path.to_string(),
             quality: self.proxy_manager.quality(),
             cache_dir: self.effective_cache_dir(),
+            interpretation,
         };
         self.pending_proxy_assets.insert(asset_id.to_string());
         log::info!("Queueing background proxy for asset {asset_id}");
@@ -3246,8 +4484,28 @@ impl EditorsProEngine {
     pub fn generate_proxy(&mut self, asset_id: &str, source_path: &str) -> Result<String, String> {
         let cache_dir = self.effective_cache_dir();
         let quality = self.proxy_manager.quality();
-        let metadata =
-            crate::proxy::generator::generate_proxy(source_path, asset_id, quality, &cache_dir)?;
+        // Tag the proxy with the first clip's interpretation for this
+        // asset (Auto when no clip uses it yet, e.g. at import).
+        let interpretation = self
+            .project
+            .as_ref()
+            .and_then(|project| {
+                project
+                    .timeline()
+                    .tracks
+                    .iter()
+                    .flat_map(|track| track.clips.iter())
+                    .find(|clip| clip.asset_id == asset_id)
+                    .map(|clip| clip.interpret)
+            })
+            .unwrap_or_default();
+        let metadata = crate::proxy::generator::generate_proxy_with_interpretation(
+            source_path,
+            asset_id,
+            quality,
+            &cache_dir,
+            &interpretation,
+        )?;
 
         let proxy_path = metadata.proxy_path.clone();
         self.proxy_manager.register_proxy(metadata);
@@ -3563,6 +4821,12 @@ impl EditorsProEngine {
             buffer.samples = samples;
             self.audio_cache.insert(asset_id.to_string(), buffer);
         }
+        // Cache write-back changes the mixed program without touching
+        // any fingerprinted field — drop the loudness gain cache so
+        // the next mix re-measures instead of applying a stale gain.
+        // Pitch-stretched renders derive from these samples too.
+        self.loudness_normalize_cache = None;
+        self.pitch_stretch_cache.clear();
     }
 
     /// Get the last computed loudness reading. Returns None if no audio
@@ -3612,6 +4876,21 @@ pub struct LoudnessResult {
     pub true_peak_dbtp: f32,
 }
 
+/// Whole-timeline loudness measurement plus the gain the project's
+/// current target would apply after the master fader.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TimelineLoudnessMeasurement {
+    pub integrated_lufs: f64,
+    pub peak_db: f64,
+    /// Measured sample peak as a linear amplitude (0.0–~1.0), matching
+    /// `LoudnessResult::true_peak_dbtp`'s existing (misnamed) units.
+    pub true_peak: f32,
+    /// Gain (dB) applied by loudness normalization; 0.0 when Off.
+    pub gain_db: f64,
+    /// Active target in LUFS, or null when Off.
+    pub target_lufs: Option<f32>,
+}
+
 // Helper trait to access timeline on Project
 trait ProjectTimeline {
     fn timeline(&self) -> &Timeline;
@@ -3652,6 +4931,10 @@ pub struct ProjectInfo {
     /// for JSON produced before the fader was exposed here.
     #[serde(default = "default_project_master_volume")]
     pub master_volume: f32,
+    /// Persisted loudness-normalization target in LUFS; `None` (Off)
+    /// for JSON produced before the setting was exposed here.
+    #[serde(default)]
+    pub loudness_target_lufs: Option<f32>,
 }
 
 impl ProjectInfo {
@@ -3670,6 +4953,7 @@ impl ProjectInfo {
             clip_count,
             asset_count: project.media_assets.len(),
             master_volume: project.settings.sanitized_master_volume(),
+            loudness_target_lufs: project.settings.sanitized_loudness_target_lufs(),
         }
     }
 }
@@ -3687,6 +4971,15 @@ pub struct MediaAssetInfo {
     pub file_size_bytes: u64,
     pub codec: Option<String>,
     pub bitrate: Option<u64>,
+    /// Detected stream fps (probe); None when unknown/legacy.
+    #[serde(default)]
+    pub detected_fps: Option<f32>,
+    #[serde(default)]
+    pub detected_color_matrix: String,
+    #[serde(default)]
+    pub detected_color_range: String,
+    #[serde(default)]
+    pub detected_rotation_degrees: i32,
 }
 
 impl MediaAssetInfo {
@@ -3702,6 +4995,10 @@ impl MediaAssetInfo {
             file_size_bytes: asset.file_size_bytes,
             codec: asset.codec.clone(),
             bitrate: asset.bitrate,
+            detected_fps: asset.detected_fps,
+            detected_color_matrix: asset.detected_color_matrix.clone(),
+            detected_color_range: asset.detected_color_range.clone(),
+            detected_rotation_degrees: asset.detected_rotation_degrees,
         }
     }
 }
@@ -3749,6 +5046,12 @@ pub struct ClipInfo {
     pub trim_start_ms: u64,
     pub trim_end_ms: u64,
     pub speed: f32,
+    /// Frame-blend slow motion toggle (see `Clip::frame_blend_slowmo`).
+    #[serde(default)]
+    pub frame_blend_slowmo: bool,
+    /// Pitch-locked speed audio toggle (see `Clip::pitch_lock`).
+    #[serde(default)]
+    pub pitch_lock: bool,
     pub opacity: f32,
     pub effects_count: usize,
     pub has_transition_in: bool,
@@ -3757,6 +5060,9 @@ pub struct ClipInfo {
     pub properties: std::collections::HashMap<String, serde_json::Value>,
     #[serde(default)]
     pub effects: Vec<EffectInfo>,
+    /// Per-clip "interpret footage" overrides (Auto by default).
+    #[serde(default)]
+    pub interpret: crate::decoder::color_scaler::FootageInterpretation,
 }
 
 impl ClipInfo {
@@ -3770,12 +5076,15 @@ impl ClipInfo {
             trim_start_ms: clip.trim_start_ms,
             trim_end_ms: clip.trim_end_ms,
             speed: clip.speed(),
+            frame_blend_slowmo: clip.frame_blend_slowmo,
+            pitch_lock: clip.pitch_lock,
             opacity: clip.opacity,
             effects_count: clip.effects.len(),
             has_transition_in: clip.transition_in.is_some(),
             has_transition_out: clip.transition_out.is_some(),
             properties: clip.properties.clone(),
             effects: clip.effects.iter().map(EffectInfo::from_effect).collect(),
+            interpret: clip.interpret,
         }
     }
 }
@@ -3861,6 +5170,12 @@ pub struct ClipStateDto {
     pub trim_start_ms: u64,
     pub trim_end_ms: u64,
     pub speed: f32,
+    /// Frame-blend slow motion toggle (see `Clip::frame_blend_slowmo`).
+    #[serde(default)]
+    pub frame_blend_slowmo: bool,
+    /// Pitch-locked speed audio toggle (see `Clip::pitch_lock`).
+    #[serde(default)]
+    pub pitch_lock: bool,
     pub opacity: f32,
     pub volume: f32,
     pub muted: bool,
@@ -3869,6 +5184,22 @@ pub struct ClipStateDto {
     pub effects: Vec<EffectInfo>,
     pub transition_in: Option<TransitionInfo>,
     pub transition_out: Option<TransitionInfo>,
+    /// Per-clip "interpret footage" overrides (Auto by default).
+    #[serde(default)]
+    pub interpret: crate::decoder::color_scaler::FootageInterpretation,
+}
+
+/// Result of `estimate_multicam_audio_sync` (analysis only; apply
+/// with `shift_track_clips`). See `crate::analysis::audio_sync`
+/// for the `offset_ms` sign convention.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MulticamAudioSyncEstimate {
+    /// Source-clock offset of target vs reference angle, ms.
+    pub offset_ms: f64,
+    /// Timeline shift that aligns the target track to the reference.
+    pub shift_ms: i64,
+    /// Normalised correlation confidence, 0.0–1.0.
+    pub confidence: f64,
 }
 
 /// Effect info DTO for bridge transfer

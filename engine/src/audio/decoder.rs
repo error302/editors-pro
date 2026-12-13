@@ -312,6 +312,18 @@ impl AudioDecoder {
 
         let mut all_samples: Vec<f32> = Vec::new();
         let mut frames_decoded = 0u64;
+        // Encoder-priming compensation for containers without an edit
+        // list (Matroska/WebM): AAC (and other codecs) stamp the first
+        // packet/frame with a negative pts of -initial_padding. MP4/MOV
+        // demuxers honour that via the edit list and libavcodec trims
+        // the priming itself (first frame pts is then >= 0, so this is a
+        // no-op there); Matroska has no edit list, so concatenated
+        // decoding would otherwise place the program ~1024 samples
+        // (21 ms at 48 kHz) late. Honour a negative first-frame pts by
+        // dropping that many output frames from the head.
+        let stream_tb = audio_stream.time_base();
+        let mut head_skip_frames: usize = 0;
+        let mut saw_first_frame = false;
 
         // Decode packets
         let mut receive_and_send = |decoder: &mut ff::decoder::Audio,
@@ -326,6 +338,17 @@ impl AudioDecoder {
                 match decoder.receive_frame(&mut frame) {
                     Ok(()) => {
                         frames_decoded += 1;
+                        if !saw_first_frame {
+                            saw_first_frame = true;
+                            if let Some(pts) = frame.pts() {
+                                if pts < 0 && stream_tb.denominator() > 0 {
+                                    head_skip_frames = ((-(pts as i128)
+                                        * i128::from(stream_tb.numerator())
+                                        * i128::from(target_sample_rate))
+                                        / i128::from(stream_tb.denominator())) as usize;
+                                }
+                            }
+                        }
 
                         // Containers such as PCM WAV can omit the layout
                         // on decoded frames even though the channel count
@@ -417,6 +440,19 @@ impl AudioDecoder {
             .send_eof()
             .map_err(|e| format!("Failed to send EOF: {}", e))?;
         receive_and_send(&mut decoder, &mut resampler)?;
+
+        if head_skip_frames > 0 {
+            let drop = (head_skip_frames * target_channels as usize).min(all_samples.len());
+            // Keep whole channel frames when dropping.
+            let drop = drop / target_channels as usize * target_channels as usize;
+            if drop > 0 {
+                log::info!(
+                    "Dropping {} priming frames from head (negative first pts signalling)",
+                    drop / target_channels as usize
+                );
+                all_samples.drain(..drop);
+            }
+        }
 
         let duration_ms = if target_sample_rate > 0 && target_channels > 0 {
             (all_samples.len() as f64 * 1000.0

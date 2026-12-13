@@ -26,13 +26,21 @@ final routerProvider = Provider<GoRouter>((ref) {
   // Phase B.7: gate the /cloud route behind the experimental feature
   // flag so users don't see a non-functional cloud screen. The flag
   // can be toggled in Settings > Experimental.
-  final showCloud = ref.watch(
-    settingsProvider.select((s) => s.experimentalCloudSync),
-  );
-
+  //
+  // The router must NOT watch the flag: recreating a GoRouter on every
+  // toggle reset navigation to /splash mid-session (the toggle lives
+  // on the Settings route). Instead the route is always registered and
+  // a redirect reads the flag at navigation time.
   return GoRouter(
     initialLocation: '/splash',
     debugLogDiagnostics: true,
+    redirect: (context, state) {
+      if (state.uri.path == '/cloud' &&
+          !ref.read(settingsProvider).experimentalCloudSync) {
+        return '/';
+      }
+      return null;
+    },
     routes: [
       GoRoute(
         path: '/splash',
@@ -97,15 +105,15 @@ final routerProvider = Provider<GoRouter>((ref) {
         name: 'ai-connections',
         builder: (context, state) => const AiConnectionsScreen(),
       ),
-      // Phase B.7: only register the /cloud route if the experimental
-      // flag is enabled. This also removes it from the navigation drawer
-      // for users who haven't opted in.
-      if (showCloud)
-        GoRoute(
-          path: '/cloud',
-          name: 'cloud',
-          builder: (context, state) => const CloudScreen(),
-        ),
+      // The /cloud route is registered unconditionally (see the
+      // redirect above): the Settings entry point stays hidden until
+      // the experimental flag is enabled, and direct navigation with
+      // the flag off redirects home.
+      GoRoute(
+        path: '/cloud',
+        name: 'cloud',
+        builder: (context, state) => const CloudScreen(),
+      ),
       GoRoute(
         path: '/templates',
         name: 'templates',

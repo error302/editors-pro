@@ -63,10 +63,10 @@ class InspectorPanel extends ConsumerWidget {
 
     final clip = selectedClip;
     final track = selectedTrack;
-    final assetType = project?.mediaAssets
+    final asset = project?.mediaAssets
         .where((asset) => asset.id == clip.assetId)
-        .firstOrNull
-        ?.mediaType;
+        .firstOrNull;
+    final assetType = asset?.mediaType;
     final clipHasAudio = (track?.trackType == TrackType.audio ||
             track?.trackType == TrackType.video) &&
         (assetType == MediaType.audio || assetType == MediaType.video);
@@ -146,6 +146,12 @@ class InspectorPanel extends ConsumerWidget {
             onSpeedChanged: (value) {
               ref.read(editorProvider.notifier).setClipSpeed(clip.id, value);
             },
+            frameBlendSlowmo: clip.frameBlendSlowmo,
+            onFrameBlendChanged: (value) {
+              ref
+                  .read(editorProvider.notifier)
+                  .setClipFrameBlendSlowmo(clip.id, value);
+            },
             onOpenCurveEditor: () {
               ref
                   .read(editorProvider.notifier)
@@ -153,6 +159,33 @@ class InspectorPanel extends ConsumerWidget {
             },
           ),
           const SizedBox(height: 16),
+
+          // Interpret footage (per-clip overrides for mistagged
+          // phone/camera/game files; video clips only)
+          if (track?.trackType == TrackType.video &&
+              assetType == MediaType.video) ...[
+            const _SectionHeader(title: 'Interpret footage'),
+            const SizedBox(height: 8),
+            _InterpretFootageSection(
+              key: ValueKey(clip.id),
+              clip: clip,
+              asset: asset,
+              enabled: !clip.locked &&
+                  track?.locked != true &&
+                  !editorState.isImporting &&
+                  !editorState.isExporting,
+              onChanged: (matrix, range, rotation, fps) => ref
+                  .read(editorProvider.notifier)
+                  .setClipInterpretation(
+                    clip.id,
+                    matrix: matrix,
+                    range: range,
+                    rotation: rotation,
+                    fps: fps,
+                  ),
+            ),
+            const SizedBox(height: 16),
+          ],
 
           // Opacity control
           const _SectionHeader(title: 'Opacity'),
@@ -198,6 +231,8 @@ class InspectorPanel extends ConsumerWidget {
                   .setClipAudio(clip.id, volume: volume),
               onMuteChanged: (muted) => ref.read(editorProvider.notifier)
                   .setClipAudio(clip.id, muted: muted),
+              onPitchLockChanged: (pitchLock) => ref.read(editorProvider.notifier)
+                  .setClipAudio(clip.id, pitchLock: pitchLock),
             ),
             const SizedBox(height: 16),
           ],
@@ -544,6 +579,150 @@ class InspectorPanel extends ConsumerWidget {
   }
 }
 
+/// "Interpret footage": per-clip overrides for files whose stream
+/// tags are absent or wrong (LOG tagged 2020, full-range BT.601
+/// game captures, VFR screen recordings with wrong fps metadata,
+/// drone rotation). Auto items name the detected value so the user
+/// sees what the engine would do without an override.
+class _InterpretFootageSection extends StatelessWidget {
+  const _InterpretFootageSection({
+    super.key,
+    required this.clip,
+    required this.asset,
+    required this.enabled,
+    required this.onChanged,
+  });
+
+  final ClipModel clip;
+  final MediaAssetModel? asset;
+  final bool enabled;
+  final void Function(String matrix, String range, String rotation, double? fps)
+      onChanged;
+
+  String get _detectedMatrix {
+    final value = asset?.detectedColorMatrix ?? '';
+    return value.isEmpty ? '709' : value;
+  }
+
+  String get _detectedRange {
+    final value = asset?.detectedColorRange ?? '';
+    return value.isEmpty ? 'limited' : value;
+  }
+
+  String _fpsLabel(double? fps) {
+    if (fps == null || !fps.isFinite || fps <= 0) return '';
+    final text = fps % 1 == 0 ? fps.toInt().toString() : fps.toStringAsFixed(2);
+    return '$text fps';
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final detectedRotation = asset?.detectedRotationDegrees ?? 0;
+    final detectedFps = _fpsLabel(asset?.detectedFps);
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        _PropertyRow(
+          label: 'Detected',
+          value: '$_detectedMatrix · $_detectedRange'
+              '${detectedFps.isEmpty ? '' : ' · $detectedFps'}'
+              ' · $detectedRotation°',
+        ),
+        const SizedBox(height: 4),
+        DropdownButtonFormField<String>(
+          key: const ValueKey('interpret-matrix'),
+          initialValue: clip.interpretMatrix,
+          decoration: const InputDecoration(labelText: 'Colour matrix'),
+          items: [
+            DropdownMenuItem(
+              value: 'auto',
+              child: Text('Auto ($_detectedMatrix)'),
+            ),
+            const DropdownMenuItem(value: 'bt709', child: Text('BT.709')),
+            const DropdownMenuItem(value: 'bt601', child: Text('BT.601')),
+            const DropdownMenuItem(value: 'bt2020', child: Text('BT.2020')),
+          ],
+          onChanged: enabled
+              ? (value) {
+                  if (value != null) {
+                    onChanged(value, clip.interpretRange,
+                        clip.interpretRotation, clip.interpretFps);
+                  }
+                }
+              : null,
+        ),
+        const SizedBox(height: 8),
+        DropdownButtonFormField<String>(
+          key: const ValueKey('interpret-range'),
+          initialValue: clip.interpretRange,
+          decoration: const InputDecoration(labelText: 'Colour range'),
+          items: [
+            DropdownMenuItem(
+              value: 'auto',
+              child: Text('Auto ($_detectedRange)'),
+            ),
+            const DropdownMenuItem(value: 'limited', child: Text('Limited')),
+            const DropdownMenuItem(value: 'full', child: Text('Full')),
+          ],
+          onChanged: enabled
+              ? (value) {
+                  if (value != null) {
+                    onChanged(clip.interpretMatrix, value,
+                        clip.interpretRotation, clip.interpretFps);
+                  }
+                }
+              : null,
+        ),
+        const SizedBox(height: 8),
+        DropdownButtonFormField<String>(
+          key: const ValueKey('interpret-rotation'),
+          initialValue: clip.interpretRotation,
+          decoration: const InputDecoration(labelText: 'Rotation'),
+          items: [
+            DropdownMenuItem(
+              value: 'auto',
+              child: Text('Auto ($detectedRotation°)'),
+            ),
+            const DropdownMenuItem(value: '0', child: Text('0°')),
+            const DropdownMenuItem(value: '90', child: Text('90°')),
+            const DropdownMenuItem(value: '180', child: Text('180°')),
+            const DropdownMenuItem(value: '270', child: Text('270°')),
+          ],
+          onChanged: enabled
+              ? (value) {
+                  if (value != null) {
+                    onChanged(clip.interpretMatrix, clip.interpretRange,
+                        value, clip.interpretFps);
+                  }
+                }
+              : null,
+        ),
+        const SizedBox(height: 8),
+        TextFormField(
+          key: ValueKey('interpret-fps-${clip.interpretFps}'),
+          initialValue: clip.interpretFps?.toString() ?? '',
+          enabled: enabled,
+          keyboardType: const TextInputType.numberWithOptions(decimal: true),
+          decoration: InputDecoration(
+            labelText: 'Frame rate',
+            hintText: detectedFps.isEmpty ? 'Auto' : 'Auto ($detectedFps)',
+          ),
+          onFieldSubmitted: enabled
+              ? (text) {
+                  final trimmed = text.trim();
+                  final parsed =
+                      trimmed.isEmpty ? null : double.tryParse(trimmed);
+                  if (trimmed.isNotEmpty && parsed == null) return;
+                  onChanged(clip.interpretMatrix, clip.interpretRange,
+                      clip.interpretRotation, parsed);
+                }
+              : null,
+        ),
+      ],
+    );
+  }
+}
+
 class _SectionHeader extends StatelessWidget {
   const _SectionHeader({required this.title, this.icon, this.iconColor});
   final String title;
@@ -833,12 +1012,14 @@ class _ClipAudioControl extends StatefulWidget {
     required this.enabled,
     required this.onVolumeChanged,
     required this.onMuteChanged,
+    required this.onPitchLockChanged,
   });
 
   final ClipModel clip;
   final bool enabled;
   final ValueChanged<double> onVolumeChanged;
   final ValueChanged<bool> onMuteChanged;
+  final ValueChanged<bool> onPitchLockChanged;
 
   @override
   State<_ClipAudioControl> createState() => _ClipAudioControlState();
@@ -879,6 +1060,20 @@ class _ClipAudioControlState extends State<_ClipAudioControl> {
                   widget.onVolumeChanged(value);
                 }
               : null,
+        ),
+        Material(
+          type: MaterialType.transparency,
+          child: SwitchListTile(
+            key: const ValueKey('clip-audio-pitch-lock'),
+            contentPadding: EdgeInsets.zero,
+            title: const Text('Keep pitch when slowed'),
+            subtitle: const Text(
+              'Time-stretch instead of tape pitch-shift at '
+              'constant speed (no effect at 1×)',
+            ),
+            value: widget.clip.pitchLock,
+            onChanged: widget.enabled ? widget.onPitchLockChanged : null,
+          ),
         ),
       ],
     );
@@ -1744,12 +1939,19 @@ class _SpeedSection extends ConsumerStatefulWidget {
     required this.durationMs,
     required this.onSpeedChanged,
     required this.onOpenCurveEditor,
+    this.frameBlendSlowmo = false,
+    required this.onFrameBlendChanged,
   });
   final String clipId;
   final double speed;
   final int durationMs;
   final ValueChanged<double> onSpeedChanged;
   final VoidCallback onOpenCurveEditor;
+
+  /// Frame-blend slow-motion toggle state (constant speed < 1× only;
+  /// a plain crossfade of neighbouring frames, not motion estimation).
+  final bool frameBlendSlowmo;
+  final ValueChanged<bool> onFrameBlendChanged;
 
   @override
   ConsumerState<_SpeedSection> createState() => _SpeedSectionState();
@@ -1826,6 +2028,41 @@ class _SpeedSectionState extends ConsumerState<_SpeedSection> {
           onChangeEnd: (value) {
             widget.onSpeedChanged(value);
           },
+        ),
+
+        // Smooth slow motion: frame blend (constant speed < 1x only).
+        // Honest copy: this crossfades neighbouring source frames; it
+        // is not optical-flow interpolation and can ghost on fast motion.
+        Row(
+          crossAxisAlignment: CrossAxisAlignment.center,
+          children: [
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  const Text(
+                    'Smooth slow motion (frame blend)',
+                    style: TextStyle(fontSize: 12),
+                  ),
+                  const SizedBox(height: 2),
+                  Text(
+                    _speed < 1.0
+                        ? 'Blends neighbouring frames for smoother slow motion. '
+                            'A plain blend, not motion estimation — fast motion '
+                            'may ghost.'
+                        : 'Applies at a constant speed below 1×. A plain blend '
+                            'of neighbouring frames, not motion estimation — '
+                            'fast motion may ghost.',
+                    style: const TextStyle(fontSize: 10),
+                  ),
+                ],
+              ),
+            ),
+            Switch(
+              value: widget.frameBlendSlowmo,
+              onChanged: widget.onFrameBlendChanged,
+            ),
+          ],
         ),
 
         // Open Speed Curve Editor button

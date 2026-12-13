@@ -14,7 +14,7 @@ fn patches() -> Vec<u8> {
 fn every_native_look_changes_pixels_and_zero_or_bypass_is_exact_identity() {
     let original = patches();
     let recipes = FilterPreset::built_in_presets();
-    assert_eq!(recipes.len(), 36);
+    assert_eq!(recipes.len(), 48);
     for recipe in recipes {
         let mut full = original.clone();
         EffectsPipeline::new(recipe.to_effects()).apply(&mut full, 2, 2);

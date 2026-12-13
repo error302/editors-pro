@@ -249,6 +249,10 @@ fn restoring_media_asset_preserves_its_id_without_duplicates() {
         file_size_bytes: 22,
         codec: None,
         bitrate: None,
+        detected_fps: None,
+        detected_color_matrix: String::new(),
+        detected_color_range: String::new(),
+        detected_rotation_degrees: 0,
     };
 
     api.restore_media_asset(asset.clone()).unwrap();
@@ -544,4 +548,63 @@ fn instantiate_template_imports_real_video_assignments() {
     for clip in clips {
         assert_eq!(clip.asset_id, assets[0].id);
     }
+}
+
+// ─── Preview JPEG encode (area downscale, no moiré) ─────────────────────
+
+fn decode_jpeg_rgba(bytes: &[u8]) -> (u32, u32, Vec<u8>) {
+    let img = image::load_from_memory(bytes).unwrap();
+    let (w, h) = (img.width(), img.height());
+    (w, h, img.to_rgba8().into_raw())
+}
+
+#[test]
+fn preview_jpeg_downscale_averages_checkerboard_not_aliases() {
+    use crate::api::bridge_api::encode_preview_jpeg;
+    // 8x8 1-px checkerboard -> max_width 4: each output covers a 2x2
+    // cell with two black + two white pixels. The old
+    // nearest-neighbour path returned pure black/white speckle.
+    let mut rgba = Vec::with_capacity(8 * 8 * 4);
+    for y in 0..8u32 {
+        for x in 0..8u32 {
+            let v = if (x + y) % 2 == 0 { 0u8 } else { 255u8 };
+            rgba.extend_from_slice(&[v, v, v, 255]);
+        }
+    }
+    let jpeg = encode_preview_jpeg(&rgba, 8, 8, 4).unwrap();
+    assert_eq!(&jpeg[..3], b"\xff\xd8\xff", "JPEG SOI + marker");
+    let (w, h, px) = decode_jpeg_rgba(&jpeg);
+    assert_eq!((w, h), (4, 4));
+    for p in px.chunks_exact(4) {
+        assert!(
+            (p[0] as i32 - 128).abs() <= 8,
+            "area-averaged checkerboard cell should be ~128 after JPEG, got {:?}",
+            &p[..3]
+        );
+    }
+}
+
+#[test]
+fn preview_jpeg_preserves_solid_colour_and_never_upscales() {
+    use crate::api::bridge_api::encode_preview_jpeg;
+    let rgba: Vec<u8> = (0..16 * 16).flat_map(|_| [200u8, 30, 90, 255]).collect();
+    // max_width above source width: keep source size (no upscale).
+    let jpeg = encode_preview_jpeg(&rgba, 16, 16, 720).unwrap();
+    let (w, h, px) = decode_jpeg_rgba(&jpeg);
+    assert_eq!((w, h), (16, 16));
+    for p in px.chunks_exact(4) {
+        assert!((p[0] as i32 - 200).abs() <= 4, "got {p:?}");
+        assert!((p[1] as i32 - 30).abs() <= 4, "got {p:?}");
+        assert!((p[2] as i32 - 90).abs() <= 4, "got {p:?}");
+    }
+    // max_width == 0 keeps canvas size (paused/full path contract).
+    let jpeg0 = encode_preview_jpeg(&rgba, 16, 16, 0).unwrap();
+    let (w0, h0, _) = decode_jpeg_rgba(&jpeg0);
+    assert_eq!((w0, h0), (16, 16));
+}
+
+#[test]
+fn preview_jpeg_short_buffer_is_an_error_not_a_panic() {
+    use crate::api::bridge_api::encode_preview_jpeg;
+    assert!(encode_preview_jpeg(&[0u8; 8], 16, 16, 4).is_err());
 }

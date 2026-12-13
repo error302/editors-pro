@@ -6,6 +6,7 @@ library;
 
 import 'package:editors_pro/features/cloud/providers/cloud_provider.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 void main() {
   // ─── CloudSyncState ──────────────────────────────────────────────
@@ -171,6 +172,38 @@ void main() {
       expect(notifier.state.accountName, isNull);
       expect(notifier.state.providerName, 'None');
       expect(notifier.state.pendingConflicts, 0);
+    });
+
+    test('provider selection survives a restart round-trip', () async {
+      SharedPreferences.setMockInitialValues({});
+      final prefs = await SharedPreferences.getInstance();
+      final notifier = CloudSyncNotifier(prefs: prefs);
+      addTearDown(notifier.dispose);
+
+      notifier.setProvider('Google Drive');
+      // setProvider persists fire-and-forget; let the write land.
+      await Future<void>.delayed(Duration.zero);
+      expect(prefs.getString('cloud_sync_provider'), 'Google Drive');
+
+      final restarted = CloudSyncNotifier(prefs: prefs);
+      addTearDown(restarted.dispose);
+      expect(restarted.state.providerName, 'Google Drive');
+      // Authentication itself is not persisted.
+      expect(restarted.state.isAuthenticated, isFalse);
+
+      await restarted.signOut();
+      await Future<void>.delayed(Duration.zero);
+      expect(prefs.getString('cloud_sync_provider'), 'None');
+    });
+
+    test('unknown stored provider normalizes to None', () async {
+      SharedPreferences.setMockInitialValues({
+        'cloud_sync_provider': 'Dropbox',
+      });
+      final notifier =
+          CloudSyncNotifier(prefs: await SharedPreferences.getInstance());
+      addTearDown(notifier.dispose);
+      expect(notifier.state.providerName, 'None');
     });
 
     test('clearError removes error', () {

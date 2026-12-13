@@ -2,6 +2,7 @@ import 'dart:developer' as developer;
 
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../../data/models/project_model.dart';
 import '../providers/editor_provider.dart';
 
 /// Caption cues for the timeline — SRT/VTT import, editing and export.
@@ -113,10 +114,15 @@ class TranscriptionState {
     this.segments = const [],
     this.errorMessage,
     this.sourceName,
+    this.captionStyleId = 'caption_box',
   });
 
   final List<TranscriptionSegmentData> segments;
   final String? errorMessage;
+
+  /// Id of the selected caption style (see `captionStylePresets`); unknown
+  /// ids fall back to the default preset when clips are created.
+  final String captionStyleId;
 
   /// Name of the imported file, when the cues came from one.
   final String? sourceName;
@@ -192,11 +198,13 @@ class TranscriptionState {
     bool clearError = false,
     String? sourceName,
     bool clearSourceName = false,
+    String? captionStyleId,
   }) {
     return TranscriptionState(
       segments: segments ?? this.segments,
       errorMessage: clearError ? null : (errorMessage ?? this.errorMessage),
       sourceName: clearSourceName ? null : (sourceName ?? this.sourceName),
+      captionStyleId: captionStyleId ?? this.captionStyleId,
     );
   }
 }
@@ -355,18 +363,20 @@ class TranscriptionNotifier extends StateNotifier<TranscriptionState> {
         durationMs: durationMs,
       );
     }
+    // Caption style chosen in the Captions panel (default: dark box,
+    // bottom-centre) — the same preset definitions the Text panel uses.
+    final style = captionStylePresetById(state.captionStyleId).properties;
     final clip = await _ref.read(editorProvider.notifier).addTextClip(
           trackId: trackId,
           text: text,
-          // Same caption styling TextPanel uses for its Subtitle preset.
-          fontFamily: 'Inter',
-          fontSize: 36,
-          colorHex: '#FFFFFF',
-          // Bottom-centre caption position (normalized centre anchor).
-          positionX: 0.5,
-          positionY: 0.85,
+          fontFamily: style.fontFamily,
+          fontSize: style.fontSize,
+          colorHex: style.colorHex,
+          positionX: style.positionX,
+          positionY: style.positionY,
           startMs: startMs,
           durationMs: durationMs,
+          styleExtras: style.styleExtras,
         );
     return clip?.id;
   }
@@ -399,6 +409,15 @@ class TranscriptionNotifier extends StateNotifier<TranscriptionState> {
     } else {
       selectAllSegments();
     }
+  }
+
+  /// Choose the caption style applied to cues added to the timeline.
+  /// Unknown ids are ignored so a stale persisted choice cannot break
+  /// caption creation (creation itself also falls back to the default).
+  void selectCaptionStyle(String styleId) {
+    if (!captionStylePresets.any((preset) => preset.id == styleId)) return;
+    if (state.captionStyleId == styleId) return;
+    state = state.copyWith(captionStyleId: styleId);
   }
 
   void updateSegmentText(String segmentId, String newText) {

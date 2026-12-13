@@ -49,8 +49,15 @@ class _SplashScreenState extends ConsumerState<SplashScreen>
   }
 
   Future<void> _navigate() async {
-    final prefs = await SharedPreferences.getInstance();
-    final onboardingCompleted = prefs.getBool('onboarding_completed') ?? false;
+    bool onboardingCompleted;
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      onboardingCompleted = prefs.getBool('onboarding_completed') ?? false;
+    } catch (_) {
+      // Preferences unavailable: fall through to onboarding rather
+      // than stranding the user on the splash screen forever.
+      onboardingCompleted = false;
+    }
 
     if (!mounted) return;
 

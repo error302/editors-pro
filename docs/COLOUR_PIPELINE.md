@@ -29,6 +29,55 @@ meters; the master fader is applied at playback.
 - *(planned)* Explicit source → working → display transform with an input
   colour-space declaration per asset, and HDR tone mapping on output.
 
+## Matrix/range policy (decode → proxy → preview → scopes → export)
+
+Implemented in `engine/src/decoder/color_scaler.rs`, the single
+definition every scaler follows. A raw libswscale `sws_getContext`
+always assumes BT.601 limited-range (see `libswscale/utils.c`
+`sws_init_single_context`), so without this policy tagged BT.709 or
+full-range sources decoded with the wrong matrix.
+
+- **Decode (YUV→RGBA):** honour the decoded frame's colour-space and
+  colour-range tags (BT.709 / BT.2020 / SMPTE 240, JPEG/full vs
+  MPEG/limited, `YUVJ*` formats imply full). Untagged sources fall
+  back to height>576 → BT.709, else BT.601; limited range.
+- **Proxy (YUV→YUV):** preserve the source matrix/range, tagged on
+  the proxy bitstream, so preview decodes proxies with the same
+  coefficients export uses on originals. Proxies generated before
+  this policy are untagged and keep the old guessed decode until
+  regenerated.
+- **Preview:** PNG (paused) and JPEG (playback/thumbnails) carry
+  plain sRGB-encoded RGBA with no ICC/gamma chunk; Flutter displays
+  them as sRGB. No gamma conversion anywhere in the chain.
+- **Scopes:** full-range BT.709 luma/chroma computed from the same
+  working RGBA (`engine/src/analysis/scopes.rs`).
+- **Export (RGBA→YUV420P):** BT.709 limited-range, from both the
+  swscale path (`sws_setColorspaceDetails` pinned) and the scalar
+  fallback (`convert_rgba_to_yuv420p`, same coefficients). The
+  encoder context and frames are tagged BT.709/MPEG (primaries and
+  transfer BT.709 on frames) so the bitstream declares the matrix
+  the pixels were encoded with.
+
+Not handled (device confirmation needed): BT.2020 primaries are
+matrix-converted but not gamut-converted to sRGB primaries by
+libswscale's coefficient tables, and HDR (PQ/HLG) sources are not
+tone-mapped. SDR BT.709 phone footage — the common case — is exact.
+
+## Resolution and scaling policy
+
+- **Playback preview:** long-edge cap derived from the measured
+  viewport size × devicePixelRatio, clamped 720..1280
+  (`previewLongEdgeForDisplay` in `preview_viewport.dart`), instead
+  of a hard 720. Paused/seeked frames are full-canvas PNGs.
+- **Downscaling:** anti-aliased staged resize
+  (`resize_rgba_antialiased`): repeated 2×2 box prefilter while the
+  ratio is >=1.5x, then centre-aligned bilinear. Used by the
+  compositor's canvas fitting + export resize (shared
+  preview==export path), preview JPEG encode, filmstrip tiles and
+  effect thumbnails. Proxy transcode uses swscale `AREA`.
+  Same-size decode/export colour conversions keep bilinear
+  (scaling flags are irrelevant at 1:1).
+
 ## LUT policy
 
 - **Technical LUTs** transform a known camera encoding (e.g. Log) into a

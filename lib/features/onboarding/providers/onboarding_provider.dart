@@ -22,9 +22,14 @@ class OnboardingNotifier extends StateNotifier<bool> {
   static const _key = 'onboarding_completed';
 
   /// Mark onboarding as completed and persist the flag.
+  ///
+  /// Only flips [state] when the write actually succeeded, so a
+  /// failed persistence cannot report completion (and navigate home)
+  /// only to show onboarding again on the next launch.
   Future<void> completeOnboarding() async {
-    await _prefs.setBool(_key, true);
-    state = true;
+    if (await _prefs.setBool(_key, true)) {
+      state = true;
+    }
   }
 
   /// Whether the user has already finished onboarding.

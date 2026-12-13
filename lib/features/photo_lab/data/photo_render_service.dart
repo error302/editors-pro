@@ -15,7 +15,11 @@ final photoRendererProvider = Provider((ref) => PhotoRenderService());
 
 enum PhotoExportFormat {
   jpeg('JPEG', 'jpg', 'image/jpeg'),
-  png('PNG', 'png', 'image/png');
+  png('PNG', 'png', 'image/png'),
+
+  /// 16-bit-per-channel PNG from the same float pipeline (native
+  /// serde name `png16`); the file extension stays `png`.
+  png16('PNG 16-bit', 'png', 'image/png');
 
   const PhotoExportFormat(this.label, this.extension, this.mime);
   final String label;
@@ -24,8 +28,15 @@ enum PhotoExportFormat {
 }
 
 class PhotoRenderService {
-  Future<(int, int)> probe(String source) =>
-      EngineService.instance.api.probePhoto(source);
+  Future<PhotoProbeResult> probe(String source) async {
+    final info = await EngineService.instance.api.probePhotoInfo(source);
+    return PhotoProbeResult(
+      width: info.width,
+      height: info.height,
+      isRawPreview: info.isRawPreview,
+      rawFormat: info.rawFormat,
+    );
+  }
 
   Future<Uint8List> preview(PhotoProject project, PhotoRecipe recipe) =>
       _render(

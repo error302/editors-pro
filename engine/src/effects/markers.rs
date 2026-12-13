@@ -43,11 +43,16 @@ pub enum MarkerType {
     Todo,
     Error,
     MusicBeat,
-    Custom,
     /// Sync reference point for audio/video alignment.
     Sync,
     /// Edit decision point.
     Edit,
+    /// Unknown/newer marker types deserialize here so a project saved by a
+    /// newer engine still opens (marker degrades to a generic custom one
+    /// instead of failing the whole load). Must stay the last variant for
+    /// serde's `other` fallback.
+    #[serde(other)]
+    Custom,
 }
 
 /// A timeline marker.

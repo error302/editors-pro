@@ -25,17 +25,24 @@ mod tests {
         let yuv = convert_rgba_to_yuv420p(&rgba, width, height).unwrap();
 
         let y_size = (width * height) as usize;
-        // Y for red (BT.601): 0.257*255 + 0.504*0 + 0.098*0 + 16 = 81.5 ≈ 82
+        // Y for red (BT.709 limited): 0.1826*255 + 16 = 62.6 ≈ 63
         assert!(
-            yuv[0] >= 80 && yuv[0] <= 84,
-            "Y for red should be ~82, got {}",
+            yuv[0] >= 61 && yuv[0] <= 65,
+            "Y for red should be ~63, got {}",
             yuv[0]
         );
-        // Cb for red: -0.148*255 - 0.291*0 + 0.439*0 + 128 = 90.3 ≈ 90
+        // Cb for red: -0.1006*255 + 128 = 102.3 ≈ 102
         assert!(
-            yuv[y_size] >= 88 && yuv[y_size] <= 92,
-            "Cb for red should be ~90, got {}",
+            yuv[y_size] >= 100 && yuv[y_size] <= 104,
+            "Cb for red should be ~102, got {}",
             yuv[y_size]
+        );
+        // Cr for red: 0.4392*255 + 128 = 240.0
+        let cr = yuv[y_size + y_size / 4];
+        assert!(
+            (238..=242).contains(&cr),
+            "Cr for red should be ~240, got {}",
+            cr
         );
     }
 
@@ -49,10 +56,10 @@ mod tests {
 
         let yuv = convert_rgba_to_yuv420p(&rgba, width, height).unwrap();
 
-        // Y for green: 0.257*0 + 0.504*255 + 0.098*0 + 16 = 144.5 ≈ 145
+        // Y for green (BT.709 limited): 0.6142*255 + 16 = 172.6 ≈ 173
         assert!(
-            yuv[0] >= 143 && yuv[0] <= 147,
-            "Y for green should be ~145, got {}",
+            yuv[0] >= 171 && yuv[0] <= 175,
+            "Y for green should be ~173, got {}",
             yuv[0]
         );
     }
@@ -67,10 +74,10 @@ mod tests {
 
         let yuv = convert_rgba_to_yuv420p(&rgba, width, height).unwrap();
 
-        // Y for blue: 0.257*0 + 0.504*0 + 0.098*255 + 16 = 40.9 ≈ 41
+        // Y for blue (BT.709 limited): 0.0614*255 + 16 = 31.7 ≈ 32
         assert!(
-            yuv[0] >= 39 && yuv[0] <= 43,
-            "Y for blue should be ~41, got {}",
+            yuv[0] >= 30 && yuv[0] <= 34,
+            "Y for blue should be ~32, got {}",
             yuv[0]
         );
     }

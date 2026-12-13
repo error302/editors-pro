@@ -6,6 +6,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_svg/flutter_svg.dart';
 import 'package:go_router/go_router.dart';
 import 'package:path/path.dart' as p;
+import 'package:share_plus/share_plus.dart';
 
 import '../../../core/constants/app_icons.dart';
 import '../../../core/constants/frame_rates.dart';
@@ -15,6 +16,7 @@ import '../../../core/theme/app_theme.dart';
 import '../../../core/widgets/app_icon.dart';
 import '../../../data/models/project_model.dart';
 import '../../editor/providers/batch_export_provider.dart';
+import '../../editor/providers/editor_provider.dart';
 import '../../editor/widgets/batch_export_queue.dart';
 import '../../projects/providers/project_provider.dart';
 import '../../settings/providers/settings_provider.dart';
@@ -40,11 +42,13 @@ class _ExportScreenState extends ConsumerState<ExportScreen> {
   String _selectedPreset = '1080p';
   String _selectedCodec = 'H.264';
   String _selectedFormat = 'MP4';
+  String _selectedLoudness = 'off';
   double _selectedFps = 30;
   bool _defaultsLoaded = false;
   bool _reviewingInterruptedExport = false;
   String? _defaultsError;
   bool _isSavingToGallery = false;
+  bool _sharingInterchange = false;
   bool _savedToGallery = false;
   bool _removingLocalCopy = false;
   String? _gallerySourcePath;
@@ -75,6 +79,8 @@ class _ExportScreenState extends ConsumerState<ExportScreen> {
                 : matching.first.name;
         _selectedFps = project?.fps ?? settings.defaultFps;
         _selectedCodec = settings.defaultCodec;
+        _selectedLoudness =
+            _loudnessKeyFor(ref.read(editorProvider).loudnessTargetLufs);
         if (interrupted?.projectId == project?.id &&
             interrupted?.projectId == widget.projectId) {
           final saved = interrupted!;
@@ -93,6 +99,57 @@ class _ExportScreenState extends ConsumerState<ExportScreen> {
       if (mounted)
         setState(() => _defaultsError =
             'Could not load export defaults. Tap Retry to try again.');
+    }
+  }
+
+  Future<void> _shareInterchange(ProjectModel project, {required bool otio}) async {
+    if (_sharingInterchange) return;
+    setState(() => _sharingInterchange = true);
+    try {
+      final notifier = ref.read(projectProvider.notifier);
+      if (otio) {
+        final path = await notifier.prepareProjectOtioExport(project);
+        if (path == null || path.isEmpty) {
+          throw StateError('Could not write the OTIO interchange file.');
+        }
+        if (!mounted) return;
+        await Share.shareXFiles(
+          [XFile(path, name: '${project.name}.otio')],
+          text: 'EDITORS-PRO timeline as OpenTimelineIO for '
+              'Premiere/Resolve. Media is referenced by its original '
+              'paths — relink it in the target tool.',
+          subject: '${project.name} OTIO interchange',
+        );
+      } else {
+        final prepared = await notifier.prepareProjectArchiveExport(project);
+        if (prepared == null || prepared.path.isEmpty) {
+          throw StateError('Could not write the project archive.');
+        }
+        if (!mounted) return;
+        final missingNote = prepared.missingAssets > 0
+            ? ' Note: ${prepared.missingAssets} referenced media '
+                'file(s) were missing and are not in this archive.'
+            : '';
+        await Share.shareXFiles(
+          [XFile(prepared.path, name: '${project.name}.ep-archive.zip')],
+          text: 'EDITORS-PRO project archive with media.$missingNote '
+              'Import this zip in EDITORS-PRO to restore the project.',
+          subject: '${project.name} project archive',
+        );
+      }
+    } catch (error) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            otio
+                ? 'Could not export OTIO interchange: $error'
+                : 'Could not share project archive: $error',
+          ),
+        ),
+      );
+    } finally {
+      if (mounted) setState(() => _sharingInterchange = false);
     }
   }
 
@@ -231,6 +288,19 @@ class _ExportScreenState extends ConsumerState<ExportScreen> {
                   ),
                 ),
               ],
+              const SizedBox(height: 24),
+              _buildSectionHeading(context, 'Loudness'),
+              const SizedBox(height: 12),
+              _buildLoudnessSelector(),
+              const SizedBox(height: 8),
+              Text(
+                _selectedLoudness == 'off'
+                    ? 'No loudness gain is applied; levels stay exactly as mixed on the timeline.'
+                    : 'Applied as one gain after the master fader, measured over the full timeline, '
+                        'capped to keep peaks at or below -1.5 dBFS and within ±12 dB. '
+                        'Also applies to batch-queue exports of this project.',
+                style: context.textTheme.bodySmall,
+              ),
             ],
 
             // ── Status section ───────────────────────────────────────
@@ -252,6 +322,42 @@ class _ExportScreenState extends ConsumerState<ExportScreen> {
               expanded: false,
               onAddCurrentJob: _addBatchJob,
             ),
+
+            // ── Interchange: hand the edit to another tool / device ──
+            if (project != null && !exportState.isExporting) ...[
+              const SizedBox(height: 32),
+              _buildSectionHeading(context, 'Interchange'),
+              const SizedBox(height: 12),
+              Text(
+                'OTIO opens in Premiere/Resolve with media referenced by '
+                'its original paths. The archive zip carries the project '
+                'plus its media for hand-off to another EDITORS-PRO '
+                'device (Effects and variable speed ramps travel as '
+                'metadata — see the file notes).',
+                style: context.textTheme.bodySmall,
+              ),
+              const SizedBox(height: 12),
+              Wrap(
+                spacing: 12,
+                runSpacing: 8,
+                children: [
+                  OutlinedButton.icon(
+                    onPressed: _sharingInterchange
+                        ? null
+                        : () => unawaited(_shareInterchange(project, otio: true)),
+                    icon: const Icon(Icons.swap_horiz_rounded, size: 18),
+                    label: const Text('Export OTIO interchange'),
+                  ),
+                  OutlinedButton.icon(
+                    onPressed: _sharingInterchange
+                        ? null
+                        : () => unawaited(_shareInterchange(project, otio: false)),
+                    icon: const Icon(Icons.archive_outlined, size: 18),
+                    label: const Text('Archive project + media'),
+                  ),
+                ],
+              ),
+            ],
 
             const SizedBox(height: 32),
           ],
@@ -438,6 +544,72 @@ class _ExportScreenState extends ConsumerState<ExportScreen> {
     );
   }
 
+  // ── Loudness Selector ─────────────────────────────────────────────
+  //
+  // The target is a persisted project setting (engine-side), synced
+  // through EditorNotifier like the master fader: changing it here
+  // rewrites the project setting immediately, so preview, this
+  // export and batch exports all hear the same gain.
+
+  static String _loudnessKeyFor(double? targetLufs) {
+    if (targetLufs == null) return 'off';
+    // Any persisted value round-trips as its own key, so a custom
+    // target (e.g. hand-edited into the .epp) shows as Custom below
+    // instead of falsely reading as Off while the engine applies it.
+    return targetLufs == targetLufs.roundToDouble()
+        ? targetLufs.toInt().toString()
+        : targetLufs.toString();
+  }
+
+  static double? _loudnessValueFor(String key) =>
+      key == 'off' ? null : double.tryParse(key);
+
+  String get _loudnessSummaryLabel => switch (_selectedLoudness) {
+        'off' => 'Off',
+        '-14' => '-14 LUFS (streaming)',
+        '-16' => '-16 LUFS (podcast)',
+        '-23' => '-23 LUFS (broadcast EBU)',
+        _ => '$_selectedLoudness LUFS (custom)',
+      };
+
+  Widget _buildLoudnessSelector() {
+    return DropdownButton<String>(
+      key: const ValueKey('export-loudness-target'),
+      isExpanded: true,
+      value: _selectedLoudness,
+      items: [
+        const DropdownMenuItem(
+          value: 'off',
+          child: Text('Off — keep timeline mix levels'),
+        ),
+        const DropdownMenuItem(
+          value: '-14',
+          child: Text('Streaming — -14 LUFS'),
+        ),
+        const DropdownMenuItem(
+          value: '-16',
+          child: Text('Podcast — -16 LUFS'),
+        ),
+        const DropdownMenuItem(
+          value: '-23',
+          child: Text('Broadcast (EBU R128) — -23 LUFS'),
+        ),
+        if (!const ['off', '-14', '-16', '-23'].contains(_selectedLoudness))
+          DropdownMenuItem(
+            value: _selectedLoudness,
+            child: Text('Custom — $_selectedLoudness LUFS'),
+          ),
+      ],
+      onChanged: (key) {
+        if (key == null) return;
+        setState(() => _selectedLoudness = key);
+        ref
+            .read(editorProvider.notifier)
+            .setLoudnessTarget(_loudnessValueFor(key));
+      },
+    );
+  }
+
   ButtonStyle _segmentedButtonStyle() {
     return ButtonStyle(
       backgroundColor: WidgetStateProperty.resolveWith<Color>((states) {
@@ -507,6 +679,8 @@ class _ExportScreenState extends ConsumerState<ExportScreen> {
           _SummaryRow(label: 'Codec', value: _selectedCodec),
           const _SummaryDivider(),
           _SummaryRow(label: 'Format', value: _selectedFormat),
+          const _SummaryDivider(),
+          _SummaryRow(label: 'Loudness', value: _loudnessSummaryLabel),
           const _SummaryDivider(),
           _SummaryRow(label: 'Bitrate', value: '$bitrate kbps'),
           const _SummaryDivider(),
@@ -1035,7 +1209,11 @@ class _ExportScreenState extends ConsumerState<ExportScreen> {
 
   // ── Helpers ─────────────────────────────────────────────────────
 
-  void _startExport() {
+  Future<void> _startExport() async {
+    // The loudness picker pushes fire-and-forget; make sure the
+    // persisted engine setting has landed before encoding reads it.
+    await ref.read(editorProvider.notifier).syncLoudnessTargetToEngine();
+    if (!mounted) return;
     setState(() {
       _reviewingInterruptedExport = false;
       _isSavingToGallery = false;

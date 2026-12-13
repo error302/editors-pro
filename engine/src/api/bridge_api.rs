@@ -444,8 +444,41 @@ impl EditorsProEngineApi {
         self.with_engine_recovery(|engine| engine.apply_effect_recipe(clip_id, recipe_json))
     }
 
-    pub fn set_clip_audio(&self, clip_id: &str, volume: Option<f32>, muted: Option<bool>) -> Result<(), String> {
-        self.with_engine_recovery(|engine| engine.set_clip_audio(clip_id, volume, muted))
+    pub fn set_clip_audio(&self, clip_id: &str, volume: Option<f32>, muted: Option<bool>, pitch_lock: Option<bool>) -> Result<(), String> {
+        self.with_engine_recovery(|engine| engine.set_clip_audio(clip_id, volume, muted, pitch_lock))
+    }
+
+    /// Set per-clip "interpret footage" overrides (matrix/range/fps/rotation).
+    pub fn set_clip_interpretation(
+        &self,
+        clip_id: &str,
+        interpretation: crate::decoder::color_scaler::FootageInterpretation,
+    ) -> Result<(), String> {
+        self.with_engine_recovery(|engine| {
+            engine.set_clip_interpretation(clip_id, interpretation)
+        })
+    }
+
+    /// Toggle frame-blend slow motion on a clip (one undo step).
+    pub fn set_clip_frame_blend_slowmo(&self, clip_id: &str, enabled: bool) -> Result<(), String> {
+        self.with_engine_recovery(|engine| engine.set_clip_frame_blend_slowmo(clip_id, enabled))
+    }
+
+    /// Measure multicam audio sync between two angle tracks
+    /// (analysis only; apply the result with `shift_track_clips`).
+    pub fn estimate_multicam_audio_sync(
+        &self,
+        reference_track_id: &str,
+        target_track_id: &str,
+    ) -> Result<super::MulticamAudioSyncEstimate, String> {
+        self.with_engine_recovery(|engine| {
+            engine.estimate_multicam_audio_sync(reference_track_id, target_track_id)
+        })
+    }
+
+    /// Shift every clip on a track by `shift_ms` (one undo step).
+    pub fn shift_track_clips(&self, track_id: &str, shift_ms: i64) -> Result<(), String> {
+        self.with_engine_recovery(|engine| engine.shift_track_clips(track_id, shift_ms))
     }
 
     pub fn replace_clip_source(&self, clip_id: &str, asset_id: &str) -> Result<(), String> {
@@ -542,6 +575,32 @@ impl EditorsProEngineApi {
             );
             Ok(compute_scopes(&pixels, w, h))
         })
+    }
+
+    /// Derive color-match parameters moving `target_clip_id` toward
+    /// `reference_clip_id`, measured on the composed frames at
+    /// `at_time_ms` (clamped into each clip; see engine docs).
+    /// Measurement only — nothing is written to the timeline.
+    pub fn match_clip_color(
+        &self,
+        reference_clip_id: String,
+        target_clip_id: String,
+        at_time_ms: u64,
+    ) -> Result<crate::analysis::auto_enhance::ColorMatchParams, String> {
+        self.with_engine_recovery(|engine| {
+            engine.match_clip_color(&reference_clip_id, &target_clip_id, at_time_ms)
+        })
+    }
+
+    /// Derive one-tap auto-balance parameters for a single clip from
+    /// the composed frame at `at_time_ms` (clamped into the clip).
+    /// Measurement only — nothing is written to the timeline.
+    pub fn auto_balance_clip(
+        &self,
+        clip_id: String,
+        at_time_ms: u64,
+    ) -> Result<crate::analysis::auto_enhance::AutoBalanceParams, String> {
+        self.with_engine_recovery(|engine| engine.auto_balance_clip(&clip_id, at_time_ms))
     }
 
     /// Fast preview frame for playback and scrubbing.
@@ -784,6 +843,34 @@ impl EditorsProEngineApi {
         self.with_engine_recovery(|engine| engine.load_project(&path))
     }
 
+    /// Export the active project as OpenTimelineIO JSON (subset; see
+    /// `project::otio_export`). Returns the JSON document as a string.
+    pub fn export_otio(&self) -> Result<String, String> {
+        self.with_engine_recovery(|engine| {
+            let project = engine
+                .project
+                .as_ref()
+                .ok_or_else(|| "No project open for OTIO export".to_string())?;
+            Ok(crate::project::otio_export::project_to_otio_json(project))
+        })
+    }
+
+    /// Export the active project plus its media as a portable archive
+    /// zip at `output_path`. Returns the written path.
+    pub fn export_project_archive(&self, output_path: String) -> Result<String, String> {
+        self.with_engine_recovery(|engine| {
+            let project = engine
+                .project
+                .as_ref()
+                .ok_or_else(|| "No project open for archive export".to_string())?;
+            crate::project::archive::export_archive(
+                project,
+                std::path::Path::new(&output_path),
+            )?;
+            Ok(output_path)
+        })
+    }
+
     /// Get information about the current project.
     ///
     /// Returns `null` (in Dart: `null`) when no project is open.
@@ -847,6 +934,26 @@ impl EditorsProEngineApi {
     pub fn get_master_volume(&self) -> f32 {
         self.with_engine_recovery(|engine| Ok(engine.get_master_volume()))
             .unwrap_or(1.0)
+    }
+
+    /// Set the export loudness-normalization target in LUFS
+    /// (`None` = Off). Persisted in the project settings and applied
+    /// after the master fader in the shared mix path.
+    pub fn set_loudness_target_lufs(
+        &self,
+        target_lufs: Option<f32>,
+    ) -> Result<(), String> {
+        self.with_engine_recovery(|engine| {
+            engine.set_loudness_target_lufs(target_lufs)
+        })
+    }
+
+    /// Current loudness-normalization target (LUFS); `None` (Off)
+    /// when unset or no project is open.
+    pub fn get_loudness_target_lufs(&self) -> Option<f32> {
+        self.with_engine_recovery(|engine| Ok(engine.get_loudness_target_lufs()))
+            .ok()
+            .flatten()
     }
 
     /// Set the volume level for a track.
@@ -1059,6 +1166,19 @@ impl EditorsProEngineApi {
     ) -> Result<(), String> {
         self.with_engine_recovery(|engine| engine.update_text_overlay(&clip_id, content.as_deref(),
             font_family.as_deref(), font_size, color_hex.as_deref(), position_x, position_y))
+    }
+
+    /// Merge style extras (background box, outline, shadow, animation) into
+    /// a text clip's persisted properties.
+    ///
+    /// `extras_json` is a flat JSON object; see
+    /// `crate::effects::text_render::apply_text_extras` for the key contract.
+    pub fn set_text_extras(
+        &self,
+        clip_id: String,
+        extras_json: String,
+    ) -> Result<(), String> {
+        self.with_engine_recovery(|engine| engine.set_text_extras(&clip_id, &extras_json))
     }
 
     /// Get the list of available fonts.
@@ -2052,6 +2172,15 @@ impl EditorsProEngineApi {
         })
     }
 
+    /// Measure the open project's mixed loudness over the full
+    /// timeline (same pass loudness normalization uses) and report
+    /// the gain the current target would apply.
+    pub fn measure_timeline_loudness(
+        &self,
+    ) -> Result<crate::api::TimelineLoudnessMeasurement, String> {
+        self.with_engine_recovery(|engine| engine.measure_timeline_loudness())
+    }
+
     /// Get the last computed loudness reading. Returns null if no audio
     /// has been analyzed yet.
     pub fn get_current_loudness(&self) -> Result<Option<crate::api::LoudnessResult>, String> {
@@ -2134,9 +2263,15 @@ impl From<ExportSettings> for BridgeExportSettings {
 ///
 /// Uses the `image` crate's PngEncoder to produce compressed PNG data
 /// suitable for consumption by Flutter's `Image.memory()`.
-/// Downsample RGBA to `max_width` (nearest-neighbour, cheap) and encode it
-/// as a quality-82 JPEG. Used only for the interactive preview.
-fn encode_preview_jpeg(
+/// Downsample RGBA to `max_width` (anti-aliased: box prefilter +
+/// bilinear, see `resize_rgba_antialiased`) and
+/// encode it as a quality-82 JPEG. Used only for the interactive
+/// preview, thumbnails and effect tiles — every surface that goes
+/// through here gets the same area downscale, so playback, filmstrip
+/// tiles and library artwork do not moiré differently. (This used to
+/// be nearest-neighbour, which aliased 1-px detail into shimmering
+/// black/white speckle at 60 fps.)
+pub(crate) fn encode_preview_jpeg(
     rgba_data: &[u8],
     width: u32,
     height: u32,
@@ -2165,18 +2300,7 @@ fn encode_preview_jpeg(
     let pixels = if (out_width, out_height) == (width, height) {
         rgba_data[..expected_size].to_vec()
     } else {
-        let mut resized = vec![0u8; out_width as usize * out_height as usize * 4];
-        for y in 0..out_height {
-            let source_y = (y as u64 * height as u64 / out_height as u64) as usize;
-            for x in 0..out_width {
-                let source_x = (x as u64 * width as u64 / out_width as u64) as usize;
-                let source = (source_y * width as usize + source_x) * 4;
-                let destination = (y as usize * out_width as usize + x as usize) * 4;
-                resized[destination..destination + 4]
-                    .copy_from_slice(&rgba_data[source..source + 4]);
-            }
-        }
-        resized
+        crate::utils::math::resize_rgba_antialiased(rgba_data, width, height, out_width, out_height)
     };
 
     // JPEG has no alpha channel: hand the encoder interleaved RGB.
@@ -2945,4 +3069,176 @@ pub fn should_release_caches() -> bool {
 pub fn should_reduce_quality() -> bool {
     let monitor = crate::system::memory::MemoryMonitor::new();
     monitor.should_reduce_quality()
+}
+
+// ─── Performance measurement (ignored; run explicitly) ─────────────────
+//
+// Host-side numbers for the preview-path audit. These tests assert
+// nothing about thresholds; they print timings/sizes for a human to
+// compare. Pixel data is synthetic-but-photo-like (smooth gradient +
+// sinusoidal detail + LCG noise blocks): JPEG cost is content
+// dependent, so treat absolute values as indicative, and re-measure
+// on device (S22 stage logs / PerformanceMonitor) before acting.
+//
+// Run: cargo test --release --no-default-features perf_measure \
+//        -- --ignored --nocapture
+
+#[cfg(test)]
+mod perf_measure_tests {
+    use super::*;
+    use std::time::Instant;
+
+    /// Deterministic photo-like RGBA: gradient + detail + noise.
+    fn synthetic_rgba(width: u32, height: u32) -> Vec<u8> {
+        let mut state: u32 = 0x2545_F491;
+        let mut next = move || {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (state >> 24) as u8
+        };
+        let mut data = vec![0u8; width as usize * height as usize * 4];
+        for y in 0..height {
+            for x in 0..width {
+                let i = (y as usize * width as usize + x as usize) * 4;
+                let gx = (x * 255 / width.max(1)) as i32;
+                let gy = (y * 255 / height.max(1)) as i32;
+                let detail = (((x / 8) + (y / 8)) % 2) as i32 * 24 - 12;
+                let noise = next() as i32 % 17 - 8;
+                data[i] = (gx + detail + noise).clamp(0, 255) as u8;
+                data[i + 1] = (gy + detail - noise).clamp(0, 255) as u8;
+                data[i + 2] = ((gx + gy) / 2 + noise).clamp(0, 255) as u8;
+                data[i + 3] = 255;
+            }
+        }
+        data
+    }
+
+    fn time_it<F: FnMut() -> R, R>(label: &str, reps: usize, mut f: F) -> (f64, f64) {
+        let mut best = f64::INFINITY;
+        let mut total = 0.0f64;
+        for _ in 0..reps {
+            let start = Instant::now();
+            let out = f();
+            let ms = start.elapsed().as_secs_f64() * 1e3;
+            std::hint::black_box(&out);
+            best = best.min(ms);
+            total += ms;
+        }
+        let mean = total / reps as f64;
+        eprintln!("  {label}: best {best:.2} ms, mean {mean:.2} ms over {reps} reps");
+        (best, mean)
+    }
+
+    /// Replica of the NN-resize phase of `encode_preview_jpeg`.
+    fn resize_nn(rgba: &[u8], width: u32, height: u32, out_w: u32, out_h: u32) -> Vec<u8> {
+        let mut resized = vec![0u8; out_w as usize * out_h as usize * 4];
+        for y in 0..out_h {
+            let source_y = (y as u64 * height as u64 / out_h as u64) as usize;
+            for x in 0..out_w {
+                let source_x = (x as u64 * width as u64 / out_w as u64) as usize;
+                let source = (source_y * width as usize + source_x) * 4;
+                let destination = (y as usize * out_w as usize + x as usize) * 4;
+                resized[destination..destination + 4]
+                    .copy_from_slice(&rgba[source..source + 4]);
+            }
+        }
+        resized
+    }
+
+    fn strip_rgb(rgba: &[u8]) -> Vec<u8> {
+        let mut rgb = Vec::with_capacity(rgba.len() / 4 * 3);
+        for pixel in rgba.chunks_exact(4) {
+            rgb.extend_from_slice(&pixel[..3]);
+        }
+        rgb
+    }
+
+    #[test]
+    #[ignore = "perf measurement: cargo test --release --no-default-features perf_measure -- --ignored --nocapture"]
+    fn measure_preview_encode_and_wire() {
+        use base64::Engine;
+        use image::ImageEncoder;
+
+        for (width, height, max_width) in [
+            (1280u32, 720u32, 720u32),
+            (1920, 1080, 720),
+            (1920, 1080, 0),
+        ] {
+            let rgba = synthetic_rgba(width, height);
+            let (out_w, out_h) = if max_width == 0 || width <= max_width {
+                (width, height)
+            } else {
+                let scale = max_width as f32 / width as f32;
+                (max_width, ((height as f32 * scale).round() as u32).max(1))
+            };
+            eprintln!(
+                "== source {width}x{height} -> preview {out_w}x{out_h} (max_width {max_width}) =="
+            );
+
+            let jpeg = encode_preview_jpeg(&rgba, width, height, max_width).unwrap();
+            eprintln!("  jpeg bytes: {}", jpeg.len());
+
+            time_it("full encode_preview_jpeg", 15, || {
+                encode_preview_jpeg(&rgba, width, height, max_width).unwrap()
+            });
+
+            if (out_w, out_h) != (width, height) {
+                time_it("  NN resize only (replica)", 15, || {
+                    resize_nn(&rgba, width, height, out_w, out_h)
+                });
+            }
+            let resized = if (out_w, out_h) == (width, height) {
+                rgba.clone()
+            } else {
+                resize_nn(&rgba, width, height, out_w, out_h)
+            };
+            time_it("  RGB strip only (replica)", 15, || strip_rgb(&resized));
+            let rgb = strip_rgb(&resized);
+            time_it("  JPEG q82 encode only", 15, || {
+                let mut out = Vec::with_capacity(rgb.len() / 8);
+                image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 82)
+                    .write_image(&rgb, out_w, out_h, image::ExtendedColorType::Rgb8)
+                    .unwrap();
+                out
+            });
+            time_it("  JPEG decode (image crate, Dart proxy *)", 15, || {
+                image::load_from_memory(&jpeg).unwrap().to_rgba8().into_raw()
+            });
+
+            // Wire cost on the actual FFI path: Vec<u8> serializes as a
+            // JSON number array (ffi_dispatch::to_json_string); Dart
+            // jsonDecode + Uint8List.fromList follows. Raw RGBA at the
+            // same preview size is the alternative payload.
+            let (json_ms, _) = time_it("  serde_json Vec<u8> (JPEG payload)", 7, || {
+                serde_json::to_string(&jpeg).unwrap()
+            });
+            let _ = json_ms;
+            let json_len = serde_json::to_string(&jpeg).unwrap().len();
+            let raw_len = resized.len();
+            let raw_json_len = serde_json::to_string(&resized).unwrap().len();
+            eprintln!(
+                "  wire: JPEG json {json_len} B | raw RGBA {raw_len} B, json {raw_json_len} B \
+                 | base64 JPEG {} B, base64 raw {} B",
+                base64::engine::general_purpose::STANDARD.encode(&jpeg).len(),
+                base64::engine::general_purpose::STANDARD.encode(&resized).len(),
+            );
+            time_it("  serde_json Vec<u8> (raw RGBA payload)", 7, || {
+                serde_json::to_string(&resized).unwrap()
+            });
+            time_it("  memcpy raw RGBA (FFI copy floor)", 15, || resized.clone());
+            let _ = raw_len;
+        }
+        eprintln!("  * Dart decodes via Skia/libjpeg-turbo; the image-crate number is an upper-bound proxy, not device data.");
+    }
+
+    #[test]
+    #[ignore = "perf measurement: cargo test --release --no-default-features perf_measure -- --ignored --nocapture"]
+    fn measure_png_encode_for_comparison() {
+        // The pre-preview-path full PNG cost, for calibration only.
+        let rgba = synthetic_rgba(1920, 1080);
+        time_it("encode_rgba_to_png 1920x1080", 5, || {
+            encode_rgba_to_png(&rgba, 1920, 1080).unwrap()
+        });
+        let png = encode_rgba_to_png(&rgba, 1920, 1080).unwrap();
+        eprintln!("  png bytes: {}", png.len());
+    }
 }

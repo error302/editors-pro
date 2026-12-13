@@ -47,10 +47,32 @@ class _OnboardingScreenState extends ConsumerState<OnboardingScreen> {
     );
   }
 
+  bool _completing = false;
+
   Future<void> _completeOnboarding() async {
-    await ref.read(onboardingProvider.notifier).completeOnboarding();
-    if (mounted) {
+    if (_completing) return;
+    _completing = true;
+    try {
+      await ref.read(onboardingProvider.notifier).completeOnboarding();
+    } catch (_) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+              content: Text('Could not save your progress. Please try again.')),
+        );
+      }
+      return;
+    } finally {
+      _completing = false;
+    }
+    if (!mounted) return;
+    if (ref.read(onboardingProvider)) {
       context.go('/');
+    } else {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+            content: Text('Could not save your progress. Please try again.')),
+      );
     }
   }
 

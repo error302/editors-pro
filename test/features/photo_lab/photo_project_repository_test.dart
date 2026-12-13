@@ -107,7 +107,7 @@ void main() {
       source: original.openRead(),
       probe: (path) async {
         expect(await File(path).readAsBytes(), [11, 12, 21, 22]);
-        return (1200, 1600);
+        return const PhotoProbeResult(width: 1200, height: 1600);
       },
     );
     expect(draft.sourcePath, isNot(original.path));
@@ -144,7 +144,8 @@ void main() {
     Future<PhotoProject> create(String name) => repository.create(
           fileName: '$name.png',
           source: Stream.value([8, 6, 7]),
-          probe: (_) async => (1200, 1600),
+          probe: (_) async =>
+              const PhotoProbeResult(width: 1200, height: 1600),
         );
     final first = await create('First');
     final second = await create('Second');
@@ -177,6 +178,39 @@ void main() {
     expect(await File(reopened.sourcePath).readAsBytes(), [8, 6, 7]);
     expect(await repository.applyColorPreset([first.id], look), isEmpty);
     expect((await repository.open(first.id)).updatedAt, reopened.updatedAt);
+  });
+
+  test('RAW import persists the preview honesty flags and reopens them',
+      () async {
+    final source = File(p.join(directory.path, 'IMG_0001.CR3'));
+    await source.writeAsBytes([1, 2, 3, 4]);
+    final draft = await repository.create(
+      fileName: 'IMG_0001.CR3',
+      source: source.openRead(),
+      probe: (_) async => const PhotoProbeResult(
+        width: 6000,
+        height: 4000,
+        isRawPreview: true,
+        rawFormat: 'CR3',
+      ),
+    );
+    expect(draft.isRawPreview, isTrue);
+    expect(draft.rawFormat, 'CR3');
+    final reopened = await repository.open(draft.id);
+    expect(reopened.isRawPreview, isTrue);
+    expect(reopened.rawFormat, 'CR3');
+
+    // Legacy records without the flags reopen as ordinary photos.
+    final recordFile = File(p.join(
+        directory.path, 'photo-projects', draft.id, 'project.json'));
+    final record = await recordFile.readAsString();
+    await recordFile.writeAsString(record
+        .replaceAll('"is_raw_preview":true,', '')
+        .replaceAll('"raw_format":"CR3",', '')
+        .replaceAll(',"raw_format":"CR3"', ''));
+    final legacy = await repository.open(draft.id);
+    expect(legacy.isRawPreview, isFalse);
+    expect(legacy.rawFormat, isNull);
   });
 
   test('rejected import cleans only its unpublished staging directory',

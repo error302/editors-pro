@@ -14,7 +14,15 @@ import 'dart:io' show Directory, File;
 
 import 'package:drift/drift.dart';
 import 'package:editors_pro/src/rust/api/bridge_api.dart' as bridge
-    show BridgeProjectSettings, MediaAssetInfo, ProjectInfo, cloneSavedProject;
+    show
+        BridgeProjectSettings,
+        MediaAssetInfo,
+        ProjectInfo,
+        cloneSavedProject,
+        exportOtioToFile,
+        exportProjectArchiveFromEpp,
+        inspectProjectArchive,
+        importProjectArchiveFile;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
@@ -35,6 +43,25 @@ typedef SavedProjectCloner = Future<Map<String, dynamic>> Function({
   required String name,
 });
 
+/// Native interchange operations on saved files (injectable in tests,
+/// mirroring [SavedProjectCloner]).
+typedef OtioExporter = Future<String> Function({
+  required String eppPath,
+  required String outputPath,
+});
+typedef ArchiveExporter = Future<Map<String, dynamic>> Function({
+  required String eppPath,
+  required String outputPath,
+});
+typedef ArchiveInspector = Future<Map<String, dynamic>> Function({
+  required String archivePath,
+});
+typedef ArchiveImporter = Future<Map<String, dynamic>> Function({
+  required String archivePath,
+  required String destinationDir,
+  required String projectId,
+});
+
 /// Result of asking the engine to instantiate a template: the created
 /// project's info plus the media assets it imported (stable engine IDs,
 /// ready to persist as [MediaAssetModel]s under the new project).
@@ -48,11 +75,28 @@ class TemplateProjectInstantiation {
 }
 
 class ProjectRepository {
-  ProjectRepository(this._db, this._ref, {SavedProjectCloner? cloner})
-      : _cloner = cloner ?? bridge.cloneSavedProject;
+  ProjectRepository(
+    this._db,
+    this._ref, {
+    SavedProjectCloner? cloner,
+    OtioExporter? otioExporter,
+    ArchiveExporter? archiveExporter,
+    ArchiveInspector? archiveInspector,
+    ArchiveImporter? archiveImporter,
+  })  : _cloner = cloner ?? bridge.cloneSavedProject,
+        _otioExporter = otioExporter ?? bridge.exportOtioToFile,
+        _archiveExporter =
+            archiveExporter ?? bridge.exportProjectArchiveFromEpp,
+        _archiveInspector = archiveInspector ?? bridge.inspectProjectArchive,
+        _archiveImporter =
+            archiveImporter ?? bridge.importProjectArchiveFile;
   final AppDatabase _db;
   final Ref _ref;
   final SavedProjectCloner _cloner;
+  final OtioExporter _otioExporter;
+  final ArchiveExporter _archiveExporter;
+  final ArchiveInspector _archiveInspector;
+  final ArchiveImporter _archiveImporter;
 
   final _uuid = const Uuid();
 
@@ -155,6 +199,10 @@ class ProjectRepository {
               fileSizeBytes: asset.fileSizeBytes,
               codec: asset.codec,
               bitrate: asset.bitrate,
+              detectedFps: asset.detectedFps,
+              detectedColorMatrix: asset.detectedColorMatrix,
+              detectedColorRange: asset.detectedColorRange,
+              detectedRotationDegrees: asset.detectedRotationDegrees,
             ),
           )
           .toList(),
@@ -476,6 +524,132 @@ extension ProjectRepositoryEngineActivation on ProjectRepository {
       rethrow;
     }
     return (await getProject(id))!;
+  }
+
+  /// Write OpenTimelineIO JSON for the saved project at [eppPath].
+  /// Operates on the file only; the active editing project is untouched.
+  Future<String> exportOtioFromEpp(String eppPath, String outputPath) =>
+      _otioExporter(eppPath: eppPath, outputPath: outputPath);
+
+  /// Export the saved project at [eppPath] with its media to a portable
+  /// archive zip. Returns the output path and how many referenced media
+  /// files were missing at export time (archive still written honestly).
+  Future<({String path, int missingAssets})> exportArchiveFromEpp(
+    String eppPath,
+    String outputPath,
+  ) async {
+    final manifest = await _archiveExporter(
+      eppPath: eppPath,
+      outputPath: outputPath,
+    );
+    final missing = manifest['missing_asset_ids'] as List? ?? const [];
+    return (path: outputPath, missingAssets: missing.length);
+  }
+
+  /// Restore a portable project archive into the library.
+  ///
+  /// The archived project ID is preserved when it is free (fresh
+  /// device hand-off); when it already exists in the library the
+  /// import is registered under a new project ID and the native
+  /// restore remaps asset IDs to match, so nothing collides with the
+  /// existing entry. Registration happens only after the native
+  /// restore succeeds; on any failure the restored files are removed
+  /// and no library row remains.
+  Future<({ProjectModel project, int missingAssets, int restoredAssets})>
+      importProjectArchive(String archivePath) async {
+    final manifest = await _archiveInspector(archivePath: archivePath);
+    final manifestProject =
+        (manifest['project'] as Map).cast<String, dynamic>();
+    final originalId = manifestProject['id'] as String;
+
+    final documents = await getApplicationDocumentsDirectory();
+    final projects =
+        p.normalize(p.join(documents.path, AppConstants.projectsDir));
+    await Directory(projects).create(recursive: true);
+    final existing = await _db.getProject(originalId);
+    final existingFile = File(p.join(
+      projects,
+      '$originalId${AppConstants.projectFileExtension}',
+    ));
+    final projectId = (existing == null && !await existingFile.exists())
+        ? originalId
+        : _uuid.v4();
+
+    final result = await _archiveImporter(
+      archivePath: archivePath,
+      destinationDir: projects,
+      projectId: projectId,
+    );
+    final eppPath = result['epp_path'] as String;
+    final projectJson = (result['project'] as Map).cast<String, dynamic>();
+    final settings = (projectJson['settings'] as Map).cast<String, dynamic>();
+    final timeline = (projectJson['timeline'] as Map).cast<String, dynamic>();
+    final now = DateTime.now().millisecondsSinceEpoch;
+
+    try {
+      await _db.transaction(() async {
+        await _db.into(_db.projectEntries).insert(
+              ProjectEntriesCompanion(
+                id: Value(projectId),
+                name: Value(projectJson['name'] as String),
+                width: Value((settings['width'] as num).toInt()),
+                height: Value((settings['height'] as num).toInt()),
+                fps: Value((settings['fps'] as num).toDouble()),
+                durationMs: Value((timeline['duration_ms'] as num).toInt()),
+                createdAt: Value(now),
+                updatedAt: Value(now),
+                eppFilePath: Value(eppPath),
+              ),
+            );
+        for (final entry in projectJson['media_assets'] as List) {
+          final asset = (entry as Map).cast<String, dynamic>();
+          await _db.into(_db.mediaAssetEntries).insert(
+                MediaAssetEntriesCompanion(
+                  id: Value(asset['id'] as String),
+                  projectId: Value(projectId),
+                  filePath: Value(asset['file_path'] as String),
+                  fileName: Value(asset['file_name'] as String),
+                  mediaType: Value(asset['media_type'] as String),
+                  durationMs: Value((asset['duration_ms'] as num?)?.toInt()),
+                  width: Value((asset['width'] as num?)?.toInt()),
+                  height: Value((asset['height'] as num?)?.toInt()),
+                  fileSizeBytes:
+                      Value((asset['file_size_bytes'] as num).toInt()),
+                  codec: Value(asset['codec'] as String?),
+                  bitrate: Value((asset['bitrate'] as num?)?.toInt()),
+                  importedAt: Value(now),
+                ),
+              );
+        }
+      });
+    } catch (_) {
+      // Registration failed after a successful native restore: remove
+      // the restored files so no orphan project/media remains.
+      try {
+        final file = File(eppPath);
+        if (await file.exists()) await file.delete();
+      } catch (_) {
+        // Best effort; the original registration error matters more.
+      }
+      try {
+        final dir = Directory(p.join(projects, projectId));
+        if (await dir.exists()) await dir.delete(recursive: true);
+      } catch (_) {
+        // Best effort; the original registration error matters more.
+      }
+      rethrow;
+    }
+
+    final restored = (await getProject(projectId))!;
+    final missing =
+        (result['missing_asset_ids'] as List? ?? const []).length;
+    final restoredCount =
+        (result['restored_asset_ids'] as List? ?? const []).length;
+    return (
+      project: restored,
+      missingAssets: missing,
+      restoredAssets: restoredCount,
+    );
   }
 
   /// Make a persisted project the engine's active project before editing.

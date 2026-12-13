@@ -1,3 +1,6 @@
+import 'dart:convert';
+import 'dart:io';
+
 import 'package:editors_pro/core/services/engine_service.dart';
 import 'package:editors_pro/core/services/project_repository.dart';
 import 'package:editors_pro/data/models/project_model.dart';
@@ -7,6 +10,7 @@ import 'package:editors_pro/features/projects/providers/project_provider.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:path/path.dart' as p;
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -100,6 +104,80 @@ void main() {
             closeTo(tester.getRect(images.at(i - 1)).right, .01));
         expect(tester.widget<Image>(images.at(i)).fit, BoxFit.cover);
       }
+    });
+
+    testWidgets('filmstrip tiles arriving later refresh into the clip',
+        (tester) async {
+      final dir = Directory.systemTemp.createTempSync('filmstrip_test_');
+      addTearDown(() {
+        try {
+          dir.deleteSync(recursive: true);
+        } catch (_) {}
+        filmstripReady.value = null;
+      });
+      final bytes = base64Decode(
+          'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=');
+      final thumb = File(p.join(dir.path, 'thumb.jpg'))
+        ..writeAsBytesSync(bytes);
+      final tile0 = File(p.join(dir.path, 'media_tile0.jpg'))
+        ..writeAsBytesSync(bytes);
+      final tile1 = File(p.join(dir.path, 'media_tile1.jpg'));
+      final project = ProjectModel(
+        id: 'strip2',
+        name: 'Strip2',
+        createdAt: 0,
+        updatedAt: 0,
+        width: 1920,
+        height: 1080,
+        fps: 30,
+        durationMs: 3000,
+        mediaAssets: [
+          MediaAssetModel(
+              id: 'media',
+              filePath: 'portrait.mp4',
+              fileName: 'portrait.mp4',
+              mediaType: MediaType.video,
+              durationMs: 3000,
+              width: 1080,
+              height: 1920,
+              thumbnailPath: thumb.path)
+        ],
+        tracks: const [
+          TrackModel(
+              id: 'video',
+              name: 'Video',
+              trackType: TrackType.video,
+              orderIndex: 0,
+              clips: [
+                ClipModel(
+                    id: 'clip', assetId: 'media', startMs: 0, durationMs: 3000)
+              ])
+        ],
+      );
+      await pumpTimeline(tester,
+          project: project, editorState: const EditorState(zoomLevel: 1));
+
+      List<String> imagePaths() => tester
+          .widgetList<Image>(find.byType(Image))
+          .map((image) {
+            var provider = image.image;
+            if (provider is ResizeImage) provider = provider.imageProvider;
+            return (provider as FileImage).file.path;
+          })
+          .toList();
+      expect(imagePaths(), contains(tile0.path));
+      expect(imagePaths(), isNot(contains(tile1.path)));
+
+      // The thumbnail worker writes another tile and signals readiness,
+      // the same notification the editor screen sends after backfill.
+      tile1.writeAsBytesSync(bytes);
+      filmstripReady.value = 'media';
+      await tester.pump(const Duration(milliseconds: 100));
+      filmstripReady.value = null;
+      await tester.pump(const Duration(milliseconds: 100));
+
+      expect(imagePaths(), contains(tile1.path),
+          reason: 'a late tile must appear without reopening the project');
     });
 
     testWidgets('renders without crashing', (tester) async {
@@ -904,6 +982,184 @@ void main() {
       // Exact value depends on 1.0/1.2 ≈ 0.833 → 83%
       expect(find.textContaining('%'), findsOneWidget);
     });
+
+    testWidgets('trimming a selected clip handle requests a trim',
+        (tester) async {
+      const project = ProjectModel(
+        id: 'p1',
+        name: 'Trim',
+        createdAt: 0,
+        updatedAt: 0,
+        width: 1920,
+        height: 1080,
+        fps: 30.0,
+        tracks: [
+          TrackModel(
+            id: 'v1',
+            name: 'Video 1',
+            trackType: TrackType.video,
+            orderIndex: 0,
+            clips: [
+              ClipModel(
+                id: 'clip1',
+                assetId: 'asset1',
+                startMs: 0,
+                durationMs: 5000,
+              ),
+            ],
+          ),
+        ],
+      );
+
+      late _RecordingEditorNotifier notifier;
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [
+            projectRepositoryProvider
+                .overrideWith((ref) => _FakeProjectRepository()),
+            editorProvider.overrideWith((ref) {
+              notifier = _RecordingEditorNotifier(
+                ref,
+                const EditorState(
+                  durationMs: 10000,
+                  zoomLevel: 1.0,
+                  selectedClipId: 'clip1',
+                ),
+              );
+              return notifier;
+            }),
+            currentProjectProvider.overrideWith((ref) => project),
+          ],
+          child: MaterialApp(
+            theme: ThemeData.dark(),
+            home: const Scaffold(
+              body: SizedBox(
+                width: 1200,
+                height: 400,
+                child: TimelinePanel(),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pump(const Duration(milliseconds: 100));
+
+      // Park the playhead mid-clip first: at 0ms its grab strip sits
+      // exactly over the start trim handle and owns the drag (scrubbing
+      // to 200/600ms) instead of trimming.
+      notifier.seekTo(2500);
+      notifier.seeks.clear();
+      await tester.pump(const Duration(milliseconds: 100));
+
+      // Start handle: +60px at 0.1px/ms trims the in-point to ~600ms
+      // (minus arena slop, hence the tolerance).
+      await _slowDrag(
+          tester,
+          tester.getCenter(find.byTooltip('Drag to trim start')),
+          const Offset(60, 0));
+      await tester.pumpAndSettle();
+      expect(notifier.trims, isNotEmpty,
+          reason: 'start-handle drag should reach trimClipTo');
+      expect(notifier.trims.single.$1, 'clip1');
+      expect(notifier.trims.single.$2, closeTo(600, 250));
+      expect(notifier.trims.single.$3, isTrue);
+      expect(notifier.moves, isEmpty, reason: 'trim drags must not move');
+      expect(notifier.seeks, isEmpty, reason: 'trim drags must not scrub');
+
+      notifier.trims.clear();
+
+      // End handle: -60px trims the out-point back from 5000ms.
+      await _slowDrag(
+          tester,
+          tester.getCenter(find.byTooltip('Drag to trim end')),
+          const Offset(-60, 0));
+      await tester.pumpAndSettle();
+      expect(notifier.trims, isNotEmpty,
+          reason: 'end-handle drag should reach trimClipTo');
+      expect(notifier.trims.single.$2, closeTo(4400, 250));
+      expect(notifier.trims.single.$3, isFalse);
+      expect(notifier.moves, isEmpty, reason: 'trim drags must not move');
+      expect(notifier.seeks, isEmpty, reason: 'trim drags must not scrub');
+    });
+
+    testWidgets('compact playback keeps the playhead at the 30% anchor',
+        (tester) async {
+      tester.view.physicalSize = const Size(2400, 1200);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+      const project = ProjectModel(
+        id: 'p1',
+        name: 'Follow',
+        createdAt: 0,
+        updatedAt: 0,
+        width: 1920,
+        height: 1080,
+        fps: 30.0,
+        durationMs: 18000,
+        tracks: [
+          TrackModel(
+            id: 'v1',
+            name: 'Video 1',
+            trackType: TrackType.video,
+            orderIndex: 0,
+            clips: [
+              ClipModel(id: 'c1', assetId: 'a1', startMs: 0, durationMs: 18000),
+            ],
+          ),
+        ],
+      );
+
+      late _RecordingEditorNotifier notifier;
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [
+            projectRepositoryProvider
+                .overrideWith((ref) => _FakeProjectRepository()),
+            editorProvider.overrideWith((ref) {
+              notifier = _RecordingEditorNotifier(
+                ref,
+                const EditorState(
+                  durationMs: 18000,
+                  zoomLevel: 1.0,
+                  isPlaying: true,
+                ),
+              );
+              return notifier;
+            }),
+            currentProjectProvider.overrideWith((ref) => project),
+          ],
+          child: MaterialApp(
+            theme: ThemeData.dark(),
+            home: const Scaffold(
+              body: SizedBox(
+                width: 400,
+                height: 400,
+                child: TimelinePanel(compact: true),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pump(const Duration(milliseconds: 100));
+
+      final horizontal = find.byWidgetPredicate((widget) =>
+          widget is SingleChildScrollView &&
+          widget.scrollDirection == Axis.horizontal);
+      expect(horizontal, findsOneWidget);
+      final controller =
+          tester.widget<SingleChildScrollView>(horizontal).controller!;
+      expect(controller.hasClients, isTrue);
+      final viewport = controller.position.viewportDimension;
+      expect(viewport, greaterThan(0));
+
+      notifier.seekTo(10000);
+      await tester.pump(const Duration(milliseconds: 100));
+
+      // 10000ms * 0.1px/ms = 1000px content x; scroll so it sits at 30%
+      // of the viewport width.
+      expect(controller.offset, closeTo(1000 - viewport * 0.3, 1.0),
+          reason: 'playback follow must anchor at 30%');
+    });
   });
 }
 
@@ -933,6 +1189,16 @@ class _RecordingEditorNotifier extends _TestEditorNotifier {
 
   final List<(String, int)> moves = [];
   final List<int> seeks = [];
+  final List<(String, int, bool)> trims = [];
+
+  @override
+  Future<void> trimClipTo({
+    required String clipId,
+    required int timeMs,
+    required bool trimStart,
+  }) async {
+    trims.add((clipId, timeMs, trimStart));
+  }
 
   @override
   void seekTo(int timeMs) {

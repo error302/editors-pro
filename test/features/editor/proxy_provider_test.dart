@@ -1,5 +1,7 @@
 import 'package:editors_pro/features/editor/providers/proxy_provider.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+import 'package:shared_preferences_platform_interface/shared_preferences_platform_interface.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -178,4 +180,81 @@ void main() {
       expect(info.resolutionDisplayLabel, '4K→720p');
     });
   });
+
+  // The engine is not initialized in tests, so these cover the persisted
+  // preference path (saved now, applied to the engine on loadSettings).
+  group('ProxyNotifier persistence', () {
+    test('quality and auto-proxy survive a restart round-trip', () async {
+      SharedPreferences.setMockInitialValues({});
+      final prefs = await SharedPreferences.getInstance();
+      final notifier = ProxyNotifier(prefs: prefs);
+      addTearDown(notifier.dispose);
+
+      expect(await notifier.setQuality('720p'), isTrue);
+      expect(await notifier.setAutoProxy(false), isTrue);
+      expect(notifier.state.quality, '720p');
+      expect(notifier.state.autoProxyEnabled, isFalse);
+      expect(prefs.getString('proxy_quality'), '720p');
+      expect(prefs.getBool('proxy_auto_enabled'), isFalse);
+
+      final restarted = ProxyNotifier(prefs: prefs);
+      addTearDown(restarted.dispose);
+      expect(restarted.state.quality, '720p');
+      expect(restarted.state.autoProxyEnabled, isFalse);
+    });
+
+    test('stored lowercase quality normalizes to the engine spelling',
+        () async {
+      SharedPreferences.setMockInitialValues({
+        'proxy_quality': 'off',
+        'proxy_auto_enabled': false,
+      });
+      final notifier =
+          ProxyNotifier(prefs: await SharedPreferences.getInstance());
+      addTearDown(notifier.dispose);
+      expect(notifier.state.quality, 'Off');
+      expect(notifier.state.autoProxyEnabled, isFalse);
+    });
+
+    test('unknown quality is rejected without touching saved state', () async {
+      SharedPreferences.setMockInitialValues({});
+      final prefs = await SharedPreferences.getInstance();
+      final notifier = ProxyNotifier(prefs: prefs);
+      addTearDown(notifier.dispose);
+
+      expect(await notifier.setQuality('1080p'), isFalse);
+      expect(notifier.state.quality, '480p');
+      expect(notifier.state.errorMessage, isNotNull);
+      expect(prefs.containsKey('proxy_quality'), isFalse);
+    });
+
+    test('rejected preference writes keep the previous values', () async {
+      SharedPreferences.setMockInitialValues({});
+      final prefs = await SharedPreferences.getInstance();
+      SharedPreferencesStorePlatform.instance = _RejectingStore.withData({});
+      final notifier = ProxyNotifier(prefs: prefs);
+      addTearDown(notifier.dispose);
+
+      expect(await notifier.setQuality('360p'), isFalse);
+      expect(notifier.state.quality, '480p');
+      expect(await notifier.setAutoProxy(false), isFalse);
+      expect(notifier.state.autoProxyEnabled, isTrue);
+    });
+
+    test('clearing with no engine reports failure, not success', () async {
+      SharedPreferences.setMockInitialValues({});
+      final notifier =
+          ProxyNotifier(prefs: await SharedPreferences.getInstance());
+      addTearDown(notifier.dispose);
+      expect(await notifier.clearProxyCache(), isFalse);
+    });
+  });
+}
+
+class _RejectingStore extends InMemorySharedPreferencesStore {
+  _RejectingStore.withData(super.data) : super.withData();
+
+  @override
+  Future<bool> setValue(String valueType, String key, Object value) async =>
+      false;
 }

@@ -7,6 +7,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
+use crate::decoder::color_scaler::FootageInterpretation;
 use crate::effects::{Effect, Transition};
 use super::keyframe::{ClipKeyframes, InterpolatedValues, Keyframe, KeyframeTrack};
 use super::speed_curve::{EasingType, SpeedCurve};
@@ -32,8 +33,29 @@ pub struct Clip {
     /// Clip volume level (0.0 to 2.0, 1.0 = normal)
     #[serde(default = "default_clip_volume")]
     pub volume: f32,
-    /// Speed curve for variable playback speed (replaces flat speed: f32)
+    /// Pitch-locked speed audio: when true and the clip has a constant
+    /// speed != 1.0, the mix time-stretches this clip's audio (WSOLA,
+    /// see `audio::time_stretch`) so duration changes but pitch/formants
+    /// stay put — the slow-motion dialogue case. Variable speed curves
+    /// fall back to tape-style pitch shift (documented behaviour: a
+    /// ramp cannot be WSOLA'd with one ratio). At speed 1.0 the flag
+    /// has no effect and audio is bit-identical either way.
+    #[serde(default)]
+    pub pitch_lock: bool,
+    /// Speed curve for variable playback speed (replaces flat speed: f32).
+    /// `#[serde(default)]` keeps pre-speed-curve .epp files (flat `speed`
+    /// era) loading at constant 1.0x instead of failing the whole project.
+    #[serde(default)]
     pub speed_curve: SpeedCurve,
+    /// Optional frame-blend slow motion. When true (and the speed curve
+    /// is a constant < 1.0), the renderer alpha-blends the two source
+    /// frames bracketing the exact source position instead of showing
+    /// the nearest frame repeated (judder). This is a plain crossfade
+    /// between neighbouring frames — NOT optical-flow interpolation —
+    /// so fast motion can ghost. `#[serde(default)]` keeps existing
+    /// .epp projects loading with it off, unchanged.
+    #[serde(default)]
+    pub frame_blend_slowmo: bool,
     /// Opacity level (0.0 = transparent, 1.0 = fully opaque)
     pub opacity: f32,
     /// Visual effects applied to this clip (ordered pipeline)
@@ -46,6 +68,15 @@ pub struct Clip {
     pub keyframes: ClipKeyframes,
     /// Custom properties for text content, etc.
     pub properties: HashMap<String, serde_json::Value>,
+    /// Per-clip "interpret footage" overrides (colour matrix/range,
+    /// assumed fps, rotation). All-auto is the default; the field is
+    /// skipped when auto so pre-existing .epp files are unchanged
+    /// and legacy files without it load as Auto.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::decoder::color_scaler::FootageInterpretation::is_auto"
+    )]
+    pub interpret: FootageInterpretation,
 }
 
 fn default_clip_volume() -> f32 {
@@ -64,13 +95,16 @@ impl Clip {
             trim_end_ms: 0,
             muted: false,
             volume: 1.0,
+            pitch_lock: false,
             speed_curve: SpeedCurve::constant(1.0),
+            frame_blend_slowmo: false,
             opacity: 1.0,
             effects: Vec::new(),
             transition_in: None,
             transition_out: None,
             keyframes: ClipKeyframes::new(),
             properties: HashMap::new(),
+            interpret: FootageInterpretation::default(),
         }
     }
 
@@ -86,13 +120,16 @@ impl Clip {
             trim_end_ms: 0,
             muted: false,
             volume: 1.0,
+            pitch_lock: false,
             speed_curve: SpeedCurve::constant(1.0),
+            frame_blend_slowmo: false,
             opacity: 1.0,
             effects: Vec::new(),
             transition_in: None,
             transition_out: None,
             keyframes: ClipKeyframes::new(),
             properties: HashMap::new(),
+            interpret: FootageInterpretation::default(),
         }
     }
 
@@ -428,6 +465,46 @@ pub struct TextProperties {
     pub position_y: f32,
     pub anchor: TextAnchor,
     pub animation: TextAnimation,
+}
+
+#[cfg(test)]
+mod interpret_tests {
+    use super::*;
+    use crate::decoder::color_scaler::{
+        ColorMatrixOverride, ColorRangeOverride, RotationOverride,
+    };
+
+    #[test]
+    fn forced_interpretation_round_trips_through_clip_json() {
+        let mut clip = Clip::new("asset-1", 0, 5000);
+        clip.interpret = FootageInterpretation {
+            color_matrix: ColorMatrixOverride::Bt601,
+            color_range: ColorRangeOverride::Full,
+            rotation: RotationOverride::Deg270,
+            fps: Some(59.94),
+        };
+        let json = serde_json::to_string(&clip).unwrap();
+        let back: Clip = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.interpret, clip.interpret);
+        assert_eq!(back.interpret.color_matrix, ColorMatrixOverride::Bt601);
+    }
+
+    #[test]
+    fn auto_interpretation_omitted_and_legacy_json_loads_auto() {
+        let clip = Clip::new("asset-1", 0, 5000);
+        let mut value = serde_json::to_value(&clip).unwrap();
+        // Auto must not bloat the .epp payload.
+        assert!(value.get("interpret").is_none(), "auto interpret serialized");
+        // A legacy payload (as written before the field existed)
+        // loads with Auto.
+        let legacy = serde_json::to_string(&value).unwrap();
+        let back: Clip = serde_json::from_str(&legacy).unwrap();
+        assert!(back.interpret.is_auto());
+        value.as_object_mut().unwrap().remove("interpret");
+        let back: Clip =
+            serde_json::from_value(value).expect("legacy clip without interpret must load");
+        assert!(back.interpret.is_auto());
+    }
 }
 
 impl TextProperties {

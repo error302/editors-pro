@@ -327,6 +327,8 @@ class _AutoCaptionState extends ConsumerState<AutoCaption> {
             _buildExportButtons(state),
             const SizedBox(height: AppTheme.spacing8),
             _buildAddToTimelineButton(state),
+            const SizedBox(height: AppTheme.spacing12),
+            _buildCaptionStyleRow(state),
           ],
         ],
       ),
@@ -533,6 +535,63 @@ class _AutoCaptionState extends ConsumerState<AutoCaption> {
               ),
             ),
           ),
+        ),
+      ],
+    );
+  }
+
+  /// Caption look applied to cues added to the timeline (same preset
+  /// definitions as the Text panel's style row).
+  Widget _buildCaptionStyleRow(TranscriptionState state) {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text(
+          'CAPTION STYLE',
+          style: context.textTheme.labelMedium?.copyWith(
+            color: AppTheme.textDisabled,
+            letterSpacing: 1,
+          ),
+        ),
+        const SizedBox(height: AppTheme.spacing8),
+        Wrap(
+          spacing: 6,
+          runSpacing: 6,
+          children: captionStylePresets.map((preset) {
+            final isSelected = state.captionStyleId == preset.id;
+            return InkWell(
+              key: ValueKey('caption-style-${preset.id}'),
+              onTap: () => ref
+                  .read(transcriptionProvider.notifier)
+                  .selectCaptionStyle(preset.id),
+              borderRadius: BorderRadius.circular(AppTheme.radiusSmall),
+              child: Container(
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                decoration: BoxDecoration(
+                  color: isSelected
+                      ? AppTheme.secondary.withValues(alpha: 0.15)
+                      : AppTheme.surfaceVariant,
+                  borderRadius: BorderRadius.circular(AppTheme.radiusSmall),
+                  border: Border.all(
+                    color: isSelected
+                        ? AppTheme.secondary
+                        : AppTheme.textDisabled.withValues(alpha: 0.3),
+                    width: 1,
+                  ),
+                ),
+                child: Text(
+                  preset.name,
+                  style: context.textTheme.bodySmall?.copyWith(
+                    color: isSelected
+                        ? AppTheme.secondary
+                        : AppTheme.textSecondary,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ),
+            );
+          }).toList(),
         ),
       ],
     );

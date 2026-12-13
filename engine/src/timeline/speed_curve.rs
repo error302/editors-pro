@@ -9,8 +9,6 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "snake_case")]
 pub enum EasingType {
-    /// Linear interpolation between speeds
-    Linear,
     /// Gradually speeds up
     EaseIn,
     /// Gradually slows down
@@ -19,6 +17,11 @@ pub enum EasingType {
     EaseInOut,
     /// Custom cubic bezier (control points stored in segment)
     CubicBezier,
+    /// Linear interpolation between speeds. Unknown/newer easing strings
+    /// deserialize here instead of failing the load. Must stay the last
+    /// variant for serde's `other` fallback.
+    #[serde(other)]
+    Linear,
 }
 
 impl Default for EasingType {

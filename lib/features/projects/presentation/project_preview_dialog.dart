@@ -307,7 +307,12 @@ class _ProjectCoverState extends ConsumerState<ProjectCover> {
   Widget build(BuildContext context) => FutureBuilder<ProjectPreview>(
         future: _future,
         builder: (context, snapshot) {
-          final path = snapshot.data?.coverPath ?? _instantPath;
+          // The persisted instant cover is only a placeholder while the
+          // preview service re-validates. Once a fresh verdict arrives
+          // (data != null) it wins — including the empty-timeline case,
+          // which must not resurrect a superseded cover.
+          final data = snapshot.data;
+          final path = data?.coverPath ?? (data == null ? _instantPath : null);
           if (path != null) {
             return Image.file(
               File(path),

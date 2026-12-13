@@ -24,17 +24,24 @@ final aiExecutionModeProvider =
 
 class AiExecutionModeNotifier extends StateNotifier<AiExecutionMode> {
   AiExecutionModeNotifier(this._prefs)
-      : super(AiExecutionMode.values
-                .where((mode) => mode.name == _prefs.getString(_key))
-                .firstOrNull ??
-            AiExecutionMode.auto);
+      : super(
+          AiExecutionMode.values
+                  .where((mode) => mode.name == _prefs.getString(_key))
+                  .firstOrNull ??
+              AiExecutionMode.auto,
+        );
 
   static const _key = 'ai_execution_mode';
   final SharedPreferences _prefs;
 
   Future<void> select(AiExecutionMode mode) async {
+    final previous = state;
     state = mode;
-    await _prefs.setString(_key, mode.name);
+    // A rejected write must not leave the UI claiming a mode that will
+    // not survive restart: revert so controlled widgets snap back.
+    if (!await _prefs.setString(_key, mode.name) && mounted) {
+      state = previous;
+    }
   }
 }
 
@@ -102,8 +109,7 @@ class AiConnectionsNotifier extends StateNotifier<AiConnectionsState> {
   Future<void> save(AiConnection connection, {required String apiKey}) async {
     await _store.save(connection, apiKey: apiKey);
     final connections = {...state.connections, connection.provider: connection};
-    final defaultProvider = state.defaultProvider ??
-        connection.provider;
+    final defaultProvider = state.defaultProvider ?? connection.provider;
     await _store.setDefaultProvider(defaultProvider);
     state = AiConnectionsState(
       connections: connections,
@@ -144,8 +150,7 @@ class AiConnectionsNotifier extends StateNotifier<AiConnectionsState> {
       } else {
         assigned.remove(task);
       }
-      connections[entry.key] =
-          entry.value.copyWith(assignedTasks: assigned);
+      connections[entry.key] = entry.value.copyWith(assignedTasks: assigned);
     }
     for (final entry in connections.entries) {
       final key = await _store.readKey(entry.key);

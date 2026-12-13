@@ -14,7 +14,6 @@ use super::{Effect, EffectParameter, EffectType};
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "snake_case")]
 pub enum FilterType {
-    Brightness,
     Contrast,
     Saturation,
     Hue,
@@ -49,6 +48,11 @@ pub enum FilterType {
     Frost,
     Ink,
     Pixelate,
+    /// Unknown/newer filter variants deserialize as `Brightness` (the
+    /// neutral default) rather than failing a load outright. Must stay
+    /// the last variant for serde's `other` fallback.
+    #[serde(other)]
+    Brightness,
 }
 
 impl FilterType {
@@ -1251,6 +1255,33 @@ impl FilterPreset {
                 vec![("contrast", 0.24), ("temperature", -0.28), ("brightness", -0.03), ("vignette", 0.38), ("vignette_radius", 0.55), ("saturation", 0.88)]),
             recipe("solar_pop", "Solar Pop", "Solarized highlights with boosted color and contrast", vec![Solarize, Saturation, Contrast],
                 vec![("solarize_threshold", 0.45), ("saturation", 1.20), ("contrast", 0.12)]),
+            // ── Cinematic look pack: film stocks ──────────────────────────
+            recipe("kodak_gold", "Kodak Gold", "Warm saturated color, halation bloom, fine grain and soft edges", vec![Temperature, Saturation, Contrast, Halation, FilmGrain, Vignette],
+                vec![("temperature", 0.16), ("saturation", 1.14), ("contrast", 0.06), ("halation_intensity", 0.34), ("grain", 0.22), ("vignette", 0.16), ("vignette_radius", 0.62)]),
+            recipe("fuji_400h", "Fuji 400H", "Pastel, slightly green-shifted color with lifted soft contrast", vec![Brightness, Contrast, Saturation, Temperature, Hue, Halation],
+                vec![("brightness", 0.03), ("contrast", -0.14), ("saturation", 0.80), ("temperature", -0.06), ("hue", -8.0), ("halation_intensity", 0.22), ("halation_threshold", 0.70)]),
+            recipe("cinestill_800t", "CinéStill 800T", "Teal-and-orange duotone under strong halation and coarse grain", vec![Duotone, Contrast, Saturation, Halation, FilmGrain, Vignette],
+                vec![("duotone", 0.52), ("duotone_hue", 0.18), ("contrast", 0.08), ("saturation", 1.05), ("halation_intensity", 0.55), ("halation_threshold", 0.60), ("grain", 0.34), ("vignette", 0.20), ("vignette_radius", 0.62)]),
+            recipe("ektar_vivid", "Ektar Vivid", "Punchy print saturation and contrast with crisp micro-detail", vec![Saturation, Contrast, Sharpen, Temperature],
+                vec![("saturation", 1.35), ("contrast", 0.20), ("sharpen", 0.30), ("temperature", -0.05)]),
+            // ── Cinematic look pack: genre ────────────────────────────────
+            recipe("wedding_airy", "Wedding Airy", "Lifted shadows, soft contrast, warm highlights and a gentle bloom", vec![Brightness, Contrast, Saturation, Temperature, Halation],
+                vec![("brightness", 0.05), ("contrast", -0.16), ("saturation", 0.90), ("temperature", 0.14), ("halation_intensity", 0.30), ("halation_threshold", 0.68)]),
+            recipe("travel_moody", "Travel Moody", "Cool shadows and warm highlights washed through a light duotone", vec![Temperature, Contrast, Saturation, Duotone, FilmGrain, Vignette],
+                vec![("temperature", -0.10), ("contrast", 0.14), ("saturation", 0.92), ("duotone", 0.28), ("duotone_hue", 0.22), ("grain", 0.14), ("vignette", 0.24), ("vignette_radius", 0.60)]),
+            recipe("music_video_pop", "Music Video Pop", "Boosted color and contrast, sharpened, with fringed edges", vec![Saturation, Contrast, Sharpen, ChromaticAberration, Brightness],
+                vec![("saturation", 1.30), ("contrast", 0.14), ("sharpen", 0.50), ("aberration", 0.55), ("brightness", 0.015)]),
+            recipe("night_neon", "Night Neon", "Muted night color under a teal duotone, halation and a light glitch", vec![Saturation, Duotone, Contrast, Halation, Glitch],
+                vec![("saturation", 0.85), ("duotone", 0.60), ("duotone_hue", 0.25), ("contrast", 0.10), ("halation_intensity", 0.45), ("halation_threshold", 0.60), ("glitch", 0.18)]),
+            recipe("sports_punch", "Sports Punch", "Hard contrast and saturation with aggressive sharpening", vec![Contrast, Saturation, Sharpen, Temperature],
+                vec![("contrast", 0.26), ("saturation", 1.18), ("sharpen", 0.70), ("temperature", -0.04)]),
+            recipe("soft_skin", "Soft Skin", "Low contrast, warm and near-neutral color with a soft bloom", vec![Contrast, Brightness, Temperature, Saturation, Halation, Blur],
+                vec![("contrast", -0.10), ("brightness", 0.02), ("temperature", 0.18), ("saturation", 0.96), ("halation_intensity", 0.25), ("halation_threshold", 0.72), ("blur", 0.5)]),
+            // ── Cinematic look pack: black & white ────────────────────────
+            recipe("high_contrast_bw", "High Contrast B&W", "Bleach-bypass monochrome with hard contrast and sharpened edges", vec![BleachBypass, Grayscale, Contrast, Sharpen],
+                vec![("bleach", 0.85), ("grayscale", 1.0), ("contrast", 0.30), ("sharpen", 0.40)]),
+            recipe("soft_mono", "Soft Mono", "Gentle monochrome with lifted shadows and a light vignette", vec![Grayscale, Contrast, Brightness, FilmGrain, Vignette],
+                vec![("grayscale", 1.0), ("contrast", -0.12), ("brightness", 0.03), ("grain", 0.12), ("vignette", 0.18), ("vignette_radius", 0.66)]),
         ]
     }
 
@@ -1497,7 +1528,7 @@ mod tests {
     #[test]
     fn every_builtin_preset_override_is_real_in_range_and_applies() {
         let presets = FilterPreset::built_in_presets();
-        assert_eq!(presets.len(), 36);
+        assert_eq!(presets.len(), 48);
         let mut ids = std::collections::HashSet::new();
         for preset in &presets {
             assert!(ids.insert(preset.id.as_str()), "duplicate preset id {}", preset.id);

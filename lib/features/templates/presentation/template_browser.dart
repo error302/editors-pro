@@ -575,7 +575,13 @@ const _templateSlots = <String, List<PlaceholderSlotData>>{
 
 /// Template browser screen — browse and select pre-built templates
 class TemplateBrowserScreen extends ConsumerStatefulWidget {
-  const TemplateBrowserScreen({super.key});
+  const TemplateBrowserScreen({this.onBack, super.key});
+
+  /// Back affordance for the embedded (bottom-nav section) hosting,
+  /// where this screen is not a route and there is nothing to pop.
+  /// When null, the AppBar back button pops the route (or goes home
+  /// when this screen is itself the root).
+  final VoidCallback? onBack;
 
   @override
   ConsumerState<TemplateBrowserScreen> createState() =>
@@ -623,7 +629,17 @@ class _TemplateBrowserScreenState extends ConsumerState<TemplateBrowserScreen> {
         elevation: 0,
         leading: IconButton(
           icon: const Icon(Icons.arrow_back),
-          onPressed: () => context.pop(),
+          onPressed: () {
+            final onBack = widget.onBack;
+            if (onBack != null) {
+              onBack();
+            } else if (context.canPop()) {
+              context.pop();
+            } else {
+              // Root-hosted (deep link): pop() would throw; go home.
+              context.go('/');
+            }
+          },
         ),
       ),
       body: Column(

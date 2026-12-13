@@ -29,6 +29,8 @@ class ColorScopesPanel extends StatefulWidget {
     this.scopes,
     this.autoRefresh = false,
     this.isStale = false,
+    this.onAutoBalance,
+    this.autoBalanceDisabledReason,
   });
 
   /// Called when the user wants to refresh the scopes from the current
@@ -50,6 +52,15 @@ class ColorScopesPanel extends StatefulWidget {
   /// instead of presenting them as current; the parent re-measures
   /// automatically while paused.
   final bool isStale;
+
+  /// One-tap auto-balance of the clip at the playhead, derived by
+  /// the engine from the measured frame. Null hides the button.
+  final Future<void> Function()? onAutoBalance;
+
+  /// Why [onAutoBalance] is currently unavailable (no clip selected,
+  /// no frame measured yet, playback running…). Shown as the
+  /// button's tooltip while it is disabled; null enables the button.
+  final String? autoBalanceDisabledReason;
 
   @override
   State<ColorScopesPanel> createState() => _ColorScopesPanelState();
@@ -242,6 +253,27 @@ class _ColorScopesPanelState extends State<ColorScopesPanel> {
               ),
             ),
             const SizedBox(width: AppTheme.spacing8),
+            if (widget.onAutoBalance != null) ...[
+              Tooltip(
+                message: widget.autoBalanceDisabledReason ??
+                    'Balance the clip at the playhead from its measured median luma',
+                child: IgnorePointer(
+                  ignoring: widget.autoBalanceDisabledReason != null,
+                  child: FilledButton.tonalIcon(
+                    key: const ValueKey('scopes-auto-balance'),
+                    onPressed: widget.autoBalanceDisabledReason == null
+                        ? () => unawaited(widget.onAutoBalance!())
+                        : null,
+                    icon: const Icon(Icons.auto_fix_high, size: 17),
+                    label: const Text('Auto balance'),
+                    style: FilledButton.styleFrom(
+                      visualDensity: VisualDensity.compact,
+                    ),
+                  ),
+                ),
+              ),
+              const SizedBox(width: AppTheme.spacing8),
+            ],
             TweenAnimationBuilder<double>(
               key: ValueKey(_scopesVersion),
               tween: Tween(begin: 1.18, end: 1.0),

@@ -586,12 +586,12 @@ class _InfoCard extends StatelessWidget {
             const SizedBox(height: 8),
             const _InfoRow(
               icon: Icons.merge_outlined,
-              text: 'Conflicts are detected and resolved per project',
+              text: 'Sync conflicts are not handled yet in this build',
             ),
             const SizedBox(height: 8),
             const _InfoRow(
               icon: Icons.offline_bolt_outlined,
-              text: 'Works offline — syncs when connectivity is restored',
+              text: 'Syncing needs a connection; failures are shown above',
             ),
           ],
         ),

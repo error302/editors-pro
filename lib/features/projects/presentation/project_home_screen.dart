@@ -1,11 +1,13 @@
 import 'dart:async';
 import 'dart:ui' show ImageFilter;
 
+import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_animate/flutter_animate.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'package:share_plus/share_plus.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 import '../../../core/services/gallery_picker.dart';
 import '../../../core/constants/app_icons.dart';
@@ -52,6 +54,12 @@ class _ProjectHomeScreenState extends ConsumerState<ProjectHomeScreen> {
   /// Guards so repeated taps cannot stack duplicate routes or sheets.
   bool _settingsOpen = false;
   bool _exportsSheetOpen = false;
+  bool _photoLabOpen = false;
+  bool _openingProject = false;
+  bool _projectActionsOpen = false;
+
+  static const _sortPrefKey = 'home_project_sort';
+  static const _gridPrefKey = 'home_project_grid_view';
 
   /// Overrides the screen-width default after the user toggles the view.
   bool? _gridViewOverride;
@@ -59,9 +67,46 @@ class _ProjectHomeScreenState extends ConsumerState<ProjectHomeScreen> {
   /// Sort order for the project library.
   _ProjectSort _sort = _ProjectSort.recent;
 
+  /// Restore the persisted sort/grid preference (session defaults
+  /// apply when nothing was saved or preferences are unavailable).
+  Future<void> _restoreHomeViewPrefs() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      if (!mounted) return;
+      final sortName = prefs.getString(_sortPrefKey);
+      final grid = prefs.getBool(_gridPrefKey);
+      if (sortName == null && grid == null) return;
+      setState(() {
+        _sort = _ProjectSort.values
+                .where((sort) => sort.name == sortName)
+                .firstOrNull ??
+            _sort;
+        if (grid != null) _gridViewOverride = grid;
+      });
+    } catch (_) {
+      // Preferences unavailable (e.g. headless tests): keep defaults.
+    }
+  }
+
+  Future<void> _persistHomeViewPrefs() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString(_sortPrefKey, _sort.name);
+      final grid = _gridViewOverride;
+      if (grid == null) {
+        await prefs.remove(_gridPrefKey);
+      } else {
+        await prefs.setBool(_gridPrefKey, grid);
+      }
+    } catch (_) {
+      // A failed write only loses persistence across launches.
+    }
+  }
+
   @override
   void initState() {
     super.initState();
+    unawaited(_restoreHomeViewPrefs());
     // Load persisted projects on startup
     WidgetsBinding.instance.addPostFrameCallback((_) {
       unawaited(ref.read(projectProvider.notifier).loadProjects().then((_) {
@@ -100,7 +145,9 @@ class _ProjectHomeScreenState extends ConsumerState<ProjectHomeScreen> {
         },
         child: Scaffold(
           body: _section == 2
-              ? const TemplateBrowserScreen()
+              ? TemplateBrowserScreen(
+                  onBack: () => _selectHomeSection(0),
+                )
               : const AiConnectionsScreen(),
           bottomNavigationBar: _buildBottomNav(context),
         ),
@@ -132,9 +179,25 @@ class _ProjectHomeScreenState extends ConsumerState<ProjectHomeScreen> {
                       alignment: Alignment.centerLeft,
                       child: Padding(
                         padding: const EdgeInsets.only(left: 16),
-                        child: TextButton(
-                          onPressed: () => _showCreateProjectDialog(context),
-                          child: const Text('Blank project'),
+                        child: Wrap(
+                          spacing: 4,
+                          runSpacing: 0,
+                          alignment: WrapAlignment.start,
+                          crossAxisAlignment: WrapCrossAlignment.center,
+                          children: [
+                            TextButton(
+                              onPressed: () =>
+                                  _showCreateProjectDialog(context),
+                              child: const Text('Blank project'),
+                            ),
+                            TextButton.icon(
+                              onPressed: () =>
+                                  unawaited(_importProjectArchive()),
+                              icon:
+                                  const Icon(Icons.archive_outlined, size: 18),
+                              label: const Text('Import project archive'),
+                            ),
+                          ],
                         ),
                       ),
                     ),
@@ -247,7 +310,7 @@ class _ProjectHomeScreenState extends ConsumerState<ProjectHomeScreen> {
               child: _creationAction(
                 label: 'Edit photo',
                 icon: Icons.photo_outlined,
-                onTap: () => context.push('/photo-lab'),
+                onTap: _openPhotoLab,
               ),
             ),
           ],
@@ -469,7 +532,10 @@ class _ProjectHomeScreenState extends ConsumerState<ProjectHomeScreen> {
           PopupMenuButton<_ProjectSort>(
             tooltip: 'Sort projects',
             initialValue: _sort,
-            onSelected: (value) => setState(() => _sort = value),
+            onSelected: (value) {
+              setState(() => _sort = value);
+              unawaited(_persistHomeViewPrefs());
+            },
             itemBuilder: (_) => const [
               PopupMenuItem(
                   value: _ProjectSort.recent, child: Text('Recently edited')),
@@ -481,7 +547,10 @@ class _ProjectHomeScreenState extends ConsumerState<ProjectHomeScreen> {
           ),
           IconButton(
             tooltip: gridView ? 'Show as list' : 'Show as grid',
-            onPressed: () => setState(() => _gridViewOverride = !gridView),
+            onPressed: () {
+              setState(() => _gridViewOverride = !gridView);
+              unawaited(_persistHomeViewPrefs());
+            },
             icon: Icon(
               gridView ? Icons.view_list_rounded : Icons.grid_view_rounded,
               size: 20,
@@ -648,6 +717,18 @@ class _ProjectHomeScreenState extends ConsumerState<ProjectHomeScreen> {
     );
   }
 
+  /// Opens PhotoLab once; repeated Edit-photo taps must not stack
+  /// duplicate PhotoLab routes.
+  Future<void> _openPhotoLab() async {
+    if (_photoLabOpen) return;
+    _photoLabOpen = true;
+    try {
+      await context.push('/photo-lab');
+    } finally {
+      _photoLabOpen = false;
+    }
+  }
+
   /// Opens Settings once. Repeated taps while the route is on top are ignored,
   /// so the back stack cannot fill with duplicate Settings screens.
   Future<void> _openSettings() async {
@@ -666,8 +747,13 @@ class _ProjectHomeScreenState extends ConsumerState<ProjectHomeScreen> {
     if (_exportsSheetOpen) return;
     final interrupted = ref.read(interruptedExportProvider).valueOrNull;
     final projects = ref.read(projectProvider).recentProjects;
+    // A journal entry whose project was deleted cannot be reviewed;
+    // offering it would be a dead choice that silently does nothing.
+    final interruptedProject = interrupted == null
+        ? null
+        : projects.where((p) => p.id == interrupted.projectId).firstOrNull;
     final choices = <StudioAction>[
-      if (interrupted != null)
+      if (interrupted != null && interruptedProject != null)
         const StudioAction(
           value: 'interrupted',
           label: 'Review interrupted export',
@@ -729,20 +815,28 @@ class _ProjectHomeScreenState extends ConsumerState<ProjectHomeScreen> {
 
   Future<void> _openProject(ProjectModel project,
       {bool reviewExport = false}) async {
-    final opened =
-        await ref.read(projectProvider.notifier).openProject(project);
-    if (!mounted) return;
-    if (opened) {
-      context
-          .go(reviewExport ? '/export/${project.id}' : '/editor/${project.id}');
-      return;
-    }
+    // Rapid double-taps must not queue a second open/navigation.
+    if (_openingProject) return;
+    _openingProject = true;
+    try {
+      final opened =
+          await ref.read(projectProvider.notifier).openProject(project);
+      if (!mounted) return;
+      if (opened) {
+        context.go(reviewExport
+            ? '/export/${project.id}'
+            : '/editor/${project.id}');
+        return;
+      }
 
-    final message =
-        ref.read(projectProvider).error ?? 'Could not open project.';
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(content: Text(message)),
-    );
+      final message =
+          ref.read(projectProvider).error ?? 'Could not open project.';
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(message)),
+      );
+    } finally {
+      _openingProject = false;
+    }
   }
 
   Widget _buildEmptyState(BuildContext context) {
@@ -1001,7 +1095,10 @@ class _ProjectHomeScreenState extends ConsumerState<ProjectHomeScreen> {
   /// Project actions (Open, Preview, Duplicate, Share, Delete) through the
   /// shared studio action sheet used by every overflow menu.
   void _showProjectActions(BuildContext context, ProjectModel project) {
-    unawaited(_showProjectActionsAsync(context, project));
+    if (_projectActionsOpen) return;
+    _projectActionsOpen = true;
+    unawaited(_showProjectActionsAsync(context, project).whenComplete(
+        () => _projectActionsOpen = false));
   }
 
   Future<void> _showProjectActionsAsync(
@@ -1034,6 +1131,16 @@ class _ProjectHomeScreenState extends ConsumerState<ProjectHomeScreen> {
           value: 'share',
           label: 'Share project backup',
           icon: Icons.ios_share_rounded,
+        ),
+        StudioAction(
+          value: 'otio',
+          label: 'Export OTIO interchange',
+          icon: Icons.swap_horiz_rounded,
+        ),
+        StudioAction(
+          value: 'archive',
+          label: 'Archive project + media',
+          icon: Icons.archive_outlined,
         ),
         StudioAction(
           value: 'history',
@@ -1094,6 +1201,10 @@ class _ProjectHomeScreenState extends ConsumerState<ProjectHomeScreen> {
       }
     } else if (choice == 'share') {
       unawaited(_shareProjectBackup(context, project));
+    } else if (choice == 'otio') {
+      unawaited(_shareProjectOtio(context, project));
+    } else if (choice == 'archive') {
+      unawaited(_shareProjectArchive(context, project));
     } else if (choice == 'delete') {
       _showDeleteConfirmation(context, project);
     }
@@ -1122,6 +1233,87 @@ class _ProjectHomeScreenState extends ConsumerState<ProjectHomeScreen> {
         SnackBar(content: Text('Could not share project backup: $error')),
       );
     }
+  }
+
+  Future<void> _shareProjectOtio(
+    BuildContext context,
+    ProjectModel project,
+  ) async {
+    try {
+      final path = await ref
+          .read(projectProvider.notifier)
+          .prepareProjectOtioExport(project);
+      if (path == null || path.isEmpty) {
+        throw StateError('Could not write the OTIO interchange file.');
+      }
+
+      await Share.shareXFiles(
+        [XFile(path, name: '${project.name}.otio')],
+        text: 'EDITORS-PRO timeline as OpenTimelineIO for '
+            'Premiere/Resolve. Media is referenced by its original '
+            'paths — relink it in the target tool.',
+        subject: '${project.name} OTIO interchange',
+      );
+    } catch (error) {
+      if (!mounted || !context.mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Could not export OTIO interchange: $error')),
+      );
+    }
+  }
+
+  Future<void> _shareProjectArchive(
+    BuildContext context,
+    ProjectModel project,
+  ) async {
+    try {
+      final prepared = await ref
+          .read(projectProvider.notifier)
+          .prepareProjectArchiveExport(project);
+      if (prepared == null || prepared.path.isEmpty) {
+        throw StateError('Could not write the project archive.');
+      }
+
+      final missingNote = prepared.missingAssets > 0
+          ? ' Note: ${prepared.missingAssets} referenced media '
+              'file(s) were missing and are not in this archive.'
+          : '';
+      await Share.shareXFiles(
+        [XFile(prepared.path, name: '${project.name}.ep-archive.zip')],
+        text: 'EDITORS-PRO project archive with media.$missingNote '
+            'Import this zip in EDITORS-PRO to restore the project.',
+        subject: '${project.name} project archive',
+      );
+    } catch (error) {
+      if (!mounted || !context.mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Could not share project archive: $error')),
+      );
+    }
+  }
+
+  /// Pick a portable project archive zip and register it in the library.
+  Future<void> _importProjectArchive() async {
+    final selection = await FilePicker.platform.pickFiles(
+      type: FileType.custom,
+      allowedExtensions: const ['zip'],
+    );
+    final path = selection == null || selection.files.isEmpty
+        ? null
+        : selection.files.first.path;
+    if (path == null || path.isEmpty) return;
+    if (!mounted) return;
+    final imported =
+        await ref.read(projectProvider.notifier).importProjectArchive(path);
+    if (!mounted) return;
+    final message = imported == null
+        ? (ref.read(projectProvider).error ??
+            'Could not import the project archive.')
+        : '"${imported.project.name}" imported.'
+            '${imported.missingAssets > 0 ? ' ${imported.missingAssets} media file(s) were missing — relink them when you open the project.' : ''}';
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text(message)),
+    );
   }
 }
 

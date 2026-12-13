@@ -1,5 +1,5 @@
 use editors_pro_engine::api::EditorsProEngine;
-use editors_pro_engine::effects::transitions::{Transition, TransitionEasing};
+use editors_pro_engine::effects::transitions::{Transition, TransitionEasing, TransitionType};
 use editors_pro_engine::project::{Project, ProjectSettings};
 use editors_pro_engine::timeline::track::TrackType;
 use image::{Rgba, RgbaImage};
@@ -53,6 +53,18 @@ fn striped_slide_project(width: u32, height: u32)
     });
     let incoming = RgbaImage::from_fn(width, height, |x, _| {
         Rgba(if x < width / 2 { [0, 0, 255, 255] } else { [255, 255, 0, 255] })
+    });
+    two_plate_project(width, height, 1_000, outgoing, incoming)
+}
+
+fn horizontal_stripe_project(width: u32, height: u32)
+    -> (tempfile::TempDir, EditorsProEngine, String, String)
+{
+    let outgoing = RgbaImage::from_fn(width, height, |_, y| {
+        Rgba(if y < height / 2 { [255, 0, 0, 255] } else { [0, 255, 0, 255] })
+    });
+    let incoming = RgbaImage::from_fn(width, height, |_, y| {
+        Rgba(if y < height / 2 { [0, 0, 255, 255] } else { [255, 255, 0, 255] })
     });
     two_plate_project(width, height, 1_000, outgoing, incoming)
 }
@@ -115,6 +127,10 @@ fn source_replacement_rejects_short_or_locked_media_edits() {
         file_size_bytes: 0,
         codec: None,
         bitrate: None,
+        detected_fps: None,
+        detected_color_matrix: String::new(),
+        detected_color_range: String::new(),
+        detected_rotation_degrees: 0,
     }).unwrap();
     let original = engine.get_frame(250).unwrap().data.clone();
     let error = engine.replace_clip_source(&left, "short-video").unwrap_err();
@@ -402,6 +418,11 @@ fn spatial_mask_wipes_reveal_expected_regions_and_survive_reopen() {
         engine.add_transition(&left, name, 500, "out").unwrap();
         engine.save_project(path.to_str().unwrap()).unwrap();
         engine.load_project(path.to_str().unwrap()).unwrap();
+        // Transition-window endpoints are pure outgoing / incoming.
+        assert_eq!(&engine.get_frame(750).unwrap().data[..4], &[255, 0, 0, 255],
+            "{name} start must be pure outgoing");
+        assert_eq!(&engine.get_frame(1_250).unwrap().data[..4], &[0, 0, 255, 255],
+            "{name} end must be pure incoming");
         let frame = engine.get_frame(1_000).unwrap();
         let pixel = |(x, y): (usize, usize)| {
             let offset = (y * 16 + x) * 4;
@@ -411,12 +432,242 @@ fn spatial_mask_wipes_reveal_expected_regions_and_survive_reopen() {
         assert_eq!(pixel(covered), &[255, 0, 0, 255], "{name} covered");
         assert_eq!(engine.get_timeline_duration(), 2_000);
     }
-    let catalog: Vec<String> = engine.get_transition_catalog().into_iter()
-        .map(|info| info.name).collect();
-    for name in ["Circle Wipe", "Diagonal Wipe", "Clock Wipe"] {
-        assert!(catalog.iter().any(|entry| entry == name),
-            "transition catalog must list {name}: {catalog:?}");
+    let catalog = engine.get_transition_catalog();
+    // Every type except Cut is catalogued, each with a usable icon id.
+    assert_eq!(catalog.len(), 32, "catalog: {:?}", catalog.iter().map(|c| &c.name).collect::<Vec<_>>());
+    let icons: Vec<&str> = catalog.iter().map(|info| info.icon.as_str()).collect();
+    let mut deduped = icons.clone();
+    deduped.sort_unstable();
+    deduped.dedup();
+    assert_eq!(deduped.len(), icons.len(), "catalog icons must be unique: {icons:?}");
+    for name in [
+        "Spin Reverse", "Split Close", "Split Open", "Mosaic", "Dip White",
+        "Dip Black", "Cover Down", "Cover Up", "Cover Right", "Cover Left",
+        "Slide Down", "Slide Up", "Barn Doors", "Letterbox", "Diamond",
+        "Blinds", "Checkerboard", "Cross Iris",
+        "Circle Wipe", "Diagonal Wipe", "Clock Wipe",
+    ] {
+        assert!(catalog.iter().any(|entry| entry.name == name && !entry.icon.is_empty()),
+            "transition catalog must list {name} with an icon: {catalog:?}");
     }
+}
+
+#[test]
+fn codex_transition_serde_and_lossy_names_roundtrip() {
+    for (kind, snake) in [
+        (TransitionType::SpinReverse, "spin_reverse"),
+        (TransitionType::SplitClose, "split_close"),
+        (TransitionType::SplitOpen, "split_open"),
+        (TransitionType::Mosaic, "mosaic"),
+        (TransitionType::DipWhite, "dip_white"),
+        (TransitionType::DipBlack, "dip_black"),
+        (TransitionType::CoverDown, "cover_down"),
+        (TransitionType::CoverUp, "cover_up"),
+        (TransitionType::CoverRight, "cover_right"),
+        (TransitionType::CoverLeft, "cover_left"),
+        (TransitionType::SlideDown, "slide_down"),
+        (TransitionType::SlideUp, "slide_up"),
+        (TransitionType::BarnDoors, "barn_doors"),
+        (TransitionType::Letterbox, "letterbox"),
+        (TransitionType::Diamond, "diamond"),
+        (TransitionType::Blinds, "blinds"),
+        (TransitionType::Checkerboard, "checkerboard"),
+        (TransitionType::CrossIris, "cross_iris"),
+    ] {
+        // The persisted (.epp) spelling is the snake_case icon id.
+        assert_eq!(serde_json::to_string(&kind).unwrap(), format!("\"{snake}\""));
+        let decoded: TransitionType =
+            serde_json::from_str(&format!("\"{snake}\"")).unwrap();
+        assert_eq!(decoded, kind, "{snake} serde round-trip");
+        assert_eq!(kind.icon(), snake);
+        assert_eq!(TransitionType::from_str_lossy(kind.display_name()), Some(kind));
+        assert!(kind.default_duration_ms() > 0, "{snake} default duration");
+        assert!(kind.is_rendered_on_timeline(), "{snake} must render on the timeline");
+    }
+}
+
+#[test]
+fn frame_transform_transitions_reveal_expected_regions_and_survive_reopen() {
+    let (directory, mut engine, left, right) = two_clip_project(16, 16, 1_000);
+    let path = directory.path().join("frame_transforms.epp");
+    for (name, revealed, covered) in [
+        ("Cover Down", (8, 2), (8, 13)),
+        ("Cover Up", (8, 13), (8, 2)),
+        ("Cover Left", (13, 8), (2, 8)),
+        ("Cover Right", (2, 8), (13, 8)),
+        ("Slide Down", (8, 2), (8, 13)),
+        ("Slide Up", (8, 13), (8, 2)),
+        ("Split Open", (8, 8), (0, 8)),
+        ("Split Close", (0, 8), (8, 8)),
+    ] {
+        engine.add_transition(&left, name, 500, "out").unwrap();
+        engine.save_project(path.to_str().unwrap()).unwrap();
+        engine.load_project(path.to_str().unwrap()).unwrap();
+        assert_eq!(
+            engine.get_clip_transition(&right, "in").unwrap().transition_type,
+            name.replace(' ', ""),
+            "{name} must survive .epp reopen as the same variant"
+        );
+        assert_eq!(&engine.get_frame(750).unwrap().data[..4], &[255, 0, 0, 255],
+            "{name} start must be pure outgoing");
+        assert_eq!(&engine.get_frame(1_250).unwrap().data[..4], &[0, 0, 255, 255],
+            "{name} end must be pure incoming");
+        let frame = engine.get_frame(1_000).unwrap();
+        let pixel = |(x, y): (usize, usize)| {
+            let offset = (y * 16 + x) * 4;
+            &frame.data[offset..offset + 4]
+        };
+        assert_eq!(pixel(revealed), &[0, 0, 255, 255], "{name} revealed at midpoint");
+        assert_eq!(pixel(covered), &[255, 0, 0, 255], "{name} covered at midpoint");
+        assert_eq!(engine.get_timeline_duration(), 2_000);
+    }
+}
+
+#[test]
+fn dip_transitions_darkens_to_fill_at_midpoint_and_survive_reopen() {
+    let (directory, mut engine, left, right) = two_clip_project(16, 16, 1_000);
+    let path = directory.path().join("dips.epp");
+    for (name, fill, quarter, three_quarter) in [
+        ("Dip Black", [0, 0, 0, 255], [175, 0, 0, 255], [0, 0, 175, 255]),
+        ("Dip White", [255, 255, 255, 255], [255, 80, 80, 255], [80, 80, 255, 255]),
+    ] {
+        engine.add_transition(&left, name, 500, "out").unwrap();
+        engine.save_project(path.to_str().unwrap()).unwrap();
+        engine.load_project(path.to_str().unwrap()).unwrap();
+        assert_eq!(
+            engine.get_clip_transition(&right, "in").unwrap().transition_type,
+            name.replace(' ', ""),
+            "{name} must survive .epp reopen"
+        );
+        assert_eq!(&engine.get_frame(750).unwrap().data[..4], &[255, 0, 0, 255],
+            "{name} start must be pure outgoing");
+        assert_eq!(&engine.get_frame(1_250).unwrap().data[..4], &[0, 0, 255, 255],
+            "{name} end must be pure incoming");
+        assert_eq!(&engine.get_frame(875).unwrap().data[..4], &quarter,
+            "{name} quarter point still mostly outgoing, dipped toward fill");
+        assert_eq!(&engine.get_frame(1_125).unwrap().data[..4], &three_quarter,
+            "{name} three-quarter point mostly incoming, dipped toward fill");
+        let mid = engine.get_frame(1_000).unwrap();
+        assert!(
+            mid.data.chunks_exact(4).all(|pixel| pixel == fill),
+            "{name} midpoint must be the full dip fill, first pixel {:?}",
+            &mid.data[..4]
+        );
+    }
+}
+
+#[test]
+fn vertical_slides_move_outgoing_and_covers_keep_it_static() {
+    let (_directory, mut engine, left, _) = horizontal_stripe_project(16, 16);
+    let red = [255, 0, 0, 255];
+    let green = [0, 255, 0, 255];
+    let blue = [0, 0, 255, 255];
+    let yellow = [255, 255, 0, 255];
+    // Samples at (8,0), (8,7), (8,8), (8,15) at the transition midpoint.
+    // Horizontal stripes: outgoing top red / bottom green, incoming top
+    // blue / bottom yellow. Slides shift the outgoing frame (so its far
+    // half appears on the near side); covers leave it static.
+    for (name, expected) in [
+        ("Slide Down", vec![yellow, yellow, red, red]),
+        ("Slide Up", vec![green, green, blue, blue]),
+        ("Cover Down", vec![yellow, yellow, green, green]),
+        ("Cover Up", vec![red, red, blue, blue]),
+    ] {
+        engine.add_transition(&left, name, 500, "out").unwrap();
+        assert_eq!(&engine.get_frame(750).unwrap().data[..4], &red, "{name} start");
+        assert_eq!(&engine.get_frame(1_250).unwrap().data[..4], &blue, "{name} end");
+        let frame = engine.get_frame(1_000).unwrap();
+        for (y, want) in [0usize, 7, 8, 15].into_iter().zip(expected) {
+            let offset = (y * 16 + 8) * 4;
+            assert_eq!(&frame.data[offset..offset + 4], &want,
+                "{name} midpoint pixel (8,{y})");
+        }
+    }
+}
+
+#[test]
+fn horizontal_covers_and_splits_move_expected_halves() {
+    let (_directory, mut engine, left, _) = striped_slide_project(16, 16);
+    let red = [255, 0, 0, 255];
+    let green = [0, 255, 0, 255];
+    let blue = [0, 0, 255, 255];
+    let yellow = [255, 255, 0, 255];
+    // Vertical stripes: outgoing left red / right green, incoming left
+    // blue / right yellow. Samples at y=8.
+    for (name, samples) in [
+        ("Cover Left", vec![((4, 8), red), ((12, 8), blue)]),
+        ("Cover Right", vec![((4, 8), yellow), ((12, 8), green)]),
+        ("Split Open", vec![((0, 8), red), ((4, 8), blue), ((8, 8), yellow), ((12, 8), green)]),
+        ("Split Close", vec![((0, 8), blue), ((4, 8), red), ((8, 8), green), ((12, 8), yellow)]),
+    ] {
+        engine.add_transition(&left, name, 500, "out").unwrap();
+        let endpoints = |engine: &mut EditorsProEngine, time| {
+            let frame = engine.get_frame(time).unwrap();
+            [4, 12].map(|x| {
+                let offset = (8 * 16 + x) * 4;
+                <[u8; 4]>::try_from(&frame.data[offset..offset + 4]).unwrap()
+            })
+        };
+        assert_eq!(endpoints(&mut engine, 750), [red, green], "{name} start pure outgoing");
+        assert_eq!(endpoints(&mut engine, 1_250), [blue, yellow], "{name} end pure incoming");
+        let frame = engine.get_frame(1_000).unwrap();
+        for ((x, y), want) in samples {
+            let offset = (y * 16 + x) * 4;
+            assert_eq!(&frame.data[offset..offset + 4], &want,
+                "{name} midpoint pixel ({x},{y})");
+        }
+    }
+}
+
+#[test]
+fn spin_reverse_rotates_opposite_to_spin_and_endpoints_are_pure() {
+    let (_directory, mut engine, left, _) = striped_slide_project(16, 16);
+    let sample = |engine: &mut EditorsProEngine, time: u64, x: usize, y: usize| {
+        let frame = engine.get_frame(time).unwrap();
+        let offset = (y * 16 + x) * 4;
+        <[u8; 4]>::try_from(&frame.data[offset..offset + 4]).unwrap()
+    };
+    let red = [255, 0, 0, 255];
+    let green = [0, 255, 0, 255];
+    let blue = [0, 0, 255, 255];
+    let yellow = [255, 255, 0, 255];
+    engine.add_transition(&left, "Spin Reverse", 500, "out").unwrap();
+    assert_eq!(sample(&mut engine, 750, 4, 8), red);
+    assert_eq!(sample(&mut engine, 750, 12, 8), green);
+    assert_eq!(sample(&mut engine, 1_250, 4, 8), blue);
+    assert_eq!(sample(&mut engine, 1_250, 12, 8), yellow);
+    // A -0.45 rad pulse rotation samples the right-hand stripes at
+    // (7,0) (olive mix), where a plain dissolve — or a forward spin —
+    // would still show the left-hand red/blue mix. The mirror pixel
+    // (8,15) samples the left-hand stripes (purple mix).
+    assert_eq!(sample(&mut engine, 1_000, 7, 0), [128, 255, 0, 255],
+        "spin-reverse midpoint (7,0) must come from the rotated right stripes");
+    assert_eq!(sample(&mut engine, 1_000, 8, 15), [128, 0, 128, 255],
+        "spin-reverse midpoint (8,15) must come from the rotated left stripes");
+}
+
+#[test]
+fn mosaic_pixelates_at_midpoint_instead_of_dissolving() {
+    let outgoing = RgbaImage::from_fn(48, 48, |x, _| Rgba([(x * 5) as u8, 10, 20, 255]));
+    let incoming = RgbaImage::from_fn(48, 48, |x, _| Rgba([30, (x * 5) as u8, 40, 255]));
+    let (_directory, mut engine, left, _) =
+        two_plate_project(48, 48, 1_000, outgoing, incoming);
+    engine.add_transition(&left, "Mosaic", 500, "out").unwrap();
+    let pixel = |engine: &mut EditorsProEngine, time: u64, x: usize, y: usize| {
+        let frame = engine.get_frame(time).unwrap();
+        let offset = (y * 48 + x) * 4;
+        <[u8; 4]>::try_from(&frame.data[offset..offset + 4]).unwrap()
+    };
+    assert_eq!(pixel(&mut engine, 750, 3, 0), [15, 10, 20, 255], "start pure outgoing");
+    assert_eq!(pixel(&mut engine, 1_250, 3, 0), [30, 15, 40, 255], "end pure incoming");
+    // Block size 3 at midpoint: x=0..2 all sample the block centre x=1,
+    // blending a(1)=[5,10,20] with b(1)=[30,5,40]; x=3 samples centre 4.
+    let block_a = pixel(&mut engine, 1_000, 0, 0);
+    assert_eq!(block_a, [18, 8, 30, 255], "mosaic midpoint block 0");
+    assert_eq!(pixel(&mut engine, 1_000, 1, 0), block_a);
+    assert_eq!(pixel(&mut engine, 1_000, 2, 0), block_a);
+    assert_eq!(pixel(&mut engine, 1_000, 3, 0), [25, 15, 30, 255],
+        "mosaic midpoint block 1 must differ from block 0 (not a per-pixel dissolve)");
 }
 
 #[cfg(feature = "ffmpeg")]
@@ -580,4 +831,55 @@ fn timeline_scopes_measure_the_composited_frame_at_the_requested_time() {
         assert_eq!(data.rgb_parade.red[0][bin], 16);
         assert_eq!(data.vectorscope.grid.iter().sum::<u32>(), 256);
     }
+}
+
+#[test]
+fn compare_clip_effects_orders_bypass_first_and_reports_no_effect_and_missing_clip() {
+    use editors_pro_engine::api::bridge_api::{BridgeProjectSettings, EditorsProEngineApi};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("warm.png");
+    RgbaImage::from_pixel(32, 32, Rgba([190, 80, 20, 255])).save(&path).unwrap();
+    let api = EditorsProEngineApi::new();
+    api.initialize().unwrap();
+    api.create_project("Compare".into(), Some(BridgeProjectSettings {
+        width: 32, height: 32, fps: 30.0,
+    })).unwrap();
+    let track = api.add_track("Video".into(), None).unwrap();
+    let asset = api.import_media(path.to_str().unwrap().into()).unwrap();
+    let clip = api.add_clip(track.id, asset.id, 0, 1000).unwrap();
+
+    // No effects yet: both frames are the same render.
+    let [plain_before, plain_after] = api.compare_clip_effects(&clip.id, 500).unwrap();
+    assert_eq!(plain_before, plain_after, "no-effect compare must be identical");
+
+    // Missing clip: an error, and the project render is untouched.
+    let before_missing = api.get_frame_preview(500, 1600).unwrap();
+    assert!(api.compare_clip_effects("missing-clip", 500).is_err());
+    assert_eq!(api.get_frame_preview(500, 1600).unwrap(), before_missing);
+
+    // Noir grayscales: frame[0] keeps the original colour, frame[1] is
+    // grey, and each equals the corresponding single render. The
+    // out-of-range time (2000) clamps into the clip.
+    api.set_filter_look(clip.id.clone(), "noir".into(), 1.0, true).unwrap();
+    let graded = api.get_frame_preview(999, 1600).unwrap();
+    let [before, after] = api.compare_clip_effects(&clip.id, 2000).unwrap();
+    assert_eq!(before, plain_before, "frame[0] must match the no-effect render");
+    assert_eq!(after, graded, "frame[1] must match the effected render");
+    let centre = |bytes: &[u8]| {
+        let decoded = image::load_from_memory(bytes).unwrap().to_rgba8();
+        let pixel = decoded.get_pixel(16, 16);
+        let spread = pixel.0[..3].iter().max().unwrap() - pixel.0[..3].iter().min().unwrap();
+        (pixel.0, spread)
+    };
+    let (before_pixel, before_spread) = centre(&before);
+    let (after_pixel, after_spread) = centre(&after);
+    assert!(before_spread > 80, "before frame keeps colour: {before_pixel:?}");
+    assert!(after_spread <= 12, "after frame is greyed by noir: {after_pixel:?}");
+    assert!(before_pixel[0] > before_pixel[2], "before is warm: {before_pixel:?}");
+
+    // Undo removes the look; compare collapses back to identical frames.
+    api.undo().unwrap();
+    let [after_undo_before, after_undo_after] =
+        api.compare_clip_effects(&clip.id, 500).unwrap();
+    assert_eq!(after_undo_before, after_undo_after);
 }

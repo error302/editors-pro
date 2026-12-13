@@ -397,6 +397,10 @@ class ProjectNotifier extends StateNotifier<ProjectState> {
     int fileSizeBytes = 0,
     String? codec,
     int? bitrate,
+    double? detectedFps,
+    String detectedColorMatrix = '',
+    String detectedColorRange = '',
+    int detectedRotationDegrees = 0,
   }) async {
     if (state.currentProject == null) return;
 
@@ -411,6 +415,10 @@ class ProjectNotifier extends StateNotifier<ProjectState> {
       fileSizeBytes: fileSizeBytes,
       codec: codec,
       bitrate: bitrate,
+      detectedFps: detectedFps,
+      detectedColorMatrix: detectedColorMatrix,
+      detectedColorRange: detectedColorRange,
+      detectedRotationDegrees: detectedRotationDegrees,
     );
 
     await _repo.restoreMediaAssetInEngine(asset);
@@ -592,6 +600,10 @@ class ProjectNotifier extends StateNotifier<ProjectState> {
   Future<bool> _saveCurrentProject() async {
     try {
       await _ref.read(editorProvider.notifier).flushPendingCanvasEdits();
+      // Master/loudness pushes are queued in call order; the durable
+      // .epp must not be serialized ahead of a fader change the user
+      // already made (it would silently revert on next reopen).
+      await _ref.read(editorProvider.notifier).flushPendingMixerEdits();
       final project = state.currentProject;
       if (project == null) return false;
       // The durable timeline must succeed before publishing metadata.
@@ -633,6 +645,94 @@ class ProjectNotifier extends StateNotifier<ProjectState> {
         if (path == null || !await File(path).exists()) return null;
         return path;
       });
+
+  static String _interchangeFileName(ProjectModel project, String extension) {
+    final safe =
+        project.name.replaceAll(RegExp(r'[^A-Za-z0-9_-]'), '_');
+    final base = safe.isEmpty ? 'project' : safe;
+    return '$base$extension';
+  }
+
+  Future<Directory> _interchangeDirectory() async {
+    final temp = await getTemporaryDirectory();
+    final dir = Directory(p.join(temp.path, 'interchange'));
+    await dir.create(recursive: true);
+    return dir;
+  }
+
+  /// Ensure [project]'s saved .epp exists and return its path, saving
+  /// first when it is the open project. Null when no saved timeline
+  /// is available (same contract as [prepareProjectExport]).
+  Future<String?> _savedEppPath(ProjectModel project) async {
+    if (state.currentProject?.id == project.id &&
+        !await _saveCurrentProject()) {
+      return null;
+    }
+    final saved = await _repo.getProject(project.id);
+    final path = saved?.eppFilePath;
+    if (path == null || !await File(path).exists()) return null;
+    return path;
+  }
+
+  /// Write an OpenTimelineIO interchange file for [project] and return
+  /// its path. The active engine project is not changed.
+  Future<String?> prepareProjectOtioExport(ProjectModel project) =>
+      _serialize(() async {
+        final eppPath = await _savedEppPath(project);
+        if (eppPath == null) return null;
+        final dir = await _interchangeDirectory();
+        final output = p.join(
+          dir.path,
+          _interchangeFileName(project, '.otio'),
+        );
+        return _repo.exportOtioFromEpp(eppPath, output);
+      });
+
+  /// Write a portable project archive (project + media zip) for
+  /// [project]. Returns the archive path and how many referenced
+  /// media files were missing at export time.
+  Future<({String path, int missingAssets})?> prepareProjectArchiveExport(
+    ProjectModel project,
+  ) =>
+      _serialize(() async {
+        final eppPath = await _savedEppPath(project);
+        if (eppPath == null) return null;
+        final dir = await _interchangeDirectory();
+        final output = p.join(
+          dir.path,
+          _interchangeFileName(project, '.ep-archive.zip'),
+        );
+        return _repo.exportArchiveFromEpp(eppPath, output);
+      });
+
+  /// Import a portable project archive into the library. The imported
+  /// project is registered but not activated in the editor engine, so
+  /// whatever is currently open stays open.
+  Future<({ProjectModel project, int missingAssets, int restoredAssets})?>
+      importProjectArchive(String archivePath) =>
+          _serialize(() async {
+            try {
+              final imported = await _repo.importProjectArchive(archivePath);
+              state = state.copyWith(
+                recentProjects: [
+                  imported.project,
+                  ...state.recentProjects
+                      .where((item) => item.id != imported.project.id),
+                ],
+                clearError: true,
+              );
+              return imported;
+            } catch (error) {
+              developer.log(
+                'importProjectArchive failed: $error',
+                name: 'ProjectNotifier',
+              );
+              state = state.copyWith(
+                error: 'Could not import project archive: $error',
+              );
+              return null;
+            }
+          });
 
   /// Phase E.15: create a version-history snapshot of the current project.
   ///
@@ -679,8 +779,23 @@ class ProjectNotifier extends StateNotifier<ProjectState> {
         final bytes = await ProjectSnapshots.read(projectId, snapshotId);
         if (bytes == null || !await _saveCurrentProject()) return false;
         final backup = await _repo.readProjectEppBytes(projectId);
-        if (backup == null) return false;
-        await ProjectSnapshots.create(projectId, backup);
+        if (backup == null) {
+          state = state.copyWith(
+            error: 'Could not back up the current project before restoring.',
+          );
+          return false;
+        }
+        try {
+          await ProjectSnapshots.create(projectId, backup);
+        } catch (error) {
+          // Without a verified backup of the pre-restore state, restoring
+          // could strand the user with no way back — refuse honestly
+          // instead of letting the exception escape the serialized op.
+          state = state.copyWith(
+            error: 'Could not back up the current project: $error',
+          );
+          return false;
+        }
         final temp = await getTemporaryDirectory();
         final directory = await temp.createTemp('editors-restore-');
         try {
@@ -754,6 +869,8 @@ class ProjectNotifier extends StateNotifier<ProjectState> {
                 trimStartMs: clipInfo.trimStartMs,
                 trimEndMs: clipInfo.trimEndMs,
                 speed: clipInfo.speed,
+                frameBlendSlowmo: clipInfo.frameBlendSlowmo,
+                pitchLock: clipInfo.pitchLock,
                 opacity: clipInfo.opacity,
                 volume: clipInfo.volume,
                 muted: clipInfo.muted,
@@ -783,6 +900,10 @@ class ProjectNotifier extends StateNotifier<ProjectState> {
                 transitionIn: _projectTransition(clipInfo.transitionIn),
                 transitionOut: _projectTransition(clipInfo.transitionOut),
                 locked: existing?.locked ?? false,
+                interpretMatrix: clipInfo.interpret.colorMatrix,
+                interpretRange: clipInfo.interpret.colorRange,
+                interpretRotation: clipInfo.interpret.rotation,
+                interpretFps: clipInfo.interpret.fps,
               );
             }).toList(),
           );

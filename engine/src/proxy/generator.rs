@@ -34,6 +34,30 @@ pub fn generate_proxy(
     quality: ProxyQuality,
     cache_dir: &str,
 ) -> Result<ProxyMetadata, String> {
+    generate_proxy_with_interpretation(
+        source_path,
+        asset_id,
+        quality,
+        cache_dir,
+        &crate::decoder::color_scaler::FootageInterpretation::default(),
+    )
+}
+
+/// Generate a proxy honouring a clip's interpretation overrides:
+/// the proxy is tagged with the *resolved* (override ?? stream)
+/// matrix/range, so previewing the proxy through the same override
+/// reproduces the export interpretation. Proxies are per-asset;
+/// when several clips share an asset with different overrides the
+/// preview decode still applies each clip's override over the
+/// proxy's tags, which is why this stays consistent.
+#[cfg(feature = "ffmpeg")]
+pub fn generate_proxy_with_interpretation(
+    source_path: &str,
+    asset_id: &str,
+    quality: ProxyQuality,
+    cache_dir: &str,
+    interpretation: &crate::decoder::color_scaler::FootageInterpretation,
+) -> Result<ProxyMetadata, String> {
     if quality == ProxyQuality::Off {
         return Err("Proxy generation is disabled (quality is Off)".to_string());
     }
@@ -71,6 +95,7 @@ pub fn generate_proxy(
         proxy_width,
         proxy_height,
         bitrate,
+        interpretation,
     );
     if let Err(error) = transcode_result {
         let _ = std::fs::remove_file(&partial_path);
@@ -238,6 +263,7 @@ fn transcode_with_ffmpeg(
     width: u32,
     height: u32,
     bitrate_kbps: u64,
+    interpretation: &crate::decoder::color_scaler::FootageInterpretation,
 ) -> Result<(), String> {
     use ffmpeg_next as ffmpeg;
 
@@ -254,13 +280,15 @@ fn transcode_with_ffmpeg(
             .ok_or("No video stream found")?;
         let frame_rate = input_video_stream.avg_frame_rate();
         let video_stream_index = input_video_stream.index();
-        let codec_context =
-            ffmpeg::codec::context::Context::from_parameters(input_video_stream.parameters())
-                .map_err(|e| format!("Failed to read input video parameters: {}", e))?;
-        let decoder = codec_context
+        let codec_context = crate::decoder::software_decoder_context_from_parameters(
+            input_video_stream.parameters(),
+        )
+        .map_err(|e| format!("Failed to read input video parameters: {}", e))?;
+        let mut decoder = codec_context
             .decoder()
             .video()
             .map_err(|e| format!("Failed to create decoder: {}", e))?;
+        crate::decoder::force_software_formats(&mut decoder);
         (video_stream_index, frame_rate, decoder)
     };
 
@@ -294,15 +322,35 @@ fn transcode_with_ffmpeg(
     encoder_ctx.set_width(width);
     encoder_ctx.set_height(height);
     encoder_ctx.set_bit_rate((bitrate_kbps * 1000) as usize);
-    let frame_rate = if frame_rate.numerator() > 0 && frame_rate.denominator() > 0 {
-        frame_rate
-    } else {
-        ffmpeg::Rational::new(30, 1)
+    // An assumed-fps interpretation conforms the proxy cadence too.
+    let frame_rate = match interpretation.fps {
+        Some(fps) if fps.is_finite() && fps > 0.0 => {
+            ffmpeg::Rational::new((fps * 1000.0).round() as i32, 1000)
+        }
+        _ if frame_rate.numerator() > 0 && frame_rate.denominator() > 0 => frame_rate,
+        _ => ffmpeg::Rational::new(30, 1),
     };
     let encoder_time_base = ffmpeg::Rational::new(frame_rate.denominator(), frame_rate.numerator());
     encoder_ctx.set_frame_rate(Some(frame_rate));
     encoder_ctx.set_time_base(encoder_time_base);
     encoder_ctx.set_format(ffmpeg_next::format::Pixel::YUV420P);
+    // Preserve the source colour description in the proxy bitstream:
+    // the preview decoder resolves matrix/range from these tags, so
+    // an untagged proxy would be decoded with guessed (possibly
+    // wrong) coefficients and preview would drift from export.
+    let (proxy_coeffs, proxy_full_range) =
+        crate::decoder::color_scaler::resolve_for_frame_with_override(
+            decoder.color_space(),
+            decoder.color_range(),
+            decoder.format(),
+            decoder.height(),
+            interpretation,
+        );
+    crate::decoder::color_scaler::tag_encoder_with(
+        &mut encoder_ctx,
+        proxy_coeffs,
+        proxy_full_range,
+    );
 
     // Open the encoder. MediaCodec accepts no preset/crf options (mirrors the
     // export encoder); libx264 gets ultrafast for proxy throughput.
@@ -328,7 +376,12 @@ fn transcode_with_ffmpeg(
         .map_err(|e| format!("Failed to write header: {}", e))?;
 
     // Create decoder for input
-    // Create scaler to resize frames
+    // Create scaler to resize frames. Offline generation can afford
+    // the anti-aliased AREA downscale (point-bilinear moirés on fine
+    // detail baked into every proxy at 1-px scales), and the colour
+    // details are pinned to the source matrix/range so scaling in
+    // YUV space cannot silently change the encoding (see
+    // decoder::color_scaler).
     let mut scaler = ffmpeg::software::scaling::context::Context::get(
         decoder.format(),
         decoder.width(),
@@ -336,9 +389,16 @@ fn transcode_with_ffmpeg(
         ffmpeg_next::format::Pixel::YUV420P,
         width,
         height,
-        ffmpeg::software::scaling::Flags::BILINEAR,
+        ffmpeg::software::scaling::Flags::AREA,
     )
     .map_err(|e| format!("Failed to create scaler: {}", e))?;
+    crate::decoder::color_scaler::configure_scaler(
+        &mut scaler,
+        proxy_coeffs,
+        proxy_full_range,
+        proxy_coeffs,
+        proxy_full_range,
+    );
 
     // Process frames
     let mut frame_index: i64 = 0;
@@ -353,6 +413,11 @@ fn transcode_with_ffmpeg(
             scaler
                 .run(&decoded, &mut scaled)
                 .map_err(|e| format!("Scaling failed: {}", e))?;
+            crate::decoder::color_scaler::tag_frame_with(
+                &mut scaled,
+                proxy_coeffs,
+                proxy_full_range,
+            );
             scaled.set_pts(Some(frame_index));
             frame_index += 1;
             encoder
@@ -362,7 +427,12 @@ fn transcode_with_ffmpeg(
             let mut encoded = ffmpeg::Packet::empty();
             while encoder.receive_packet(&mut encoded).is_ok() {
                 encoded.set_stream(0);
-                encoded.rescale_ts(decoder.time_base(), output.stream(0).unwrap().time_base());
+                // Packet timestamps are in the *encoder's* time_base
+                // (frame_index pts set below). Rescaling from the
+                // input decoder's time_base collapsed every pts to 0
+                // for inputs whose stream tb isn't 1/30 (45 samples
+                // with stts delta=0 — undecodable proxies).
+                encoded.rescale_ts(encoder.time_base(), output.stream(0).unwrap().time_base());
                 encoded
                     .write_interleaved(output)
                     .map_err(|e| format!("Write packet failed: {}", e))?;
@@ -394,7 +464,7 @@ fn transcode_with_ffmpeg(
     let mut encoded = ffmpeg::Packet::empty();
     while encoder.receive_packet(&mut encoded).is_ok() {
         encoded.set_stream(0);
-        encoded.rescale_ts(decoder.time_base(), output.stream(0).unwrap().time_base());
+        encoded.rescale_ts(encoder.time_base(), output.stream(0).unwrap().time_base());
         encoded
             .write_interleaved(&mut output)
             .map_err(|e| format!("Write packet failed: {}", e))?;
@@ -499,6 +569,17 @@ pub fn generate_proxy(
     _asset_id: &str,
     _quality: ProxyQuality,
     _cache_dir: &str,
+) -> Result<ProxyMetadata, String> {
+    Err("FFmpeg is not available. Enable the 'ffmpeg' feature.".to_string())
+}
+
+#[cfg(not(feature = "ffmpeg"))]
+pub fn generate_proxy_with_interpretation(
+    _source_path: &str,
+    _asset_id: &str,
+    _quality: ProxyQuality,
+    _cache_dir: &str,
+    _interpretation: &crate::decoder::color_scaler::FootageInterpretation,
 ) -> Result<ProxyMetadata, String> {
     Err("FFmpeg is not available. Enable the 'ffmpeg' feature.".to_string())
 }

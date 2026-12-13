@@ -15,6 +15,73 @@ import 'package:flutter_test/flutter_test.dart';
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
+  group('preview resolution policy', () {
+    test('flagship phone landscape is not capped at a soft 720', () {
+      // S22 logical landscape ~890x411 @ dpr 2.63, 1080p canvas:
+      // displayed image is ~731 logical px wide = ~1920 physical.
+      // The old hard 720 long-edge upscaled >2.6x during playback.
+      expect(
+        previewLongEdgeForDisplay(
+          viewportWidth: 890,
+          viewportHeight: 411,
+          devicePixelRatio: 2.63,
+          canvasWidth: 1920,
+          canvasHeight: 1080,
+        ),
+        previewMaxLongEdge,
+      );
+    });
+
+    test('portrait canvas on a portrait phone tracks displayed height', () {
+      // Viewport 411x400 (preview pane in the portrait editor),
+      // 1080x1920 canvas: height-constrained, long edge = 400*2.63.
+      expect(
+        previewLongEdgeForDisplay(
+          viewportWidth: 411,
+          viewportHeight: 400,
+          devicePixelRatio: 2.63,
+          canvasWidth: 1080,
+          canvasHeight: 1920,
+        ),
+        1052,
+      );
+    });
+
+    test('small windows keep the historical 720 floor', () {
+      expect(
+        previewLongEdgeForDisplay(
+          viewportWidth: 640,
+          viewportHeight: 480,
+          devicePixelRatio: 1,
+          canvasWidth: 1920,
+          canvasHeight: 1080,
+        ),
+        previewMinLongEdge,
+      );
+    });
+
+    test('unknown viewport falls back to the floor', () {
+      expect(
+        previewLongEdgeForDisplay(
+          viewportWidth: 0,
+          viewportHeight: 0,
+          devicePixelRatio: 3,
+          canvasWidth: 1920,
+          canvasHeight: 1080,
+        ),
+        previewMinLongEdge,
+      );
+    });
+
+    test('width arg converts long edge through canvas aspect', () {
+      expect(previewWidthArgForLongEdge(1280, 1920, 1080), 1280);
+      expect(previewWidthArgForLongEdge(1280, 1080, 1920), 720);
+      expect(previewWidthArgForLongEdge(720, 1920, 1080), 720);
+      // Never asks the encoder to upscale a small canvas.
+      expect(previewWidthArgForLongEdge(1280, 640, 360), 640);
+    });
+  });
+
   group('PreviewViewport', () {
     setUp(() {
       EngineService.instance.dispose();
@@ -60,16 +127,24 @@ void main() {
       await tester.pump(const Duration(milliseconds: 100));
     }
 
-    testWidgets('120 frame steps advance exactly one second without drift', (tester) async {
-      const project = ProjectModel(id: '120', name: '120 fps', createdAt: 0,
-          updatedAt: 0, width: 1280, height: 720, fps: 120);
-      await pumpViewport(tester, project: project,
-          editorState: const EditorState(durationMs: 10000));
+    testWidgets('120 frame steps advance exactly one second without drift',
+        (tester) async {
+      const project = ProjectModel(
+          id: '120',
+          name: '120 fps',
+          createdAt: 0,
+          updatedAt: 0,
+          width: 1280,
+          height: 720,
+          fps: 120);
+      await pumpViewport(tester,
+          project: project, editorState: const EditorState(durationMs: 10000));
       for (var index = 0; index < 120; index++) {
         await tester.tap(find.byTooltip('Next frame'));
         await tester.pump();
       }
-      final container = ProviderScope.containerOf(tester.element(find.byType(PreviewViewport)));
+      final container = ProviderScope.containerOf(
+          tester.element(find.byType(PreviewViewport)));
       expect(container.read(editorProvider).currentTimeMs, 1000);
       for (var index = 0; index < 120; index++) {
         await tester.tap(find.byTooltip('Previous frame'));
@@ -89,8 +164,13 @@ void main() {
       await pumpViewport(
         tester,
         project: const ProjectModel(
-          id: 'resize', name: 'Resize', createdAt: 0, updatedAt: 0,
-          width: 1280, height: 720, fps: 30,
+          id: 'resize',
+          name: 'Resize',
+          createdAt: 0,
+          updatedAt: 0,
+          width: 1280,
+          height: 720,
+          fps: 30,
         ),
         editorState: const EditorState(isPlaying: true, durationMs: 6000),
         frameLoader: (timeMs) async {
@@ -156,9 +236,7 @@ void main() {
         editorState: const EditorState(isPlaying: true, durationMs: 10000),
         frameLoader: (timeMs) {
           requested.add(timeMs);
-          return requested.length == 1
-              ? first.future
-              : Future.value(frame);
+          return requested.length == 1 ? first.future : Future.value(frame);
         },
       );
       expect(

@@ -9,14 +9,17 @@
 /// Other providers still use the placeholder.
 library;
 
+import 'dart:async';
 import 'dart:developer' as developer;
 
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:path_provider/path_provider.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 import '../../../core/constants/cloud_config.dart';
 import '../../../core/services/engine_service.dart';
 import '../../../core/services/google_drive_sync.dart';
+import '../../onboarding/providers/onboarding_provider.dart';
 
 // ─── Cloud Sync State ─────────────────────────────────────────────
 
@@ -146,7 +149,21 @@ class SyncConflictInfo {
 /// All cloud I/O is currently placeholder — the actual OAuth2 flows
 /// and API calls will be implemented in a future phase.
 class CloudSyncNotifier extends StateNotifier<CloudSyncState> {
-  CloudSyncNotifier() : super(const CloudSyncState());
+  CloudSyncNotifier({SharedPreferences? prefs})
+      : _prefs = prefs,
+        super(CloudSyncState(providerName: _initialProvider(prefs)));
+
+  final SharedPreferences? _prefs;
+
+  static const _providerKey = 'cloud_sync_provider';
+
+  /// Only the Settings dropdown's choices are restored; anything else
+  /// (corrupt/legacy values) normalizes to 'None' so the dropdown value
+  /// always matches one of its items. Authentication itself is not
+  /// persisted — only the provider *selection* survives a restart.
+  static String _initialProvider(SharedPreferences? prefs) =>
+      prefs?.get(_providerKey) == 'Google Drive' ? 'Google Drive' : 'None';
+
   CloudSyncState get currentState => state;
 
   /// Authenticate with the selected cloud provider.
@@ -216,19 +233,29 @@ class CloudSyncNotifier extends StateNotifier<CloudSyncState> {
       }
     }
     state = const CloudSyncState();
+    _persistProvider('None');
     developer.log(
       'Signed out from cloud provider',
       name: 'CloudSyncNotifier',
     );
   }
 
-  /// Set the cloud provider.
+  void _persistProvider(String providerName) {
+    final prefs = _prefs;
+    if (prefs != null) {
+      unawaited(prefs.setString(_providerKey, providerName));
+    }
+  }
+
+  /// Set the cloud provider. The selection is persisted (when prefs are
+  /// available) so it survives an app restart; authentication does not.
   void setProvider(String providerName) {
     state = state.copyWith(
       providerName: providerName,
       isAuthenticated: false,
       clearAccount: true,
     );
+    _persistProvider(providerName);
   }
 
   /// Sync a single project.
@@ -457,7 +484,16 @@ class CloudSyncNotifier extends StateNotifier<CloudSyncState> {
 // ─── Provider ─────────────────────────────────────────────────────
 
 /// Provider that exposes [CloudSyncNotifier] and the current [CloudSyncState].
+///
+/// Uses the app's SharedPreferences when provided (production); falls
+/// back to in-memory selection in tests without the override.
 final cloudSyncProvider =
     StateNotifierProvider<CloudSyncNotifier, CloudSyncState>((ref) {
-  return CloudSyncNotifier();
+  SharedPreferences? prefs;
+  try {
+    prefs = ref.read(sharedPreferencesProvider);
+  } catch (_) {
+    prefs = null;
+  }
+  return CloudSyncNotifier(prefs: prefs);
 });

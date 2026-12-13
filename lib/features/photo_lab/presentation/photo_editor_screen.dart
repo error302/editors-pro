@@ -78,6 +78,8 @@ class _PhotoWorkspaceState extends ConsumerState<_PhotoWorkspace> {
   int _maskSelection = 0;
   Offset? _cloneSource;
   double _cloneRadius = 0.025;
+  bool _brushErase = false;
+  List<Offset> _activeBrushStroke = const [];
   PhotoCurveChannel _curveChannel = PhotoCurveChannel.master;
   int _curvePointIndex = 1;
   int _hslBand = 0;
@@ -375,8 +377,30 @@ class _PhotoWorkspaceState extends ConsumerState<_PhotoWorkspace> {
             onPressed: _busy ? null : _leave,
             icon: const Icon(Icons.arrow_back),
           ),
-          title: Text(widget.project.name,
-              maxLines: 1, overflow: TextOverflow.ellipsis),
+          title: Row(
+            children: [
+              Flexible(
+                child: Text(widget.project.name,
+                    maxLines: 1, overflow: TextOverflow.ellipsis),
+              ),
+              if (widget.project.isRawPreview) ...[
+                const SizedBox(width: 8),
+                Tooltip(
+                  message: 'Editing the camera embedded JPEG preview, '
+                      'not a full RAW demosaic',
+                  child: Chip(
+                    visualDensity: VisualDensity.compact,
+                    label: Text(
+                      widget.project.rawFormat == null
+                          ? 'RAW preview'
+                          : '${widget.project.rawFormat} preview',
+                      style: const TextStyle(fontSize: 10),
+                    ),
+                  ),
+                ),
+              ],
+            ],
+          ),
           actions: [
             IconButton(
               tooltip: 'Save photo project',
@@ -446,15 +470,42 @@ class _PhotoWorkspaceState extends ConsumerState<_PhotoWorkspace> {
                             ? _positionedPreview(
                                 pixels, _cloneSource, _placeCloneSpot,
                                 radius: _cloneRadius)
-                            : activeMask != null
+                            : activeMask != null &&
+                                    activeMask.shape == PhotoMaskShape.brush
                                 ? _positionedPreview(
                                     pixels,
-                                    Offset(
-                                        activeMask.centerX, activeMask.centerY),
-                                    (point) => _edit(_replaceActiveMask(
-                                        activeMask.copyWith(
-                                            centerX: point.dx,
-                                            centerY: point.dy))))
+                                    null,
+                                    (_) {},
+                                    radius: activeMask.size,
+                                    onStrokePoint: _brushStrokePoint,
+                                    onStrokeEnd: _finishBrushStroke,
+                                    brushOverlays: [
+                                      for (final stroke in activeMask.strokes)
+                                        (
+                                          points: stroke.points
+                                              .map((point) => _displayPoint(
+                                                  Offset(point.x, point.y)))
+                                              .toList(),
+                                          erase: stroke.erase,
+                                        ),
+                                      if (_activeBrushStroke.isNotEmpty)
+                                        (
+                                          points: _activeBrushStroke
+                                              .map(_displayPoint)
+                                              .toList(),
+                                          erase: _brushErase,
+                                        ),
+                                    ],
+                                  )
+                                : activeMask != null
+                                    ? _positionedPreview(
+                                        pixels,
+                                        Offset(activeMask.centerX,
+                                            activeMask.centerY),
+                                        (point) => _edit(_replaceActiveMask(
+                                            activeMask.copyWith(
+                                                centerX: point.dx,
+                                                centerY: point.dy))))
                                 : InteractiveViewer(
                                     child: Image.memory(
                                       pixels,
@@ -597,7 +648,10 @@ class _PhotoWorkspaceState extends ConsumerState<_PhotoWorkspace> {
 
   Widget _positionedPreview(
       Uint8List pixels, Offset? sourcePin, ValueChanged<Offset> onPoint,
-      {double? radius}) {
+      {double? radius,
+      ValueChanged<Offset>? onStrokePoint,
+      VoidCallback? onStrokeEnd,
+      List<({List<Offset> points, bool erase})>? brushOverlays}) {
     final crop = _recipe.crop;
     final cropped = Size(
         widget.project.width * crop.width, widget.project.height * crop.height);
@@ -627,35 +681,61 @@ class _PhotoWorkspaceState extends ConsumerState<_PhotoWorkspace> {
       final markerRadius = radius == null
           ? 10.0
           : radius * photoShortEdge * size.width / turned.width;
+      // Display-local point -> original normalized point (inverse of
+      // `_displayPoint`), used by both taps and brush strokes.
+      Offset toOriginal(Offset local) {
+        final x = (local.dx / size.width).clamp(0.0, 1.0);
+        final y = (local.dy / size.height).clamp(0.0, 1.0);
+        final u = _recipe.flipHorizontal ? 1 - x : x;
+        final v = _recipe.flipVertical ? 1 - y : y;
+        final (sourceX, sourceY) = switch (_recipe.quarterTurns) {
+          1 => (v, 1 - u),
+          2 => (1 - u, 1 - v),
+          3 => (1 - v, u),
+          _ => (u, v),
+        };
+        return Offset(
+          (crop.left + sourceX * crop.width).clamp(0.0, 1.0),
+          (crop.top + sourceY * crop.height).clamp(0.0, 1.0),
+        );
+      }
+
       return InteractiveViewer(
+        panEnabled: onStrokePoint == null,
+        scaleEnabled: onStrokePoint == null,
         child: Center(
           child: GestureDetector(
-            onTapUp: _busy
+            onTapUp: _busy || onStrokePoint != null
                 ? null
-                : (details) {
-                    final point = details.localPosition;
-                    final x = (point.dx / size.width).clamp(0.0, 1.0);
-                    final y = (point.dy / size.height).clamp(0.0, 1.0);
-                    final u = _recipe.flipHorizontal ? 1 - x : x;
-                    final v = _recipe.flipVertical ? 1 - y : y;
-                    final (sourceX, sourceY) = switch (_recipe.quarterTurns) {
-                      1 => (v, 1 - u),
-                      2 => (1 - u, 1 - v),
-                      3 => (1 - v, u),
-                      _ => (u, v),
-                    };
-                    onPoint(Offset(
-                      (crop.left + sourceX * crop.width).clamp(0.0, 1.0),
-                      (crop.top + sourceY * crop.height).clamp(0.0, 1.0),
-                    ));
-                  },
+                : (details) => onPoint(toOriginal(details.localPosition)),
             child: SizedBox.fromSize(
               size: size,
-              child: Stack(fit: StackFit.expand, children: [
+              child: Listener(
+                behavior: HitTestBehavior.opaque,
+                onPointerDown: onStrokePoint == null
+                    ? null
+                    : (event) => onStrokePoint(toOriginal(event.localPosition)),
+                onPointerMove: onStrokePoint == null
+                    ? null
+                    : (event) => onStrokePoint(toOriginal(event.localPosition)),
+                onPointerUp: onStrokeEnd == null
+                    ? null
+                    : (_) => onStrokeEnd(),
+                onPointerCancel: onStrokeEnd == null
+                    ? null
+                    : (_) => onStrokeEnd(),
+                child: Stack(fit: StackFit.expand, children: [
                 Image.memory(pixels,
                     fit: BoxFit.contain,
                     gaplessPlayback: true,
                     semanticLabel: 'Edited photo'),
+                if (brushOverlays != null && brushOverlays.isNotEmpty)
+                  IgnorePointer(
+                    child: CustomPaint(
+                      painter: _BrushStrokePainter(brushOverlays, markerRadius),
+                      child: const SizedBox.expand(),
+                    ),
+                  ),
                 if (sourcePin != null &&
                     pin.dx >= 0 &&
                     pin.dx <= 1 &&
@@ -682,7 +762,8 @@ class _PhotoWorkspaceState extends ConsumerState<_PhotoWorkspace> {
                             ),
                     ),
                   ),
-              ]),
+                ]),
+              ),
             ),
           ),
         ),
@@ -743,6 +824,12 @@ class _PhotoWorkspaceState extends ConsumerState<_PhotoWorkspace> {
                                 (value) => _recipe.copyWith(saturation: value)),
                             _slider('Warmth', _recipe.warmth, -1, 1,
                                 (value) => _recipe.copyWith(warmth: value)),
+                            _slider('Temp', _recipe.temp * 100, -100, 100,
+                                (value) =>
+                                    _recipe.copyWith(temp: value / 100)),
+                            _slider('Tint', _recipe.tint * 100, -100, 100,
+                                (value) =>
+                                    _recipe.copyWith(tint: value / 100)),
                             // --- Tone controls (highlights..grain) ---
                             _slider('Highlights', _recipe.highlights, -1, 1,
                                 (value) => _recipe.copyWith(highlights: value)),
@@ -776,6 +863,48 @@ class _PhotoWorkspaceState extends ConsumerState<_PhotoWorkspace> {
                           icon: Icons.palette_outlined,
                           title: 'HSL mixer',
                           children: _hslTools(),
+                        ),
+                        const SizedBox(height: StudioSpace.x3),
+                        _sectionCard(
+                          icon: Icons.details_outlined,
+                          title: 'Detail',
+                          children: [
+                            _slider('Sharpen', _recipe.sharpenAmount, 0, 2,
+                                (value) => _recipe.copyWith(
+                                    sharpenAmount: value)),
+                            _slider(
+                                'Sharpen radius',
+                                _recipe.sharpenRadius,
+                                0,
+                                1,
+                                (value) => _recipe.copyWith(
+                                    sharpenRadius: value)),
+                            _slider(
+                                'Sharpen threshold',
+                                _recipe.sharpenThreshold,
+                                0,
+                                1,
+                                (value) => _recipe.copyWith(
+                                    sharpenThreshold: value)),
+                            _slider('Luminance NR', _recipe.luminanceNr, 0, 1,
+                                (value) =>
+                                    _recipe.copyWith(luminanceNr: value)),
+                            _slider('Color NR', _recipe.colorNr, 0, 1,
+                                (value) =>
+                                    _recipe.copyWith(colorNr: value)),
+                          ],
+                        ),
+                        const SizedBox(height: StudioSpace.x3),
+                        _sectionCard(
+                          icon: Icons.contrast_outlined,
+                          title: 'Black & white',
+                          children: _monoTools(),
+                        ),
+                        const SizedBox(height: StudioSpace.x3),
+                        _sectionCard(
+                          icon: Icons.color_lens_outlined,
+                          title: 'Color grading',
+                          children: _gradingTools(),
                         ),
                       ],
                     _PhotoPanel.presets => _presetTools(),
@@ -812,6 +941,59 @@ class _PhotoWorkspaceState extends ConsumerState<_PhotoWorkspace> {
         radius: _cloneRadius,
       ),
     ]));
+  }
+
+  /// Original-image normalized point -> displayed normalized point
+  /// (the inverse of the tap conversion in `_positionedPreview`).
+  Offset _displayPoint(Offset original) {
+    final crop = _recipe.crop;
+    final u = (original.dx - crop.left) / crop.width;
+    final v = (original.dy - crop.top) / crop.height;
+    final (x, y) = switch (_recipe.quarterTurns) {
+      1 => (1 - v, u),
+      2 => (1 - u, 1 - v),
+      3 => (v, 1 - u),
+      _ => (u, v),
+    };
+    return Offset(
+      _recipe.flipHorizontal ? 1 - x : x,
+      _recipe.flipVertical ? 1 - y : y,
+    );
+  }
+
+  /// Live brush input, in original normalized coordinates. Points
+  /// are decimated to at most a quarter brush radius apart and the
+  /// per-mask point cap is enforced here as well as natively.
+  void _brushStrokePoint(Offset point) {
+    final mask = _activeMask;
+    if (mask == null || mask.shape != PhotoMaskShape.brush || _busy) return;
+    if (_activeBrushStroke.isNotEmpty) {
+      final minDistance = math.max(0.004, mask.size * 0.25);
+      if ((point - _activeBrushStroke.last).distance < minDistance) return;
+      final committed =
+          mask.strokes.fold<int>(0, (sum, stroke) => sum + stroke.points.length);
+      if (committed + _activeBrushStroke.length >= PhotoMask.maxBrushPoints) {
+        return;
+      }
+    }
+    setState(() => _activeBrushStroke = [..._activeBrushStroke, point]);
+  }
+
+  void _finishBrushStroke() {
+    final points = _activeBrushStroke;
+    if (points.isEmpty) return;
+    setState(() => _activeBrushStroke = const []);
+    final mask = _activeMask;
+    if (mask == null || mask.shape != PhotoMaskShape.brush) return;
+    _edit(_replaceActiveMask(mask.copyWith(strokes: [
+      ...mask.strokes,
+      PhotoBrushStroke(
+        erase: _brushErase,
+        points: points
+            .map((point) => PhotoBrushPoint(point.dx, point.dy))
+            .toList(),
+      ),
+    ])));
   }
 
   List<Widget> _retouchTools() {
@@ -1209,19 +1391,104 @@ class _PhotoWorkspaceState extends ConsumerState<_PhotoWorkspace> {
     ];
   }
 
+  /// B&W mixer controls. Weights are presented as -100..100 while
+  /// the recipe stores -1..1; each slider scales that channel's
+  /// share of the weighted luma (see native `mono_luma`).
+  List<Widget> _monoTools() {
+    final recipes = _recipe;
+    List<double> withWeight(int index, double value) =>
+        [...recipes.monoWeights]..[index] = value / 100;
+    return [
+      Row(
+        children: [
+          const Expanded(child: Text('Black & white mix')),
+          Semantics(
+            label: 'Black & white mix',
+            toggled: recipes.monoEnabled,
+            child: Switch(
+              value: recipes.monoEnabled,
+              onChanged: _busy
+                  ? null
+                  : (value) => _edit(recipes.copyWith(monoEnabled: value)),
+            ),
+          ),
+        ],
+      ),
+      if (recipes.monoEnabled)
+        for (var i = 0; i < PhotoRecipe.monoWeightNames.length; i++)
+          _slider(
+            'Mono ${PhotoRecipe.monoWeightNames[i]}',
+            recipes.monoWeights[i] * 100,
+            -100,
+            100,
+            (value) =>
+                recipes.copyWith(monoWeights: withWeight(i, value)),
+          ),
+    ];
+  }
+
+  /// Colour-grading zone tints as grouped sliders (v1 in place of
+  /// 2D wheels): three zones × R/G/B, presented as -100..100 and
+  /// stored as -1..1 offsets applied by tonal zone weight.
+  List<Widget> _gradingTools() {
+    final recipes = _recipe;
+    List<double> withZone(List<double> zone, int channel, double value) =>
+        [...zone]..[channel] = value / 100;
+    const channelNames = ['red', 'green', 'blue'];
+    final zones = [
+      (PhotoRecipe.gradingZoneNames[0], recipes.gradingShadows),
+      (PhotoRecipe.gradingZoneNames[1], recipes.gradingMidtones),
+      (PhotoRecipe.gradingZoneNames[2], recipes.gradingHighlights),
+    ];
+    return [
+      for (final (zoneName, values) in zones)
+        for (var c = 0; c < 3; c++)
+          _slider(
+            '$zoneName ${channelNames[c]}',
+            values[c] * 100,
+            -100,
+            100,
+            (value) {
+              final updated =
+                  withZone(values, c, value);
+              return switch (zoneName) {
+                'Shadows' =>
+                  recipes.copyWith(gradingShadows: updated),
+                'Midtones' =>
+                  recipes.copyWith(gradingMidtones: updated),
+                'Highlights' =>
+                  recipes.copyWith(gradingHighlights: updated),
+                _ => recipes,
+              };
+            },
+          ),
+    ];
+  }
+
   List<Widget> _maskTools() {
     final mask = _activeMask;
     final canAdd = !_busy && _recipe.masks.length < PhotoRecipe.maxMasks;
     return [
-      Wrap(
-        spacing: 8,
+      Row(
         children: [
-          for (final shape in PhotoMaskShape.values)
-            OutlinedButton(
-              onPressed: canAdd ? () => _addMask(shape) : null,
-              child: Text(
-                  shape == PhotoMaskShape.radial ? 'Add radial' : 'Add linear'),
+          for (final (index, shape) in PhotoMaskShape.values.indexed) ...[
+            if (index > 0) const SizedBox(width: 6),
+            Expanded(
+              child: OutlinedButton(
+                style: OutlinedButton.styleFrom(
+                  padding: EdgeInsets.zero,
+                  minimumSize: const Size(0, 36),
+                  textStyle: const TextStyle(fontSize: 12),
+                ),
+                onPressed: canAdd ? () => _addMask(shape) : null,
+                child: Text(switch (shape) {
+                  PhotoMaskShape.radial => 'Add radial',
+                  PhotoMaskShape.linear => 'Add linear',
+                  PhotoMaskShape.brush => 'Add brush',
+                }),
+              ),
             ),
+          ],
         ],
       ),
       if (mask != null) ...[
@@ -1231,7 +1498,7 @@ class _PhotoWorkspaceState extends ConsumerState<_PhotoWorkspace> {
             for (final (index, layer) in _recipe.masks.indexed)
               ChoiceChip(
                 label: Text(
-                    '${layer.shape == PhotoMaskShape.radial ? 'Radial' : 'Linear'} ${index + 1}'),
+                    '${switch (layer.shape) { PhotoMaskShape.radial => 'Radial', PhotoMaskShape.linear => 'Linear', PhotoMaskShape.brush => 'Brush' }} ${index + 1}'),
                 selected: index == _activeMaskIndex,
                 onSelected: _busy
                     ? null
@@ -1241,9 +1508,11 @@ class _PhotoWorkspaceState extends ConsumerState<_PhotoWorkspace> {
               ),
           ],
         ),
-        const Padding(
-          padding: EdgeInsets.symmetric(vertical: 8),
-          child: Text('Tap the photo to move the selected mask.'),
+        Padding(
+          padding: const EdgeInsets.symmetric(vertical: 8),
+          child: Text(mask.shape == PhotoMaskShape.brush
+              ? 'Paint on the photo to adjust the brushed area.'
+              : 'Tap the photo to move the selected mask.'),
         ),
         _slider('Mask exposure', mask.exposure, -3, 3,
             (value) => _replaceActiveMask(mask.copyWith(exposure: value))),
@@ -1255,21 +1524,68 @@ class _PhotoWorkspaceState extends ConsumerState<_PhotoWorkspace> {
             (value) => _replaceActiveMask(mask.copyWith(saturation: value))),
         _slider('Mask warmth', mask.warmth, -1, 1,
             (value) => _replaceActiveMask(mask.copyWith(warmth: value))),
-        if (mask.shape == PhotoMaskShape.radial) ...[
-          _slider('Radius', mask.size, 0.05, 1,
+        if (mask.shape == PhotoMaskShape.brush) ...[
+          _slider('Brush radius', mask.size, 0.005, 0.5,
               (value) => _replaceActiveMask(mask.copyWith(size: value))),
-          _slider('Feather', mask.feather, 0, 1,
+          _slider('Brush feather', mask.feather, 0, 1,
               (value) => _replaceActiveMask(mask.copyWith(feather: value))),
+          Row(
+            children: [
+              const Expanded(
+                child: Text('Erase brush\n'
+                    'Erase strokes subtract painted area'),
+              ),
+              Semantics(
+                label: 'Erase brush',
+                toggled: _brushErase,
+                child: Switch(
+                  value: _brushErase,
+                  onChanged: _busy
+                      ? null
+                      : (value) => setState(() => _brushErase = value),
+                ),
+              ),
+            ],
+          ),
+          Text(
+            '${mask.strokes.length} brush '
+            '${mask.strokes.length == 1 ? 'stroke' : 'strokes'} · '
+            '${mask.strokes.fold<int>(0, (sum, stroke) => sum + stroke.points.length)} points',
+            style: Theme.of(context).textTheme.bodySmall,
+          ),
+          Wrap(spacing: 8, children: [
+            OutlinedButton(
+              onPressed: _busy || mask.strokes.isEmpty
+                  ? null
+                  : () => _edit(_replaceActiveMask(mask.copyWith(
+                      strokes: [...mask.strokes]..removeLast()))),
+              child: const Text('Undo brush stroke'),
+            ),
+            OutlinedButton(
+              onPressed: _busy || mask.strokes.isEmpty
+                  ? null
+                  : () => _edit(_replaceActiveMask(
+                      mask.copyWith(strokes: const []))),
+              child: const Text('Clear brush'),
+            ),
+          ]),
         ] else ...[
-          _slider('Gradient width', mask.size, 0.05, 1,
-              (value) => _replaceActiveMask(mask.copyWith(size: value))),
-          _slider('Gradient angle', mask.angle, -180, 180,
-              (value) => _replaceActiveMask(mask.copyWith(angle: value))),
+          if (mask.shape == PhotoMaskShape.radial) ...[
+            _slider('Radius', mask.size, 0.05, 1,
+                (value) => _replaceActiveMask(mask.copyWith(size: value))),
+            _slider('Feather', mask.feather, 0, 1,
+                (value) => _replaceActiveMask(mask.copyWith(feather: value))),
+          ] else ...[
+            _slider('Gradient width', mask.size, 0.05, 1,
+                (value) => _replaceActiveMask(mask.copyWith(size: value))),
+            _slider('Gradient angle', mask.angle, -180, 180,
+                (value) => _replaceActiveMask(mask.copyWith(angle: value))),
+          ],
+          _slider('Original horizontal position', mask.centerX, 0, 1,
+              (value) => _replaceActiveMask(mask.copyWith(centerX: value))),
+          _slider('Original vertical position', mask.centerY, 0, 1,
+              (value) => _replaceActiveMask(mask.copyWith(centerY: value))),
         ],
-        _slider('Original horizontal position', mask.centerX, 0, 1,
-            (value) => _replaceActiveMask(mask.copyWith(centerX: value))),
-        _slider('Original vertical position', mask.centerY, 0, 1,
-            (value) => _replaceActiveMask(mask.copyWith(centerY: value))),
         TextButton(
           onPressed: _busy
               ? null
@@ -1291,6 +1607,9 @@ class _PhotoWorkspaceState extends ConsumerState<_PhotoWorkspace> {
         shape: shape,
         centerX: crop.left + crop.width / 2,
         centerY: crop.top + crop.height / 2,
+        // Brush size is a radius (fraction of the short edge), far
+        // smaller than a radial mask's default extent.
+        size: shape == PhotoMaskShape.brush ? 0.06 : 0.35,
       ),
     ]));
   }
@@ -1579,6 +1898,23 @@ class _PhotoWorkspaceState extends ConsumerState<_PhotoWorkspace> {
         ),
       ]),
       const Divider(height: 32),
+      _slider('Straighten', _recipe.fineRotate, -45, 45,
+          (value) => _recipe.copyWith(fineRotate: value)),
+      _slider(
+          'Perspective vertical',
+          _recipe.perspectiveVertical * 100,
+          -100,
+          100,
+          (value) =>
+              _recipe.copyWith(perspectiveVertical: value / 100)),
+      _slider(
+          'Perspective horizontal',
+          _recipe.perspectiveHorizontal * 100,
+          -100,
+          100,
+          (value) =>
+              _recipe.copyWith(perspectiveHorizontal: value / 100)),
+      const Divider(height: 32),
       const Text('Freeform size'),
       _slider(
           'Crop width',
@@ -1717,6 +2053,52 @@ class _PhotoWorkspaceState extends ConsumerState<_PhotoWorkspace> {
       ],
     );
   }
+}
+
+/// Painted brush strokes in display-normalized coordinates: paint
+/// strokes as translucent white swept discs, erase strokes in red so
+/// the subtraction is visible before the next preview render lands.
+class _BrushStrokePainter extends CustomPainter {
+  const _BrushStrokePainter(this.strokes, this.radiusPx);
+
+  final List<({List<Offset> points, bool erase})> strokes;
+  final double radiusPx;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    for (final stroke in strokes) {
+      if (stroke.points.isEmpty) continue;
+      final color = stroke.erase
+          ? const Color(0xFFFF453A).withValues(alpha: 0.55)
+          : Colors.white.withValues(alpha: 0.45);
+      final paint = Paint()
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = radiusPx * 2
+        ..strokeCap = StrokeCap.round
+        ..strokeJoin = StrokeJoin.round
+        ..color = color;
+      final path = Path();
+      for (var i = 0; i < stroke.points.length; i++) {
+        final point = Offset(stroke.points[i].dx * size.width,
+            stroke.points[i].dy * size.height);
+        if (i == 0) {
+          path.moveTo(point.dx, point.dy);
+        } else {
+          path.lineTo(point.dx, point.dy);
+        }
+      }
+      canvas.drawPath(path, paint);
+      if (stroke.points.length == 1) {
+        final point = Offset(stroke.points[0].dx * size.width,
+            stroke.points[0].dy * size.height);
+        canvas.drawCircle(point, radiusPx, Paint()..color = color);
+      }
+    }
+  }
+
+  @override
+  bool shouldRepaint(_BrushStrokePainter oldDelegate) =>
+      oldDelegate.strokes != strokes || oldDelegate.radiusPx != radiusPx;
 }
 
 /// Lightroom-style histogram: translucent red/green/blue fills on a

@@ -5,7 +5,25 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:http/http.dart' as http;
 
-final openAiEditClientProvider = Provider((ref) => OpenAiEditClient());
+import '../../features/ai/domain/ai_provider.dart';
+import '../../features/ai/providers/ai_providers.dart';
+
+/// The SmartEdit/PhotoLab credential (saved in SmartEdit settings)
+/// wins; otherwise fall back to the OpenAI connection registered on
+/// the AI Connections screen, so connecting there actually enables
+/// SmartEdit/PhotoLab instead of dead-ending in a separate registry.
+final openAiEditClientProvider = Provider((ref) {
+  final store = ref.watch(aiCredentialsStoreProvider);
+  return OpenAiEditClient(fallbackCredentials: () async {
+    final connections = await store.loadAll();
+    final connection = connections[AiProviderId.openai];
+    final model = connection?.model;
+    if (model == null) return null;
+    final key = await store.readKey(AiProviderId.openai);
+    if (key == null || key.isEmpty) return null;
+    return (model: model, key: key);
+  });
+});
 
 /// Optional BYOK requests use the provider's fixed HTTPS endpoint.
 class OpenAiEditClient {
@@ -14,8 +32,10 @@ class OpenAiEditClient {
       aOptions: AndroidOptions(encryptedSharedPreferences: true),
     ),
     http.Client Function() createClient = http.Client.new,
+    Future<({String model, String key})?> Function()? fallbackCredentials,
   })  : _storage = storage,
-        _createClient = createClient;
+        _createClient = createClient,
+        _fallbackCredentials = fallbackCredentials;
 
   // Keep the original storage key so configured PhotoLab accounts migrate.
   static const _credentialKey = 'editors_pro.openai.photo.v1';
@@ -25,6 +45,7 @@ class OpenAiEditClient {
   static final _keyPattern = RegExp(r'^[a-zA-Z0-9_-]{16,512}$');
   final FlutterSecureStorage _storage;
   final http.Client Function() _createClient;
+  final Future<({String model, String key})?> Function()? _fallbackCredentials;
 
   Future<String?> configuredModel() async => (await _credentials())?.model;
 
@@ -45,7 +66,15 @@ class OpenAiEditClient {
 
   Future<({String model, String key})?> _credentials() async {
     final stored = await _storage.read(key: _credentialKey);
-    if (stored == null) return null;
+    if (stored == null) {
+      final fallback = await _fallbackCredentials?.call();
+      if (fallback != null &&
+          _modelPattern.hasMatch(fallback.model) &&
+          _keyPattern.hasMatch(fallback.key)) {
+        return fallback;
+      }
+      return null;
+    }
     try {
       final doc = jsonDecode(stored);
       if (doc is Map<String, dynamic> &&

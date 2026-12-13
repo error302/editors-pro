@@ -16,16 +16,7 @@ class AppSettings {
     this.defaultCodec = 'H.264',
     this.autoSaveIntervalMinutes = 2,
     this.autoSaveEnabled = true,
-    this.gpuAccelerationEnabled = true,
-    this.hardwareEncodingEnabled = true,
-    this.crashReportingEnabled = true,
-    this.analyticsEnabled = false,
-    this.proxyQuality = '480p',
-    this.cacheSizeMb = 500,
-    this.hardwareDecoding = true,
-    this.experimentalAutoCaptions = false,
     this.experimentalCloudSync = false,
-    this.experimentalAiBackgroundRemoval = false,
     this.themeMode = 'system',
     this.isLoaded = false,
     this.lastError,
@@ -37,36 +28,19 @@ class AppSettings {
   final String defaultCodec; // 'H.264', 'H.265'
   final int autoSaveIntervalMinutes; // 1-10
   final bool autoSaveEnabled;
-  final bool gpuAccelerationEnabled;
-  final bool hardwareEncodingEnabled;
-  final bool crashReportingEnabled;
-  final bool analyticsEnabled;
-  final String proxyQuality; // 'off', '360p', '480p', '720p'
-  final int cacheSizeMb;
-  final bool hardwareDecoding;
 
   // ─── Experimental feature flags (Phase B.7) ───────────────────────────
   //
-  // Retain older flags for compatibility. Unsupported features are explained
-  // in Settings without offering controls that imply working functionality.
-
-  /// Enable the "Auto Captions" UI button.
-  //
-  // The Rust `audio/transcription.rs` is a simulation that generates
-  // placeholder segments. Real Whisper integration is Phase D work
-  // (`whisper-rs` crate). Until then, this flag is `false` by default
-  // so users aren't shown a button that does nothing useful.
-  final bool experimentalAutoCaptions;
+  // Only flags with a real consumer are kept here. Unsupported features are
+  // explained in Settings without offering controls that imply working
+  // functionality. (The former auto-captions / AI-background-removal flags
+  // had no readers — captions are now SRT/VTT-based and there is no local
+  // background-removal engine — so they were removed instead of being kept
+  // as dead state. GPU acceleration has its own editor toggle.)
 
   /// Enable the optional Cloud Sync screen. Google Drive additionally requires
   /// this build's OAuth configuration and an authenticated account.
   final bool experimentalCloudSync;
-
-  /// Enable the AI Background Removal effect.
-  //
-  // Phase D will port U²-Net to ONNX Runtime. Until then, this flag
-  // is `false` by default.
-  final bool experimentalAiBackgroundRemoval;
 
   /// Phase E.5/E.6: theme mode preference.
   ///
@@ -94,16 +68,7 @@ class AppSettings {
     String? defaultCodec,
     int? autoSaveIntervalMinutes,
     bool? autoSaveEnabled,
-    bool? gpuAccelerationEnabled,
-    bool? hardwareEncodingEnabled,
-    bool? crashReportingEnabled,
-    bool? analyticsEnabled,
-    String? proxyQuality,
-    int? cacheSizeMb,
-    bool? hardwareDecoding,
-    bool? experimentalAutoCaptions,
     bool? experimentalCloudSync,
-    bool? experimentalAiBackgroundRemoval,
     String? themeMode,
     bool? isLoaded,
     String? lastError,
@@ -118,22 +83,8 @@ class AppSettings {
       autoSaveIntervalMinutes:
           autoSaveIntervalMinutes ?? this.autoSaveIntervalMinutes,
       autoSaveEnabled: autoSaveEnabled ?? this.autoSaveEnabled,
-      gpuAccelerationEnabled:
-          gpuAccelerationEnabled ?? this.gpuAccelerationEnabled,
-      hardwareEncodingEnabled:
-          hardwareEncodingEnabled ?? this.hardwareEncodingEnabled,
-      crashReportingEnabled:
-          crashReportingEnabled ?? this.crashReportingEnabled,
-      analyticsEnabled: analyticsEnabled ?? this.analyticsEnabled,
-      proxyQuality: proxyQuality ?? this.proxyQuality,
-      cacheSizeMb: cacheSizeMb ?? this.cacheSizeMb,
-      hardwareDecoding: hardwareDecoding ?? this.hardwareDecoding,
-      experimentalAutoCaptions:
-          experimentalAutoCaptions ?? this.experimentalAutoCaptions,
       experimentalCloudSync:
           experimentalCloudSync ?? this.experimentalCloudSync,
-      experimentalAiBackgroundRemoval: experimentalAiBackgroundRemoval ??
-          this.experimentalAiBackgroundRemoval,
       themeMode: themeMode ?? this.themeMode,
     );
   }
@@ -161,23 +112,11 @@ class SettingsNotifier extends StateNotifier<AppSettings> {
   static const _keyCodec = 'settings_default_codec';
   static const _keyAutoSaveInterval = 'settings_auto_save_interval';
   static const _keyAutoSaveEnabled = 'settings_auto_save_enabled';
-  static const _keyGpuAcceleration = 'settings_gpu_acceleration';
-  static const _keyHardwareEncoding = 'settings_hardware_encoding';
-  static const _keyCrashReporting = 'settings_crash_reporting';
-  static const _keyAnalytics = 'settings_analytics';
-  static const _keyProxyQuality = 'settings_proxy_quality';
-  static const _keyCacheSizeMb = 'settings_cache_size_mb';
-  static const _keyHardwareDecoding = 'settings_hardware_decoding';
-  static const _keyExperimentalAutoCaptions =
-      'settings_experimental_auto_captions';
   static const _keyExperimentalCloudSync = 'settings_experimental_cloud_sync';
-  static const _keyExperimentalAiBackgroundRemoval =
-      'settings_experimental_ai_bg_removal';
   static const _keyThemeMode = 'settings_theme_mode';
   static const _migrationKey = 'settings_legacy_migration_version';
   static const _resolutions = ['720p', '1080p', '4K'];
   static const _codecs = ['H.264', 'H.265'];
-  static const _proxyQualities = ['off', '360p', '480p', '720p'];
   static const _themes = ['system', 'light', 'dark'];
 
   T _saved<T>(String key, T fallback) {
@@ -190,7 +129,6 @@ class SettingsNotifier extends StateNotifier<AppSettings> {
 
   void _loadFromPrefs() {
     final fps = _prefs.get(_keyFps);
-    final cacheSize = _saved(_keyCacheSizeMb, 500);
     state = AppSettings(
       defaultResolution:
           _choice(_prefs.get(_keyResolution), _resolutions, '1080p'),
@@ -201,18 +139,7 @@ class SettingsNotifier extends StateNotifier<AppSettings> {
       defaultCodec: _choice(_prefs.get(_keyCodec), _codecs, 'H.264'),
       autoSaveIntervalMinutes: _saved(_keyAutoSaveInterval, 2).clamp(1, 10),
       autoSaveEnabled: _saved(_keyAutoSaveEnabled, true),
-      gpuAccelerationEnabled: _saved(_keyGpuAcceleration, true),
-      hardwareEncodingEnabled: _saved(_keyHardwareEncoding, true),
-      crashReportingEnabled: _saved(_keyCrashReporting, true),
-      analyticsEnabled: _saved(_keyAnalytics, false),
-      proxyQuality:
-          _choice(_prefs.get(_keyProxyQuality), _proxyQualities, '480p'),
-      cacheSizeMb: cacheSize > 0 && cacheSize <= 10000 ? cacheSize : 500,
-      hardwareDecoding: _saved(_keyHardwareDecoding, true),
-      experimentalAutoCaptions: _saved(_keyExperimentalAutoCaptions, false),
       experimentalCloudSync: _saved(_keyExperimentalCloudSync, false),
-      experimentalAiBackgroundRemoval:
-          _saved(_keyExperimentalAiBackgroundRemoval, false),
       themeMode: _choice(_prefs.get(_keyThemeMode), _themes, 'system'),
     );
   }
@@ -354,59 +281,10 @@ class SettingsNotifier extends StateNotifier<AppSettings> {
         enabled,
         () => state.copyWith(autoSaveEnabled: enabled),
       );
-  Future<void> setGpuAcceleration(bool enabled) => _set(
-        _keyGpuAcceleration,
-        enabled,
-        () => state.copyWith(gpuAccelerationEnabled: enabled),
-      );
-  Future<void> setHardwareEncoding(bool enabled) => _set(
-        _keyHardwareEncoding,
-        enabled,
-        () => state.copyWith(hardwareEncodingEnabled: enabled),
-      );
-  Future<void> setCrashReporting(bool enabled) => _set(
-        _keyCrashReporting,
-        enabled,
-        () => state.copyWith(crashReportingEnabled: enabled),
-      );
-  Future<void> setAnalytics(bool enabled) => _set(
-        _keyAnalytics,
-        enabled,
-        () => state.copyWith(analyticsEnabled: enabled),
-      );
-  Future<void> setProxyQuality(String quality) async {
-    _require(_proxyQualities.contains(quality), 'proxyQuality', quality);
-    await _set(
-      _keyProxyQuality,
-      quality,
-      () => state.copyWith(proxyQuality: quality),
-    );
-  }
-
-  Future<void> setCacheSizeMb(int mb) async {
-    _require(mb > 0 && mb <= 10000, 'cacheSizeMb', mb);
-    await _set(_keyCacheSizeMb, mb, () => state.copyWith(cacheSizeMb: mb));
-  }
-
-  Future<void> setHardwareDecoding(bool enabled) => _set(
-        _keyHardwareDecoding,
-        enabled,
-        () => state.copyWith(hardwareDecoding: enabled),
-      );
-  Future<void> setExperimentalAutoCaptions(bool enabled) => _set(
-        _keyExperimentalAutoCaptions,
-        enabled,
-        () => state.copyWith(experimentalAutoCaptions: enabled),
-      );
   Future<void> setExperimentalCloudSync(bool enabled) => _set(
         _keyExperimentalCloudSync,
         enabled,
         () => state.copyWith(experimentalCloudSync: enabled),
-      );
-  Future<void> setExperimentalAiBackgroundRemoval(bool enabled) => _set(
-        _keyExperimentalAiBackgroundRemoval,
-        enabled,
-        () => state.copyWith(experimentalAiBackgroundRemoval: enabled),
       );
   Future<void> setThemeMode(String mode) async {
     _require(_themes.contains(mode), 'themeMode', mode);

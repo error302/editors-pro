@@ -24,13 +24,17 @@ use super::{ExportResult, ExportSettings, ExportStage, VideoCodec};
 /// Convert RGBA pixel data to YUV420P planar format.
 ///
 /// This is the CPU fallback used when the ffmpeg scaler is unavailable.
-/// The conversion follows the BT.601 standard (same as libx264 default):
+/// The conversion is BT.709 limited-range — the same delivery
+/// encoding the swscale path is configured for (see
+/// `crate::decoder::color_scaler`), so the two paths cannot drift:
 ///
 /// ```text
-/// Y  =  0.257*R + 0.504*G + 0.098*B + 16
-/// Cb = -0.148*R - 0.291*G + 0.439*B + 128
-/// Cr =  0.439*R - 0.368*G - 0.071*B + 128
+/// Y  =  0.18260*R + 0.61424*G + 0.06200*B + 16
+/// Cb = -0.10067*R - 0.33851*G + 0.43922*B + 128
+/// Cr =  0.43922*R - 0.39899*G - 0.04024*B + 128
 /// ```
+/// (limited-range scaling folded in: Y×219/255, chroma×224/255 over
+/// the BT.709 primaries 0.2126/0.7152/0.0722.)
 ///
 /// Chroma subsampling averages 2×2 pixel blocks for Cb/Cr planes.
 pub fn convert_rgba_to_yuv420p(rgba: &[u8], width: u32, height: u32) -> Result<Vec<u8>, String> {
@@ -66,8 +70,8 @@ pub fn convert_rgba_to_yuv420p(rgba: &[u8], width: u32, height: u32) -> Result<V
             let g = rgba[idx + 1] as f32;
             let b = rgba[idx + 2] as f32;
 
-            let y = 0.257 * r + 0.504 * g + 0.098 * b + 16.0;
-            y_plane[row * w + col] = y.clamp(0.0, 255.0) as u8;
+            let y = 0.18260 * r + 0.61424 * g + 0.06200 * b + 16.0;
+            y_plane[row * w + col] = y.clamp(0.0, 255.0).round() as u8;
         }
     }
 
@@ -93,12 +97,12 @@ pub fn convert_rgba_to_yuv420p(rgba: &[u8], width: u32, height: u32) -> Result<V
             let r = r_sum / 4.0;
             let g = g_sum / 4.0;
             let b = b_sum / 4.0;
-            let cb = -0.148 * r - 0.291 * g + 0.439 * b + 128.0;
-            let cr = 0.439 * r - 0.368 * g - 0.071 * b + 128.0;
+            let cb = -0.10067 * r - 0.33851 * g + 0.43922 * b + 128.0;
+            let cr = 0.43922 * r - 0.39899 * g - 0.04024 * b + 128.0;
 
             let uv_idx = (row / 2) * (w / 2) + col / 2;
-            cb_plane[uv_idx] = cb.clamp(0.0, 255.0) as u8;
-            cr_plane[uv_idx] = cr.clamp(0.0, 255.0) as u8;
+            cb_plane[uv_idx] = cb.clamp(0.0, 255.0).round() as u8;
+            cr_plane[uv_idx] = cr.clamp(0.0, 255.0).round() as u8;
         }
     }
 
@@ -124,6 +128,7 @@ fn build_yuv420p_frame(
     let mut frame = ffmpeg::frame::Video::new(ffmpeg::format::Pixel::YUV420P, width, height);
 
     frame.set_pts(Some(pts));
+    crate::decoder::color_scaler::tag_delivery_frame(&mut frame);
 
     // Copy Y plane
     let y_src = &yuv_data[..y_size];
@@ -191,7 +196,7 @@ struct RgbaYuvScaler {
 #[cfg(feature = "ffmpeg")]
 impl RgbaYuvScaler {
     fn new(width: u32, height: u32) -> Option<Self> {
-        let context = ffmpeg::software::scaling::Context::get(
+        let mut context = ffmpeg::software::scaling::Context::get(
             ffmpeg::format::Pixel::RGBA,
             width,
             height,
@@ -201,6 +206,17 @@ impl RgbaYuvScaler {
             ffmpeg::software::scaling::Flags::BILINEAR,
         )
         .ok()?;
+        // A raw Context::get scaler encodes BT.601 limited; pin the
+        // delivery matrix explicitly so swscale output, the scalar
+        // fallback and the tagged bitstream all agree on BT.709
+        // limited (see decoder::color_scaler).
+        crate::decoder::color_scaler::configure_scaler(
+            &mut context,
+            crate::decoder::color_scaler::COEFFS_BT709,
+            true,
+            crate::decoder::color_scaler::DELIVERY_COEFFS,
+            crate::decoder::color_scaler::DELIVERY_FULL_RANGE,
+        );
         Some(Self {
             context,
             input: ffmpeg::frame::Video::new(ffmpeg::format::Pixel::RGBA, width, height),
@@ -239,6 +255,7 @@ impl RgbaYuvScaler {
             .run(&self.input, &mut output)
             .map_err(|e| format!("RGBA→YUV420P scale failed: {e}"))?;
         output.set_pts(Some(pts));
+        crate::decoder::color_scaler::tag_delivery_frame(&mut output);
         Ok(output)
     }
 }
@@ -348,6 +365,9 @@ impl VideoEncoder {
         encoder.set_frame_rate(Some(ffmpeg::Rational::new(self.settings.fps as i32, 1)));
         encoder.set_bit_rate(self.settings.bitrate_kbps as usize * 1000);
         encoder.set_format(ffmpeg::format::Pixel::YUV420P);
+        // Tag BT.709 limited so the stream declares the matrix the
+        // scaler actually encoded with (see decoder::color_scaler).
+        crate::decoder::color_scaler::tag_encoder(&mut encoder);
 
         // Set time_base to match frame rate (standard practice)
         let time_base = ffmpeg::Rational::new(1, self.settings.fps as i32);
@@ -719,7 +739,7 @@ mod tests {
         let yuv = convert_rgba_to_yuv420p(&rgba, width, height).unwrap();
 
         let y_size = (width * height) as usize;
-        // Y for black should be 16 (BT.601 limited range)
+        // Y for black should be 16 (BT.709 limited range)
         assert_eq!(yuv[0], 16, "Y for black should be 16 (limited range)");
         // Cb for black should be 128
         assert_eq!(yuv[y_size], 128, "Cb for black should be 128");
@@ -737,7 +757,7 @@ mod tests {
 
         let yuv = convert_rgba_to_yuv420p(&rgba, width, height).unwrap();
 
-        // Y for white should be 235 (BT.601 limited range)
+        // Y for white should be 235 (BT.709 limited range)
         assert_eq!(yuv[0], 235, "Y for white should be 235 (limited range)");
     }
 
@@ -1069,6 +1089,20 @@ pub struct AudioEncoder {
     sample_buffer: PendingSamples,
     /// Number of samples per channel per AAC frame (typically 1024).
     frame_size: usize,
+    /// AAC encoder priming delay in samples per channel, read from
+    /// `AVCodecContext.initial_padding` at open (1024 for the bundled
+    /// native AAC encoder). Compensation is *signalling*, handled by
+    /// libavcodec + the muxer, not sample trimming: the encoder stamps
+    /// the first packet with `pts = frame_pts - initial_padding`, the
+    /// MP4/MOV muxer turns that negative start into an edit list
+    /// (`elst`, media_time = delay), and demuxers/decoders that honour
+    /// edit lists skip the priming samples — measured onset offset
+    /// 0 samples (see `aac_encoder_delay_is_signalled_and_trimmed_on_decode`
+    /// in `engine/tests/audio_channel_test.rs`). Players that ignore
+    /// edit lists hear the audio ~`encoder_delay_samples` late
+    /// (~21 ms at 48 kHz); that variance is a player property, not
+    /// fixable in the bitstream without discarding coded audio.
+    encoder_delay_samples: i64,
 }
 
 #[cfg(feature = "ffmpeg")]
@@ -1098,6 +1132,7 @@ impl AudioEncoder {
             next_pts: 0,
             sample_buffer: PendingSamples::new(),
             frame_size: 1024, // AAC standard frame size
+            encoder_delay_samples: 0,
         })
     }
 
@@ -1167,13 +1202,19 @@ impl AudioEncoder {
             1024
         };
 
+        // Encoder priming delay (ffmpeg-next exposes no getter, so read
+        // the raw context field). This is the value the encoder uses to
+        // stamp the first packet negative; see the field documentation.
+        self.encoder_delay_samples = unsafe { (*encoder.as_ptr()).initial_padding as i64 };
+
         // Set stream parameters from encoder
         stream.set_parameters(&encoder);
 
         log::info!(
-            "Audio encoder opened: stream={}, frame_size={}",
+            "Audio encoder opened: stream={}, frame_size={}, encoder_delay={} samples (signalled via first packet pts / edit list)",
             stream_idx,
             self.frame_size,
+            self.encoder_delay_samples,
         );
 
         self.encoder = Some(encoder);
@@ -1292,6 +1333,13 @@ impl AudioEncoder {
     /// Get the number of samples buffered but not yet encoded.
     pub fn buffered_sample_count(&self) -> usize {
         self.sample_buffer.len()
+    }
+
+    /// AAC priming delay in samples per channel (0 until `add_stream`
+    /// opens the encoder). See the field documentation for how the
+    /// delay is compensated (edit-list signalling).
+    pub fn encoder_delay_samples(&self) -> i64 {
+        self.encoder_delay_samples
     }
 
     /// Build an FLTP planar audio frame from f32 interleaved samples.
@@ -1510,6 +1558,8 @@ impl MuxedEncoder {
         video_encoder.set_frame_rate(Some(ffmpeg::Rational::new(self.settings.fps as i32, 1)));
         video_encoder.set_bit_rate(self.settings.bitrate_kbps as usize * 1000);
         video_encoder.set_format(ffmpeg::format::Pixel::YUV420P);
+        // Tag BT.709 limited (see decoder::color_scaler).
+        crate::decoder::color_scaler::tag_encoder(&mut video_encoder);
         let video_time_base = ffmpeg::Rational::new(1, self.settings.fps as i32);
         video_encoder.set_time_base(video_time_base);
         video_stream.set_time_base(video_time_base);

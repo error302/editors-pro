@@ -19,16 +19,21 @@ import '../providers/editor_provider.dart';
 /// Scope, stated honestly in the UI: the switch applies to the whole
 /// timeline. Track visibility/mute are per-track flags in the engine, so
 /// this panel does not record time-based live cuts; build those by
-/// splitting clips and toggling track visibility by hand. There is also
-/// no audio cross-correlation sync here: angles are expected to already
-/// sit at the same timeline positions (import them aligned, or slip them
-/// into place first).
+/// splitting clips and toggling track visibility by hand.
+///
+/// "Sync angles by audio" aligns the two most relevant angle tracks by
+/// waveform cross-correlation (the separate-recorders workflow): the
+/// engine measures the offset over an overlapping window and shifts the
+/// target angle's clips in one undoable step. It refuses — and moves
+/// nothing — when the audio does not match confidently (e.g. silence).
 class MulticamSwitcher extends StatelessWidget {
   const MulticamSwitcher({
     required this.angles,
     required this.activeAngleIndex,
     required this.onSwitchAngle,
     this.isSwitching = false,
+    this.onSyncByAudio,
+    this.isSyncingAudio = false,
     super.key,
   });
 
@@ -41,6 +46,12 @@ class MulticamSwitcher extends StatelessWidget {
   /// True while a switch is being applied to the engine; tiles are
   /// disabled so rapid taps cannot issue overlapping toggles.
   final bool isSwitching;
+
+  /// "Sync angles by audio" action, or null to hide the button.
+  final VoidCallback? onSyncByAudio;
+
+  /// True while an audio-sync measurement/shift is in flight.
+  final bool isSyncingAudio;
 
   @override
   Widget build(BuildContext context) {
@@ -190,7 +201,34 @@ class MulticamSwitcher extends StatelessWidget {
             },
           ),
         ),
-        const SizedBox(height: AppTheme.spacing8),
+        if (onSyncByAudio != null) ...[
+          SizedBox(
+            width: double.infinity,
+            child: OutlinedButton.icon(
+              onPressed: isSyncingAudio ? null : onSyncByAudio,
+              icon: isSyncingAudio
+                  ? const SizedBox(
+                      width: 16,
+                      height: 16,
+                      child: CircularProgressIndicator(strokeWidth: 2),
+                    )
+                  : const Icon(Icons.sync, size: 18),
+              label: Text(
+                  isSyncingAudio ? 'Listening…' : 'Sync angles by audio'),
+            ),
+          ),
+          const SizedBox(height: AppTheme.spacing4),
+          Text(
+            'Aligns the active angle with the next angle by matching '
+            'their recorded audio waveforms, then shifts that angle\'s '
+            'clips in one undoable step. Refuses to guess when the '
+            'audio does not match (e.g. silence).',
+            style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                  color: AppTheme.textSecondary,
+                ),
+          ),
+          const SizedBox(height: AppTheme.spacing8),
+        ],
         Container(
           padding: const EdgeInsets.all(AppTheme.spacing8),
           decoration: BoxDecoration(
@@ -231,6 +269,49 @@ class MulticamPanel extends ConsumerStatefulWidget {
 
 class _MulticamPanelState extends ConsumerState<MulticamPanel> {
   bool _switching = false;
+  bool _syncingAudio = false;
+
+  /// Sync by audio: reference = the live (visible) angle, target =
+  /// the selected clip's track when it is another angle, else the
+  /// first other angle track. The provider measures the offset in
+  /// the engine and shifts the target's clips in one undo step, or
+  /// refuses (moving nothing) when confidence is too low.
+  Future<void> _syncByAudio(List<TrackModel> videoTracks) async {
+    if (_syncingAudio) return;
+    final activeIndex = videoTracks.indexWhere((track) => track.visible);
+    final reference =
+        videoTracks[activeIndex >= 0 ? activeIndex : 0];
+    String? targetId;
+    final selectedClipId = ref.read(editorProvider).selectedClipId;
+    if (selectedClipId != null) {
+      for (final track in videoTracks) {
+        if (track.id != reference.id &&
+            track.clips.any((clip) => clip.id == selectedClipId)) {
+          targetId = track.id;
+          break;
+        }
+      }
+    }
+    final target = videoTracks
+        .firstWhere((track) => track.id == targetId,
+            orElse: () => videoTracks.firstWhere(
+                (track) => track.id != reference.id,
+                orElse: () => reference))
+        .id;
+    setState(() => _syncingAudio = true);
+    final message = await ref.read(editorProvider.notifier).syncMulticamByAudio(
+          referenceTrackId: reference.id,
+          targetTrackId: target,
+        );
+    if (!mounted) return;
+    setState(() => _syncingAudio = false);
+    final text = message ??
+        ref.read(editorProvider).lastError ??
+        'Audio sync failed.';
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text(text), duration: const Duration(seconds: 4)),
+    );
+  }
 
   Future<void> _switchTo(String trackId) async {
     if (_switching) return;
@@ -302,6 +383,8 @@ class _MulticamPanelState extends ConsumerState<MulticamPanel> {
         activeAngleIndex: activeIndex,
         isSwitching: _switching,
         onSwitchAngle: (index) => _switchTo(videoTracks[index].id),
+        onSyncByAudio: () => _syncByAudio(videoTracks),
+        isSyncingAudio: _syncingAudio,
       ),
     );
   }

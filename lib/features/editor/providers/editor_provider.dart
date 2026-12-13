@@ -6,11 +6,14 @@ import 'dart:developer' as developer;
 import 'package:editors_pro/src/rust/api/bridge_api.dart'
     show
         EditorsProEngineApi,
+        AutoBalanceParams,
         BridgeProjectSettings,
+        ColorMatchParams,
         BridgeSpeedCurve,
         BridgeSpeedSegment,
         ClipInfo,
         EffectInfo,
+        FootageInterpretationInfo,
         FilterTypeInfo,
         FilterPresetInfo,
         FontInfo,
@@ -48,6 +51,7 @@ class EditorState {
     this.lastError,
     this.isAudioPlaying = false,
     this.masterVolume = 1.0,
+    this.loudnessTargetLufs,
     this.isDecodingFrame = false,
     this.gpuAvailable = false,
     this.gpuInfo,
@@ -78,6 +82,11 @@ class EditorState {
   /// Master volume level for audio playback (0.0 to 1.0)
   final double masterVolume;
 
+  /// Loudness-normalization target in LUFS for the shared mix
+  /// (preview + export), or null (Off). Persisted by the engine in
+  /// the project settings, like [masterVolume].
+  final double? loudnessTargetLufs;
+
   /// Whether the editor is currently fetching frames in the playback loop
   final bool isDecodingFrame;
 
@@ -103,6 +112,7 @@ class EditorState {
   final bool showAudioMeterBridge;
 
   static const Object _selectionUnchanged = Object();
+  static const Object _loudnessTargetUnchanged = Object();
 
   EditorState copyWith({
     bool? isPlaying,
@@ -122,6 +132,7 @@ class EditorState {
     bool clearError = false,
     bool? isAudioPlaying,
     double? masterVolume,
+    Object? loudnessTargetLufs = _loudnessTargetUnchanged,
     bool? isDecodingFrame,
     bool? gpuAvailable,
     GpuInfo? gpuInfo,
@@ -153,6 +164,10 @@ class EditorState {
       lastError: clearError ? null : (lastError ?? this.lastError),
       isAudioPlaying: isAudioPlaying ?? this.isAudioPlaying,
       masterVolume: masterVolume ?? this.masterVolume,
+      loudnessTargetLufs: identical(
+              loudnessTargetLufs, _loudnessTargetUnchanged)
+          ? this.loudnessTargetLufs
+          : loudnessTargetLufs as double?,
       isDecodingFrame: isDecodingFrame ?? this.isDecodingFrame,
       gpuAvailable: gpuAvailable ?? this.gpuAvailable,
       gpuInfo: clearGpuInfo ? null : (gpuInfo ?? this.gpuInfo),
@@ -465,11 +480,27 @@ class EditorNotifier extends StateNotifier<EditorState> {
   /// square the gain in preview. The engine push is fire-and-forget
   /// because the fader fires continuously while dragging; failures are
   /// logged and the next sync from the engine re-reads the stored value.
+  /// Serializes master/loudness engine pushes in call order, so a rapid
+  /// drag cannot land out of order in the engine and a project save can
+  /// await every accepted push before serializing (see
+  /// [flushPendingMixerEdits]). Pushes still swallow their own errors
+  /// (logged, reconciled by the next engine sync), so the chain itself
+  /// never fails.
+  Future<void> _mixerPushQueue = Future<void>.value();
+
+  void _queueMixerPush(Future<void> Function() push) {
+    _mixerPushQueue = _mixerPushQueue.then((_) => push());
+  }
+
+  /// Awaited by project save/export paths: every master/loudness change
+  /// accepted by the UI has reached the engine before state is serialized.
+  Future<void> flushPendingMixerEdits() => _mixerPushQueue;
+
   void setMasterVolume(double volume) {
     final clamped = volume.clamp(0.0, 1.0);
     state = state.copyWith(masterVolume: clamped);
     if (_engineReady) {
-      unawaited(_pushMasterVolumeToEngine(clamped));
+      _queueMixerPush(() => _pushMasterVolumeToEngine(clamped));
     }
   }
 
@@ -478,6 +509,47 @@ class EditorNotifier extends StateNotifier<EditorState> {
       await _api.setMasterVolume(volume: volume);
     } catch (e) {
       developer.log('setMasterVolume engine sync failed: $e',
+          name: 'EditorNotifier');
+    }
+  }
+
+  /// Set the loudness-normalization target (LUFS, null = Off).
+  ///
+  /// Mirrors [setMasterVolume]: the engine persists the target in
+  /// the project settings and applies one gain after the master
+  /// fader in the shared preview/export mix, so Dart applies no
+  /// gain of its own. Finite values clamp to the engine's
+  /// −40…−8 LUFS window; the push is fire-and-forget (the target
+  /// changes on discrete picker taps, not drags) with failures
+  /// logged for the next sync to reconcile.
+  void setLoudnessTarget(double? targetLufs) {
+    final sanitized = targetLufs?.clamp(-40.0, -8.0).toDouble();
+    state = state.copyWith(loudnessTargetLufs: sanitized);
+    if (_engineReady) {
+      _queueMixerPush(() => _pushLoudnessTargetToEngine(sanitized));
+    }
+  }
+
+  /// Awaited variant of the loudness push for callers that must not
+  /// race the engine write (export start reads the persisted
+  /// setting). Queued behind any earlier mixer pushes so the persisted
+  /// setting is the latest one the UI accepted. Failures are logged,
+  /// matching the fire-and-forget push — the next engine sync
+  /// reconciles state.
+  Future<void> syncLoudnessTargetToEngine() async {
+    if (!_engineReady) return;
+    final target = state.loudnessTargetLufs;
+    final queued =
+        _mixerPushQueue.then((_) => _pushLoudnessTargetToEngine(target));
+    _mixerPushQueue = queued;
+    await queued;
+  }
+
+  Future<void> _pushLoudnessTargetToEngine(double? targetLufs) async {
+    try {
+      await _api.setLoudnessTargetLufs(targetLufs: targetLufs);
+    } catch (e) {
+      developer.log('setLoudnessTarget engine sync failed: $e',
           name: 'EditorNotifier');
     }
   }
@@ -791,6 +863,7 @@ class EditorNotifier extends StateNotifier<EditorState> {
     String clipId, {
     double? volume,
     bool? muted,
+    bool? pitchLock,
   }) async {
     if (state.isExporting ||
         state.isImporting ||
@@ -798,10 +871,45 @@ class EditorNotifier extends StateNotifier<EditorState> {
       return;
     }
     try {
-      await _api.setClipAudio(clipId: clipId, volume: volume, muted: muted);
+      await _api.setClipAudio(
+          clipId: clipId, volume: volume, muted: muted, pitchLock: pitchLock);
       await _finishClipEdit(selectedClipId: clipId);
     } catch (error) {
       state = state.copyWith(lastError: 'Could not change clip audio: $error');
+    }
+  }
+
+  /// Set per-clip "interpret footage" overrides and resync. Values
+  /// are the engine's serde strings ('auto' defers to detected
+  /// tags); [fps] null = Auto. Mirrors [setClipAudio]'s contract:
+  /// silently ignored for locked/missing clips, errors surface in
+  /// `lastError` instead of diverging the UI silently.
+  Future<void> setClipInterpretation(
+    String clipId, {
+    required String matrix,
+    required String range,
+    required String rotation,
+    required double? fps,
+  }) async {
+    if (state.isExporting ||
+        state.isImporting ||
+        _editableClip(clipId) == null) {
+      return;
+    }
+    try {
+      await _api.setClipInterpretation(
+        clipId: clipId,
+        interpretation: FootageInterpretationInfo(
+          colorMatrix: matrix,
+          colorRange: range,
+          rotation: rotation,
+          fps: fps,
+        ),
+      );
+      await _finishClipEdit(selectedClipId: clipId);
+    } catch (error) {
+      state = state.copyWith(
+          lastError: 'Could not interpret footage: $error');
     }
   }
 
@@ -1051,13 +1159,24 @@ class EditorNotifier extends StateNotifier<EditorState> {
 
   // ─── Audio Bridge Operations ──────────────────────────────────────
 
+  /// Sync the Dart project model after a track-flag engine write.
+  ///
+  /// Timeline headers and the inspector read track volume/mute/lock/
+  /// visibility from the project model, so an engine-only write left
+  /// those controls showing (and toggling from) stale values until an
+  /// unrelated clip edit happened to re-sync.
+  Future<void> _syncProjectAfterTrackChange() async {
+    await _ref.read(projectProvider.notifier).syncFromEngine();
+    _refreshEngineState();
+  }
+
   /// Set the volume level for a track via the Rust engine.
   Future<void> setTrackVolume(String trackId, double volume) async {
     if (!_engineReady) return;
     try {
       final api = _api;
       await api.setTrackVolume(trackId: trackId, volume: volume);
-      _refreshEngineState();
+      await _syncProjectAfterTrackChange();
     } catch (e) {
       developer.log('setTrackVolume failed: $e', name: 'EditorNotifier');
       state = state.copyWith(lastError: 'Set volume failed: $e');
@@ -1071,7 +1190,7 @@ class EditorNotifier extends StateNotifier<EditorState> {
     try {
       final api = _api;
       await api.setTrackMuted(trackId: trackId, muted: muted);
-      _refreshEngineState();
+      await _syncProjectAfterTrackChange();
     } catch (e) {
       developer.log('setTrackMuted failed: $e', name: 'EditorNotifier');
       state = state.copyWith(lastError: 'Set mute failed: $e');
@@ -1084,7 +1203,7 @@ class EditorNotifier extends StateNotifier<EditorState> {
     try {
       final api = _api;
       await api.setTrackLocked(trackId: trackId, locked: locked);
-      _refreshEngineState();
+      await _syncProjectAfterTrackChange();
     } catch (e) {
       developer.log('setTrackLocked failed: $e', name: 'EditorNotifier');
       state = state.copyWith(lastError: 'Set lock failed: $e');
@@ -1097,7 +1216,7 @@ class EditorNotifier extends StateNotifier<EditorState> {
     try {
       final api = _api;
       await api.toggleTrackVisibility(trackId: trackId);
-      _refreshEngineState();
+      await _syncProjectAfterTrackChange();
     } catch (e) {
       developer.log('toggleTrackVisibility failed: $e', name: 'EditorNotifier');
       state = state.copyWith(lastError: 'Toggle visibility failed: $e');
@@ -1105,6 +1224,12 @@ class EditorNotifier extends StateNotifier<EditorState> {
   }
 
   bool _switchingMulticamAngle = false;
+  bool _syncingMulticamAudio = false;
+
+  /// Minimum normalised-correlation confidence for multicam audio
+  /// sync. Below this the waveforms are treated as unrelated and
+  /// sync is refused rather than guessed (mirrors the engine gate).
+  static const double multicamSyncMinConfidence = 0.3;
 
   /// Make [trackId] the active multicam angle for the whole timeline.
   ///
@@ -1176,6 +1301,100 @@ class EditorNotifier extends StateNotifier<EditorState> {
       return true;
     } finally {
       _switchingMulticamAngle = false;
+    }
+  }
+
+  /// Sync [targetTrackId] to [referenceTrackId] by audio
+  /// cross-correlation (the standard separate-recorders workflow).
+  ///
+  /// Analysis happens in the engine (`estimateMulticamAudioSync`);
+  /// on a confident match the target track's clips are shifted by
+  /// the measured delta as ONE engine undo step
+  /// (`shiftTrackClips`). Below [multicamSyncMinConfidence] the
+  /// shift is refused with an honest message — nothing is moved.
+  /// Returns a human-readable result message on success, null on
+  /// refusal/failure (with [EditorState.lastError] set).
+  Future<String?> syncMulticamByAudio({
+    required String referenceTrackId,
+    required String targetTrackId,
+  }) async {
+    if (_syncingMulticamAudio) return null;
+    if (!_engineReady) {
+      state = state.copyWith(
+          lastError: 'The editing engine is not ready. Reopen the project.');
+      return null;
+    }
+    if (referenceTrackId == targetTrackId) {
+      state = state.copyWith(
+          lastError: 'Choose two different angle tracks to sync.');
+      return null;
+    }
+    _syncingMulticamAudio = true;
+    try {
+      final api = _api;
+      final estimate = await api.estimateMulticamAudioSync(
+        referenceTrackId: referenceTrackId,
+        targetTrackId: targetTrackId,
+      );
+      if (estimate.confidence < multicamSyncMinConfidence) {
+        state = state.copyWith(
+          lastError: 'Audio sync refused: the two angles\' audio does '
+              'not match confidently (confidence '
+              '${estimate.confidence.toStringAsFixed(2)}, minimum '
+              '${multicamSyncMinConfidence.toStringAsFixed(2)} required). '
+              'Align the angles by hand instead of guessing.',
+        );
+        return null;
+      }
+      if (estimate.shiftMs != 0) {
+        await api.shiftTrackClips(
+          trackId: targetTrackId,
+          shiftMs: estimate.shiftMs,
+        );
+      }
+      await _ref.read(projectProvider.notifier).syncFromEngine();
+      _refreshEngineState();
+      notifyRenderChanged();
+      state = state.copyWith(
+        clearError: true,
+        selectedClipId: state.selectedClipId,
+        selectedTrackId: state.selectedTrackId,
+      );
+      if (estimate.shiftMs == 0) {
+        return 'Angles are already in sync by audio.';
+      }
+      final seconds = (estimate.shiftMs.abs() / 1000).toStringAsFixed(3);
+      final direction = estimate.shiftMs > 0 ? 'later' : 'earlier';
+      return 'Angle shifted $direction by ${seconds}s to match '
+          'audio — applied. Undo available.';
+    } catch (e) {
+      developer.log('syncMulticamByAudio failed: $e', name: 'EditorNotifier');
+      state = state.copyWith(lastError: 'Audio sync failed: $e');
+      return null;
+    } finally {
+      _syncingMulticamAudio = false;
+    }
+  }
+
+  /// Toggle frame-blend slow motion on a clip via the engine.
+  /// Returns false (and records `lastError`) on rejection so the
+  /// inspector toggle can revert instead of diverging.
+  Future<bool> setClipFrameBlendSlowmo(String clipId, bool enabled) async {
+    if (!_engineReady) {
+      state = state.copyWith(lastError: 'Editing engine is not ready');
+      return false;
+    }
+    try {
+      final api = _api;
+      await api.setClipFrameBlendSlowmo(clipId: clipId, enabled: enabled);
+      await _effectsChanged();
+      return true;
+    } catch (e) {
+      developer.log('setClipFrameBlendSlowmo failed: $e',
+          name: 'EditorNotifier');
+      state = state.copyWith(
+          lastError: 'Set slow-motion frame blend failed: $e');
+      return false;
     }
   }
 
@@ -1387,6 +1606,175 @@ class EditorNotifier extends StateNotifier<EditorState> {
     }
   }
 
+  // ─── One-tap auto-enhancements ─────────────────────────────────────
+  //
+  // Both apply paths write the engine-derived params as *new*
+  // Temperature/Saturation/Contrast/Brightness filter effects on the
+  // target clip (appended after any existing grade, which the
+  // engine's composed-frame measurement already accounts for).
+  // Near-neutral params are skipped so re-tapping a matched clip
+  // adds nothing. Each add/set is an engine timeline command, so
+  // undo works — one undo step per underlying operation (up to
+  // eight for a full color match when nothing is skipped), not a
+  // single composite step; there is no macro-command in the engine.
+
+  /// Clip a one-tap enhancement should target: the selection, else
+  /// the first unlocked visible video clip under the playhead
+  /// (mirrors the Effects panel's target logic).
+  String? _autoEnhanceTargetClipId() {
+    final selected = state.selectedClipId;
+    if (selected != null) return selected;
+    final project = _ref.read(currentProjectProvider);
+    if (project == null) return null;
+    final timeMs = state.currentTimeMs;
+    for (final track in project.tracks) {
+      if (track.trackType != TrackType.video || track.locked || !track.visible) {
+        continue;
+      }
+      for (final clip in track.clips) {
+        if (!clip.locked &&
+            timeMs >= clip.startMs &&
+            timeMs < clip.startMs + clip.durationMs) {
+          return clip.id;
+        }
+      }
+    }
+    return null;
+  }
+
+  /// Add one filter effect (engine defaults, no library amount
+  /// scaling) and set its single parameter to [value].
+  Future<String> _addFilterParameter(
+    String clipId,
+    String filterTypeName,
+    String paramName,
+    double value,
+  ) async {
+    final effect = await _api.addEffect(
+      clipId: clipId,
+      filterTypeName: filterTypeName,
+    );
+    try {
+      await _api.setEffectParameter(
+        clipId: clipId,
+        effectId: effect.id,
+        paramName: paramName,
+        value: value,
+      );
+    } catch (e) {
+      // Don't strand a default-valued effect behind a failed write.
+      try {
+        await _api.removeEffect(clipId: clipId, effectId: effect.id);
+      } catch (_) {
+        // The original failure is the one to surface.
+      }
+      rethrow;
+    }
+    return effect.id;
+  }
+
+  Future<void> _rollbackAddedEffects(
+      String clipId, List<String> effectIds) async {
+    for (final effectId in effectIds.reversed) {
+      try {
+        await _api.removeEffect(clipId: clipId, effectId: effectId);
+      } catch (e) {
+        developer.log('auto-enhance rollback failed for $effectId: $e',
+            name: 'EditorNotifier');
+      }
+    }
+  }
+
+  /// Match the selected clip's color to [referenceClipId]'s measured
+  /// stats. Returns the derived params on success (including the
+  /// near-neutral "already matches" case, which writes nothing), or
+  /// null with [EditorState.lastError] set on failure.
+  Future<ColorMatchParams?> applyColorMatch(String referenceClipId) async {
+    final targetClipId = state.selectedClipId;
+    if (!_engineReady || targetClipId == null) {
+      _effectError('Select a clip to match color to');
+      return null;
+    }
+    if (referenceClipId == targetClipId) {
+      _effectError('Choose a different reference clip');
+      return null;
+    }
+    final addedIds = <String>[];
+    try {
+      final params = await _api.matchClipColor(
+        referenceClipId: referenceClipId,
+        targetClipId: targetClipId,
+        atTimeMs: state.currentTimeMs,
+      );
+      // Order is part of the derivation (see engine auto_enhance):
+      // Temperature → Saturation → Contrast → Brightness.
+      if (params.temperature.abs() >= 0.005) {
+        addedIds.add(await _addFilterParameter(
+            targetClipId, 'Temperature', 'temperature', params.temperature));
+      }
+      if ((params.saturation - 1).abs() >= 0.005) {
+        addedIds.add(await _addFilterParameter(
+            targetClipId, 'Saturation', 'saturation', params.saturation));
+      }
+      if (params.contrast.abs() >= 0.005) {
+        addedIds.add(await _addFilterParameter(
+            targetClipId, 'Contrast', 'contrast', params.contrast));
+      }
+      if (params.brightness.abs() >= 0.005) {
+        addedIds.add(await _addFilterParameter(
+            targetClipId, 'Brightness', 'brightness', params.brightness));
+      }
+      await _effectsChanged();
+      return params;
+    } catch (e) {
+      await _rollbackAddedEffects(targetClipId, addedIds);
+      _effectError('Color match failed: $e');
+      return null;
+    }
+  }
+
+  /// One-tap auto-balance of the selected (or playhead) clip toward
+  /// a 118/255 median luma. Returns the derived params on success
+  /// (including "already balanced", which writes nothing), or null
+  /// with [EditorState.lastError] set on failure.
+  Future<AutoBalanceParams?> applyAutoBalance() async {
+    if (!_engineReady) {
+      _effectError('Select a clip in an initialized editor');
+      return null;
+    }
+    final targetClipId = _autoEnhanceTargetClipId();
+    if (targetClipId == null) {
+      _effectError('Select a clip or move the playhead over a clip');
+      return null;
+    }
+    if (state.selectedClipId != targetClipId) {
+      selectClip(targetClipId);
+    }
+    final addedIds = <String>[];
+    try {
+      final params = await _api.autoBalanceClip(
+        clipId: targetClipId,
+        atTimeMs: state.currentTimeMs,
+      );
+      // Order is part of the derivation: Contrast (shadows lift)
+      // first, then Brightness closes the median gap.
+      if (params.shadowsLift) {
+        addedIds.add(await _addFilterParameter(
+            targetClipId, 'Contrast', 'contrast', params.contrast));
+      }
+      if (params.brightness.abs() >= 0.005) {
+        addedIds.add(await _addFilterParameter(
+            targetClipId, 'Brightness', 'brightness', params.brightness));
+      }
+      await _effectsChanged();
+      return params;
+    } catch (e) {
+      await _rollbackAddedEffects(targetClipId, addedIds);
+      _effectError('Auto balance failed: $e');
+      return null;
+    }
+  }
+
   void _focusSelectedVisualClip() {
     final project = _ref.read(currentProjectProvider);
     for (final track in project?.tracks ?? <TrackModel>[]) {
@@ -1476,6 +1864,9 @@ class EditorNotifier extends StateNotifier<EditorState> {
   // ─── Text Overlay Bridge Operations ────────────────────────────────
 
   /// Add a text clip to a track via the Rust engine.
+  ///
+  /// [styleExtras] carries background box / outline / shadow / animation
+  /// (see `TextClipProperties.styleExtras`); omit for a plain clip.
   Future<ClipInfo?> addTextClip({
     required String trackId,
     required String text,
@@ -1486,6 +1877,7 @@ class EditorNotifier extends StateNotifier<EditorState> {
     required double positionY,
     required int startMs,
     required int durationMs,
+    Map<String, dynamic>? styleExtras,
   }) async {
     if (!_engineReady) return null;
     try {
@@ -1500,6 +1892,7 @@ class EditorNotifier extends StateNotifier<EditorState> {
         positionY: positionY,
         startMs: startMs,
         durationMs: durationMs,
+        styleExtras: styleExtras,
       );
       await _syncDurationFromEngine();
       _refreshEngineState();
@@ -1543,6 +1936,7 @@ class EditorNotifier extends StateNotifier<EditorState> {
     String? colorHex,
     double? positionX,
     double? positionY,
+    Map<String, dynamic>? styleExtras,
   }) {
     final result = Completer<bool>();
     _textMutationQueue = _textMutationQueue.then((_) async {
@@ -1560,6 +1954,7 @@ class EditorNotifier extends StateNotifier<EditorState> {
           colorHex: colorHex,
           positionX: positionX,
           positionY: positionY,
+          styleExtras: styleExtras,
         );
         await _ref.read(projectProvider.notifier).syncFromEngine();
         _refreshEngineState();
@@ -1877,7 +2272,11 @@ class EditorNotifier extends StateNotifier<EditorState> {
     try {
       final info = await _api.getProjectInfo();
       if (info != null) {
-        state = state.copyWith(masterVolume: info.masterVolume.clamp(0.0, 1.0));
+        state = state.copyWith(
+          masterVolume: info.masterVolume.clamp(0.0, 1.0),
+          loudnessTargetLufs:
+              info.loudnessTargetLufs?.clamp(-40.0, -8.0).toDouble(),
+        );
       }
     } catch (e) {
       developer.log('syncMasterVolume failed: $e', name: 'EditorNotifier');

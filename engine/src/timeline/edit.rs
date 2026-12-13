@@ -17,17 +17,18 @@ pub enum ClipEditOperation {
 }
 
 /// Change one clip's contribution to the audio mix in one history entry.
+/// The tuple is `(volume, muted, pitch_lock)`.
 #[derive(Debug)]
 pub struct ClipAudioCommand {
     pub clip_id: String,
-    pub before: (f32, bool),
-    pub after: (f32, bool),
+    pub before: (f32, bool, bool),
+    pub after: (f32, bool, bool),
 }
 
 impl ClipAudioCommand {
-    fn apply(&self, timeline: &mut Timeline, value: (f32, bool)) -> Result<CommandResult, String> {
+    fn apply(&self, timeline: &mut Timeline, value: (f32, bool, bool)) -> Result<CommandResult, String> {
         let clip = timeline.find_clip_mut(&self.clip_id).ok_or("Clip not found")?;
-        (clip.volume, clip.muted) = value;
+        (clip.volume, clip.muted, clip.pitch_lock) = value;
         Ok(CommandResult {
             success: true,
             message: "Clip audio updated".into(),
@@ -47,6 +48,40 @@ impl Command for ClipAudioCommand {
 
     fn description(&self) -> String {
         "Change clip audio".into()
+    }
+}
+
+/// Toggle frame-blend slow motion on one clip in one history entry.
+#[derive(Debug)]
+pub struct ClipFrameBlendCommand {
+    pub clip_id: String,
+    pub before: bool,
+    pub after: bool,
+}
+
+impl ClipFrameBlendCommand {
+    fn apply(&self, timeline: &mut Timeline, value: bool) -> Result<CommandResult, String> {
+        let clip = timeline.find_clip_mut(&self.clip_id).ok_or("Clip not found")?;
+        clip.frame_blend_slowmo = value;
+        Ok(CommandResult {
+            success: true,
+            message: "Slow-motion frame blend updated".into(),
+            affected_clip_ids: vec![self.clip_id.clone()],
+        })
+    }
+}
+
+impl Command for ClipFrameBlendCommand {
+    fn execute(&mut self, timeline: &mut Timeline) -> Result<CommandResult, String> {
+        self.apply(timeline, self.after)
+    }
+
+    fn undo(&mut self, timeline: &mut Timeline) -> Result<CommandResult, String> {
+        self.apply(timeline, self.before)
+    }
+
+    fn description(&self) -> String {
+        "Toggle slow-motion frame blend".into()
     }
 }
 

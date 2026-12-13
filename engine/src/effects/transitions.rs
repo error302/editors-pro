@@ -11,7 +11,6 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "snake_case")]
 pub enum TransitionType {
-    Cut,
     Fade,
     Dissolve,
     WipeLeft,
@@ -44,6 +43,12 @@ pub enum TransitionType {
     Blinds,
     Checkerboard,
     CrossIris,
+    /// Unknown/newer transition types deserialize as `Cut` (instant switch
+    /// at the midpoint) so a project saved by a newer engine still opens
+    /// instead of failing the whole load on one unrecognised variant.
+    /// Must stay the last variant for serde's `other` fallback.
+    #[serde(other)]
+    Cut,
 }
 
 impl TransitionType {

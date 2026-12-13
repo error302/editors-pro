@@ -139,11 +139,23 @@ void main() {
     expect(editor.changedAudioClip, 'music');
     expect(editor.changedMute, false);
     final slider = find.byKey(const ValueKey('clip-audio-volume'));
-    await tester.ensureVisible(slider);
+    // Scroll the slider fully into the viewport: ensureVisible only
+    // brings its leading edge in, which can leave the centre (the tap
+    // target below) below the fold as the section grows.
+    await tester.scrollUntilVisible(slider, 120, scrollable: scrollable);
+    await tester.pumpAndSettle();
     expect(tester.widget<Slider>(slider).value, 0.6);
     await tester.tapAt(tester.getCenter(slider));
     await tester.pumpAndSettle();
     expect(editor.changedVolume, 1.0);
+    final pitchToggle = find.byKey(const ValueKey('clip-audio-pitch-lock'));
+    await tester.scrollUntilVisible(pitchToggle, 120, scrollable: scrollable);
+    await tester.pumpAndSettle();
+    expect(
+        tester.widget<SwitchListTile>(pitchToggle).value, isFalse);
+    await tester.tap(find.text('Keep pitch when slowed').hitTestable());
+    await tester.pumpAndSettle();
+    expect(editor.changedPitchLock, true);
     expect(tester.takeException(), isNull);
   });
 
@@ -233,16 +245,19 @@ class _Editor extends EditorNotifier {
   String? changedAudioClip;
   double? changedVolume;
   bool? changedMute;
+  bool? changedPitchLock;
 
   @override
   Future<void> setClipAudio(
     String clipId, {
     double? volume,
     bool? muted,
+    bool? pitchLock,
   }) async {
     changedAudioClip = clipId;
     changedVolume = volume ?? changedVolume;
     changedMute = muted ?? changedMute;
+    changedPitchLock = pitchLock ?? changedPitchLock;
   }
 
   String? duckingTrack;
@@ -273,6 +288,7 @@ class _Editor extends EditorNotifier {
     String? colorHex,
     double? positionX,
     double? positionY,
+    Map<String, dynamic>? styleExtras,
   }) async {
     // The overlay update is a partial patch: omitted fields keep their value,
     // so the fake must not clear what an earlier call saved.

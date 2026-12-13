@@ -315,6 +315,10 @@ class _Projects extends ProjectNotifier {
     int fileSizeBytes = 0,
     String? codec,
     int? bitrate,
+    double? detectedFps,
+    String detectedColorMatrix = '',
+    String detectedColorRange = '',
+    int detectedRotationDegrees = 0,
   }) async {
     final project = state.currentProject!;
     state = state.copyWith(

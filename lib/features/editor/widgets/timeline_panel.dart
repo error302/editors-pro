@@ -695,14 +695,31 @@ class _TimeRuler extends StatelessWidget {
     final totalWidth = durationMs * pixelsPerMs;
     final tickInterval = _calculateTickInterval();
 
-    return CustomPaint(
-      size: Size(totalWidth, _kToolbarHeight),
-      painter: _TimeRulerPainter(
-        durationMs: durationMs,
-        zoomLevel: zoomLevel,
-        tickInterval: tickInterval,
-        currentTimeMs: currentTimeMs,
-      ),
+    // Two stacked painters: the tick/label layer only repaints when
+    // duration/zoom change; the playhead line gets its own
+    // RepaintBoundary so 60fps playback updates don't relayout every
+    // tick label over the full timeline width.
+    return Stack(
+      children: [
+        CustomPaint(
+          size: Size(totalWidth, _kToolbarHeight),
+          painter: _TimeRulerPainter(
+            durationMs: durationMs,
+            zoomLevel: zoomLevel,
+            tickInterval: tickInterval,
+          ),
+        ),
+        RepaintBoundary(
+          child: CustomPaint(
+            size: Size(totalWidth, _kToolbarHeight),
+            painter: _PlayheadRulerPainter(
+              durationMs: durationMs,
+              zoomLevel: zoomLevel,
+              currentTimeMs: currentTimeMs,
+            ),
+          ),
+        ),
+      ],
     );
   }
 
@@ -728,13 +745,11 @@ class _TimeRulerPainter extends CustomPainter {
     required this.durationMs,
     required this.zoomLevel,
     required this.tickInterval,
-    required this.currentTimeMs,
   });
 
   final int durationMs;
   final double zoomLevel;
   final int tickInterval;
-  final int currentTimeMs;
 
   @override
   void paint(Canvas canvas, Size size) {
@@ -803,25 +818,48 @@ class _TimeRulerPainter extends CustomPainter {
       }
     }
 
-    // Playhead marker inside the ruler.
-    if (currentTimeMs >= 0 && currentTimeMs <= durationMs) {
-      final px = currentTimeMs * pixelsPerMs;
-      canvas.drawLine(
-        Offset(px, 0),
-        Offset(px, size.height),
-        Paint()
-          ..color = AppTheme.playheadColor
-          ..strokeWidth = 2,
-      );
-    }
   }
 
   @override
   bool shouldRepaint(covariant _TimeRulerPainter oldDelegate) =>
       durationMs != oldDelegate.durationMs ||
       zoomLevel != oldDelegate.zoomLevel ||
-      currentTimeMs != oldDelegate.currentTimeMs ||
       tickInterval != oldDelegate.tickInterval;
+}
+
+/// Playhead line for the ruler, painted in its own RepaintBoundary
+/// layer above the tick layer so playback updates don't repaint
+/// (and re-layout) every tick label.
+class _PlayheadRulerPainter extends CustomPainter {
+  const _PlayheadRulerPainter({
+    required this.durationMs,
+    required this.zoomLevel,
+    required this.currentTimeMs,
+  });
+
+  final int durationMs;
+  final double zoomLevel;
+  final int currentTimeMs;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    if (currentTimeMs < 0 || currentTimeMs > durationMs) return;
+    final px = currentTimeMs * AppConstants.timelinePixelsPerMs * zoomLevel;
+    if (px < 0 || px > size.width) return;
+    canvas.drawLine(
+      Offset(px, 0),
+      Offset(px, size.height),
+      Paint()
+        ..color = AppTheme.playheadColor
+        ..strokeWidth = 2,
+    );
+  }
+
+  @override
+  bool shouldRepaint(covariant _PlayheadRulerPainter oldDelegate) =>
+      durationMs != oldDelegate.durationMs ||
+      zoomLevel != oldDelegate.zoomLevel ||
+      currentTimeMs != oldDelegate.currentTimeMs;
 }
 
 /// Eager horizontal scrub recognizer for empty timeline areas.

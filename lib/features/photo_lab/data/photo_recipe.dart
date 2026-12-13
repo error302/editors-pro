@@ -77,7 +77,74 @@ PhotoCrop centeredCropForAspectRatio({
   );
 }
 
-enum PhotoMaskShape { radial, linear }
+enum PhotoMaskShape { radial, linear, brush }
+
+/// One painted point, as a fraction of the orientation-corrected
+/// original image (0..1 on both axes), mirroring the native brush
+/// field coordinates in `engine/src/photo_lab.rs`.
+class PhotoBrushPoint {
+  const PhotoBrushPoint(this.x, this.y);
+
+  final double x;
+  final double y;
+
+  bool get isValid => x.isFinite && y.isFinite && x >= 0 && x <= 1 && y >= 0 && y <= 1;
+
+  List<double> toJson() => [x, y];
+
+  @override
+  bool operator ==(Object other) =>
+      other is PhotoBrushPoint && other.x == x && other.y == y;
+
+  @override
+  int get hashCode => Object.hash(x, y);
+}
+
+/// One brush stroke: the polyline through [points] (a lone point is a
+/// single disc). [erase] strokes subtract from the mask's painted
+/// field (`paint * (1 - erase)` natively) instead of adding to it.
+/// Neutral (`erase == false`) is omitted from JSON.
+class PhotoBrushStroke {
+  const PhotoBrushStroke({required this.points, this.erase = false});
+
+  final List<PhotoBrushPoint> points;
+  final bool erase;
+
+  bool get isValid =>
+      points.isNotEmpty &&
+      points.length <= PhotoMask.maxBrushPoints &&
+      points.every((point) => point.isValid);
+
+  Map<String, Object> toJson() => {
+        if (erase) 'erase': true,
+        'points': points.map((point) => point.toJson()).toList(),
+      };
+
+  factory PhotoBrushStroke.fromJson(Object? value) {
+    if (value is! Map) throw const FormatException('Invalid photo brush stroke');
+    for (final key in value.keys) {
+      if (!{'erase', 'points'}.contains(key)) {
+        throw const FormatException('Unknown photo brush stroke field');
+      }
+    }
+    final erase = value['erase'] ?? false;
+    if (erase is! bool) throw const FormatException('Invalid brush erase flag');
+    final rawPoints = value['points'];
+    if (rawPoints is! List) throw const FormatException('Invalid brush points');
+    final points = <PhotoBrushPoint>[];
+    for (final entry in rawPoints) {
+      if (entry is! List || entry.length != 2 || entry[0] is! num || entry[1] is! num) {
+        throw const FormatException('Invalid brush point');
+      }
+      points.add(PhotoBrushPoint(
+          (entry[0] as num).toDouble(), (entry[1] as num).toDouble()));
+    }
+    final stroke = PhotoBrushStroke(
+        points: List<PhotoBrushPoint>.unmodifiable(points), erase: erase);
+    if (!stroke.isValid) throw const FormatException('Invalid photo brush stroke');
+    return stroke;
+  }
+}
 
 /// Exposure applied around a point in the orientation-corrected original.
 ///
@@ -100,17 +167,36 @@ class PhotoMask {
     this.contrast = 0,
     this.saturation = 0,
     this.warmth = 0,
+    this.strokes = const [],
   });
+
+  /// Caps mirrored by the native validator (total points per mask).
+  static const maxBrushStrokes = 64;
+  static const maxBrushPoints = 200;
 
   final PhotoMaskShape shape;
   final double centerX, centerY, size, angle, feather, exposure, opacity;
   final double contrast, saturation, warmth;
 
+  /// Paint/erase strokes for [PhotoMaskShape.brush] masks; for those,
+  /// [size] is the brush radius as a fraction of the original short
+  /// edge and [feather] its soft-edge fraction. Empty (and omitted
+  /// from JSON) for radial/linear masks and legacy recipes.
+  final List<PhotoBrushStroke> strokes;
+
   bool get isValid =>
       [centerX, centerY, feather, opacity].every((v) => v >= 0 && v <= 1) &&
-      size >= 0.05 &&
-      size <= 1 &&
+      (shape == PhotoMaskShape.brush
+          ? size >= 0.005 &&
+              size <= 0.5 &&
+              strokes.length <= maxBrushStrokes &&
+              strokes.fold<int>(0, (sum, s) => sum + s.points.length) <=
+                  maxBrushPoints &&
+              strokes.every((stroke) => stroke.isValid)
+          : size >= 0.05 && size <= 1 && strokes.isEmpty) &&
+      angle.isFinite &&
       angle.abs() <= 180 &&
+      exposure.isFinite &&
       exposure.abs() <= 3 &&
       [contrast, saturation, warmth].every((v) => v.isFinite && v.abs() <= 1);
 
@@ -126,6 +212,7 @@ class PhotoMask {
     double? contrast,
     double? saturation,
     double? warmth,
+    List<PhotoBrushStroke>? strokes,
   }) =>
       PhotoMask(
         shape: shape ?? this.shape,
@@ -139,6 +226,7 @@ class PhotoMask {
         contrast: contrast ?? this.contrast,
         saturation: saturation ?? this.saturation,
         warmth: warmth ?? this.warmth,
+        strokes: strokes == null ? this.strokes : List.unmodifiable(strokes),
       );
 
   Map<String, Object> toJson() => {
@@ -153,6 +241,8 @@ class PhotoMask {
         if (contrast != 0) 'contrast': contrast,
         if (saturation != 0) 'saturation': saturation,
         if (warmth != 0) 'warmth': warmth,
+        if (strokes.isNotEmpty)
+          'strokes': strokes.map((stroke) => stroke.toJson()).toList(),
       };
 
   factory PhotoMask.fromJson(Map<String, dynamic> json) {
@@ -170,6 +260,7 @@ class PhotoMask {
       final shape = switch (name) {
         'radial' => PhotoMaskShape.radial,
         'linear' => PhotoMaskShape.linear,
+        'brush' => PhotoMaskShape.brush,
         _ => throw const FormatException('Unknown photo mask shape'),
       };
       // Bounded adjustments are optional: legacy masks omit them and
@@ -180,6 +271,15 @@ class PhotoMask {
         if (value is num) return value.toDouble();
         throw FormatException('Invalid photo mask adjustment: $key');
       }
+
+      // Brush strokes are optional: legacy masks omit them.
+      final rawStrokes = json['strokes'];
+      final strokes = switch (rawStrokes) {
+        null => const <PhotoBrushStroke>[],
+        final List<dynamic> data => List<PhotoBrushStroke>.unmodifiable(
+            data.map(PhotoBrushStroke.fromJson)),
+        _ => throw const FormatException('Invalid photo brush strokes'),
+      };
 
       final mask = PhotoMask(
         shape: shape,
@@ -193,6 +293,7 @@ class PhotoMask {
         contrast: readAdjustment('contrast'),
         saturation: readAdjustment('saturation'),
         warmth: readAdjustment('warmth'),
+        strokes: strokes,
       );
       if (mask.isValid) return mask;
     }
@@ -695,6 +796,21 @@ class PhotoRecipe {
     this.cloneSpots = const [],
     this.curves = const PhotoCurves(),
     this.hsl = const PhotoHsl(),
+    this.fineRotate = 0,
+    this.perspectiveVertical = 0,
+    this.perspectiveHorizontal = 0,
+    this.temp = 0,
+    this.tint = 0,
+    this.sharpenAmount = 0,
+    this.sharpenRadius = 0,
+    this.sharpenThreshold = 0,
+    this.luminanceNr = 0,
+    this.colorNr = 0,
+    this.monoEnabled = false,
+    this.monoWeights = const [0, 0, 0, 0, 0, 0],
+    this.gradingShadows = const [0, 0, 0],
+    this.gradingMidtones = const [0, 0, 0],
+    this.gradingHighlights = const [0, 0, 0],
   });
 
   static const maxMasks = 8;
@@ -721,6 +837,43 @@ class PhotoRecipe {
   final List<PhotoCloneSpot> cloneSpots;
   final PhotoCurves curves;
   final PhotoHsl hsl;
+
+  /// Fine straighten angle in degrees (-45..45, neutral 0), applied
+  /// with the perspective warp before the crop rectangle natively.
+  final double fineRotate;
+
+  /// Keystone perspective (-1..1, neutral 0) in the original
+  /// (pre-quarter-turn) orientation.
+  final double perspectiveVertical;
+  final double perspectiveHorizontal;
+
+  /// White balance (-1..1, neutral 0; sliders show -100..100):
+  /// additional linear gains applied before legacy [warmth].
+  final double temp;
+  final double tint;
+
+  /// Detail group: unsharp sharpening (amount 0..2, radius selector
+  /// 0..1 small..large, threshold 0..1) and luminance/colour noise
+  /// reduction (0..1 each).
+  final double sharpenAmount;
+  final double sharpenRadius;
+  final double sharpenThreshold;
+  final double luminanceNr;
+  final double colorNr;
+
+  /// B&W mixer: weighted-luma mono conversion (R,G,B,Y,C,M weights,
+  /// -1..1 each) applied in linear light before tone/curves.
+  final bool monoEnabled;
+  final List<double> monoWeights;
+
+  /// Colour-grading zone tints (shadows/midtones/highlights, each
+  /// [r, g, b] in -1..1), applied in linear light by zone weight.
+  final List<double> gradingShadows;
+  final List<double> gradingMidtones;
+  final List<double> gradingHighlights;
+
+  static const monoWeightNames = ['R', 'G', 'B', 'Y', 'C', 'M'];
+  static const gradingZoneNames = ['Shadows', 'Midtones', 'Highlights'];
 
   bool get isValid =>
       crop.isValid &&
@@ -749,7 +902,68 @@ class PhotoRecipe {
       ].every((value) => value.isFinite && value.abs() <= 1) &&
       grain.isFinite &&
       grain >= 0 &&
-      grain <= 1;
+      grain <= 1 &&
+      fineRotate.isFinite &&
+      fineRotate.abs() <= 45 &&
+      [
+        perspectiveVertical,
+        perspectiveHorizontal,
+        temp,
+        tint,
+      ].every((value) => value.isFinite && value.abs() <= 1) &&
+      sharpenAmount.isFinite &&
+      sharpenAmount >= 0 &&
+      sharpenAmount <= 2 &&
+      [sharpenRadius, sharpenThreshold, luminanceNr, colorNr]
+          .every((value) => value.isFinite && value >= 0 && value <= 1) &&
+      monoWeights.length == 6 &&
+      monoWeights.every((value) => value.isFinite && value.abs() <= 1) &&
+      [gradingShadows, gradingMidtones, gradingHighlights].every((zone) =>
+          zone.length == 3 &&
+          zone.every((value) => value.isFinite && value.abs() <= 1));
+
+  bool get _gradingIsNeutral =>
+      gradingShadows.every((value) => value == 0) &&
+      gradingMidtones.every((value) => value == 0) &&
+      gradingHighlights.every((value) => value == 0);
+
+  bool get _monoWeightsAreNeutral =>
+      monoWeights.every((value) => value == 0);
+
+  /// Returns a copy carrying [source]'s adjustments (exposure/WB,
+  /// tone, detail, B&W, grading, curves, HSL) on this recipe's
+  /// image-specific geometry: crop, quarter turns, flips, fine
+  /// rotate, perspective, masks and clone spots stay with this
+  /// photo. This is the batch "sync adjustments" contract.
+  PhotoRecipe syncAdjustmentsFrom(PhotoRecipe source) => copyWith(
+        exposure: source.exposure,
+        contrast: source.contrast,
+        saturation: source.saturation,
+        warmth: source.warmth,
+        temp: source.temp,
+        tint: source.tint,
+        highlights: source.highlights,
+        shadows: source.shadows,
+        whites: source.whites,
+        blacks: source.blacks,
+        vibrance: source.vibrance,
+        clarity: source.clarity,
+        texture: source.texture,
+        vignette: source.vignette,
+        grain: source.grain,
+        sharpenAmount: source.sharpenAmount,
+        sharpenRadius: source.sharpenRadius,
+        sharpenThreshold: source.sharpenThreshold,
+        luminanceNr: source.luminanceNr,
+        colorNr: source.colorNr,
+        monoEnabled: source.monoEnabled,
+        monoWeights: source.monoWeights,
+        gradingShadows: source.gradingShadows,
+        gradingMidtones: source.gradingMidtones,
+        gradingHighlights: source.gradingHighlights,
+        curves: source.curves,
+        hsl: source.hsl,
+      );
 
   PhotoRecipe copyWith({
     PhotoCrop? crop,
@@ -773,6 +987,21 @@ class PhotoRecipe {
     List<PhotoCloneSpot>? cloneSpots,
     PhotoCurves? curves,
     PhotoHsl? hsl,
+    double? fineRotate,
+    double? perspectiveVertical,
+    double? perspectiveHorizontal,
+    double? temp,
+    double? tint,
+    double? sharpenAmount,
+    double? sharpenRadius,
+    double? sharpenThreshold,
+    double? luminanceNr,
+    double? colorNr,
+    bool? monoEnabled,
+    List<double>? monoWeights,
+    List<double>? gradingShadows,
+    List<double>? gradingMidtones,
+    List<double>? gradingHighlights,
   }) =>
       PhotoRecipe(
         crop: crop ?? this.crop,
@@ -798,6 +1027,31 @@ class PhotoRecipe {
             : List.unmodifiable(cloneSpots),
         curves: curves ?? this.curves,
         hsl: hsl ?? this.hsl,
+        fineRotate: fineRotate ?? this.fineRotate,
+        perspectiveVertical:
+            perspectiveVertical ?? this.perspectiveVertical,
+        perspectiveHorizontal:
+            perspectiveHorizontal ?? this.perspectiveHorizontal,
+        temp: temp ?? this.temp,
+        tint: tint ?? this.tint,
+        sharpenAmount: sharpenAmount ?? this.sharpenAmount,
+        sharpenRadius: sharpenRadius ?? this.sharpenRadius,
+        sharpenThreshold: sharpenThreshold ?? this.sharpenThreshold,
+        luminanceNr: luminanceNr ?? this.luminanceNr,
+        colorNr: colorNr ?? this.colorNr,
+        monoEnabled: monoEnabled ?? this.monoEnabled,
+        monoWeights: monoWeights == null
+            ? this.monoWeights
+            : List.unmodifiable(monoWeights),
+        gradingShadows: gradingShadows == null
+            ? this.gradingShadows
+            : List.unmodifiable(gradingShadows),
+        gradingMidtones: gradingMidtones == null
+            ? this.gradingMidtones
+            : List.unmodifiable(gradingMidtones),
+        gradingHighlights: gradingHighlights == null
+            ? this.gradingHighlights
+            : List.unmodifiable(gradingHighlights),
       );
 
   Map<String, Object> toJson() => {
@@ -824,6 +1078,29 @@ class PhotoRecipe {
           'clone_spots': cloneSpots.map((spot) => spot.toJson()).toList(),
         if (!curves.isIdentity) 'curves': curves.toJson(),
         if (!hsl.isNeutral) 'hsl': hsl.toJson(),
+        if (fineRotate != 0) 'fine_rotate': fineRotate,
+        if (perspectiveVertical != 0)
+          'perspective_vertical': perspectiveVertical,
+        if (perspectiveHorizontal != 0)
+          'perspective_horizontal': perspectiveHorizontal,
+        if (temp != 0) 'temp': temp,
+        if (tint != 0) 'tint': tint,
+        if (sharpenAmount != 0) 'sharpen_amount': sharpenAmount,
+        if (sharpenRadius != 0) 'sharpen_radius': sharpenRadius,
+        if (sharpenThreshold != 0) 'sharpen_threshold': sharpenThreshold,
+        if (luminanceNr != 0) 'luminance_nr': luminanceNr,
+        if (colorNr != 0) 'color_nr': colorNr,
+        if (monoEnabled) 'mono_enabled': true,
+        if (!_monoWeightsAreNeutral) 'mono_weights': monoWeights,
+        if (!_gradingIsNeutral)
+          'grading': {
+            if (gradingShadows.any((value) => value != 0))
+              'shadows': gradingShadows,
+            if (gradingMidtones.any((value) => value != 0))
+              'midtones': gradingMidtones,
+            if (gradingHighlights.any((value) => value != 0))
+              'highlights': gradingHighlights,
+          },
       };
 
   factory PhotoRecipe.fromJson(Map<String, dynamic> json) {
@@ -837,6 +1114,43 @@ class PhotoRecipe {
       if (value == null) return 0;
       if (value is num) return value.toDouble();
       throw FormatException('Invalid photo tone value: $name');
+    }
+
+    List<double> vectorValue(Object? value, int length, String name) {
+      if (value == null) return List<double>.filled(length, 0);
+      if (value is! List ||
+          value.length != length ||
+          value.any((entry) => entry is! num)) {
+        throw FormatException('Invalid photo vector value: $name');
+      }
+      return List<double>.unmodifiable(
+          value.map((entry) => (entry as num).toDouble()));
+    }
+
+    final monoFlag = json['mono_enabled'];
+    if (monoFlag != null && monoFlag is! bool) {
+      throw const FormatException('Invalid photo mono flag');
+    }
+    final gradingJson = json['grading'];
+    List<double> gradingZone(String name) => const [0, 0, 0];
+    var gradingShadows = gradingZone('shadows');
+    var gradingMidtones = gradingZone('midtones');
+    var gradingHighlights = gradingZone('highlights');
+    if (gradingJson != null) {
+      if (gradingJson is! Map) {
+        throw const FormatException('Invalid photo grading');
+      }
+      for (final key in gradingJson.keys) {
+        if (!{'shadows', 'midtones', 'highlights'}.contains(key)) {
+          throw const FormatException('Unknown photo grading zone');
+        }
+      }
+      gradingShadows =
+          vectorValue(gradingJson['shadows'], 3, 'grading.shadows');
+      gradingMidtones =
+          vectorValue(gradingJson['midtones'], 3, 'grading.midtones');
+      gradingHighlights =
+          vectorValue(gradingJson['highlights'], 3, 'grading.highlights');
     }
 
     final recipe = PhotoRecipe(
@@ -873,6 +1187,21 @@ class PhotoRecipe {
       },
       curves: PhotoCurves.fromJson(json['curves']),
       hsl: PhotoHsl.fromJson(json['hsl']),
+      fineRotate: toneValue('fine_rotate'),
+      perspectiveVertical: toneValue('perspective_vertical'),
+      perspectiveHorizontal: toneValue('perspective_horizontal'),
+      temp: toneValue('temp'),
+      tint: toneValue('tint'),
+      sharpenAmount: toneValue('sharpen_amount'),
+      sharpenRadius: toneValue('sharpen_radius'),
+      sharpenThreshold: toneValue('sharpen_threshold'),
+      luminanceNr: toneValue('luminance_nr'),
+      colorNr: toneValue('color_nr'),
+      monoEnabled: monoFlag == true,
+      monoWeights: vectorValue(json['mono_weights'], 6, 'mono_weights'),
+      gradingShadows: gradingShadows,
+      gradingMidtones: gradingMidtones,
+      gradingHighlights: gradingHighlights,
     );
     if (!recipe.isValid)
       throw const FormatException('Invalid photo edit recipe');

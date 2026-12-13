@@ -51,6 +51,9 @@ const _lookCollections = <String, Set<String>>{
     'punchy_social',
     'pastel',
     'forest',
+    'wedding_airy',
+    'sports_punch',
+    'soft_skin',
   },
   'Cinema': {
     'silver_print',
@@ -62,6 +65,9 @@ const _lookCollections = <String, Set<String>>{
     'bleach',
     'mono_chrome',
     'midnight',
+    'travel_moody',
+    'high_contrast_bw',
+    'soft_mono',
   },
   'Film & tape': {
     'newsprint',
@@ -70,7 +76,11 @@ const _lookCollections = <String, Set<String>>{
     'film_stock',
     'vhs_89',
     'faded_film',
-    'retro_8mm'
+    'retro_8mm',
+    'kodak_gold',
+    'fuji_400h',
+    'cinestill_800t',
+    'ektar_vivid'
   },
   'Creative': {
     'split_glass',
@@ -83,6 +93,8 @@ const _lookCollections = <String, Set<String>>{
     'cyber_neon',
     'sunset_teaser',
     'solar_pop',
+    'music_video_pop',
+    'night_neon',
   },
 };
 
@@ -112,6 +124,12 @@ class _EffectCatalogState extends ConsumerState<EffectCatalog> {
   final _thumbnails = <String, Uint8List>{};
   final _thumbFailures = <String>{};
   String? _thumbnailClipId;
+
+  /// Render revision the local [_thumbnails] were rendered at. Tiles
+  /// are rendered over the clip's current effect chain, so a
+  /// revision change must drop them (and re-prime), otherwise the
+  /// catalog keeps showing the pre-edit grade.
+  int? _thumbnailRevision;
   int _thumbnailGeneration = 0;
   List<FilterTypeInfo> _filters = [];
   List<FilterPresetInfo> _looks = [];
@@ -641,24 +659,29 @@ class _EffectCatalogState extends ConsumerState<EffectCatalog> {
     final clipId = state.selectedClipId;
     final generation = ++_thumbnailGeneration;
     if (clipId == null || state.isPlaying || _tab > 1) return;
-    if (_thumbnailClipId != clipId) {
+    if (_thumbnailClipId != clipId ||
+        _thumbnailRevision != state.renderRevision) {
       _thumbnailClipId = clipId;
+      _thumbnailRevision = state.renderRevision;
       _thumbnails.clear();
       _thumbFailures.clear();
     }
     final timeMs = state.currentTimeMs;
     if (_tab == 0) {
-      unawaited(_primeLookThumbnails(clipId, generation, timeMs));
+      unawaited(_primeLookThumbnails(clipId, generation, timeMs,
+          revision: state.renderRevision));
     } else {
-      unawaited(_primeFilterThumbnails(clipId, generation, timeMs));
+      unawaited(_primeFilterThumbnails(clipId, generation, timeMs,
+          revision: state.renderRevision));
     }
   }
 
   Future<void> _primeLookThumbnails(
     String clipId,
     int generation,
-    int timeMs,
-  ) async {
+    int timeMs, {
+    required int revision,
+  }) async {
     for (final look in _visibleLooks) {
       if (!mounted || generation != _thumbnailGeneration) return;
       final key = 'look:${look.id}';
@@ -670,6 +693,7 @@ class _EffectCatalogState extends ConsumerState<EffectCatalog> {
             kind: EffectThumbnailKind.look,
             gradeId: look.id,
             timeMs: timeMs,
+            revision: revision,
           );
       if (!mounted || generation != _thumbnailGeneration) return;
       setState(() {
@@ -685,8 +709,9 @@ class _EffectCatalogState extends ConsumerState<EffectCatalog> {
   Future<void> _primeFilterThumbnails(
     String clipId,
     int generation,
-    int timeMs,
-  ) async {
+    int timeMs, {
+    required int revision,
+  }) async {
     for (final filter in _visibleFilters) {
       if (!mounted || generation != _thumbnailGeneration) return;
       final key = 'fx:${filter.name}';
@@ -698,6 +723,7 @@ class _EffectCatalogState extends ConsumerState<EffectCatalog> {
             kind: EffectThumbnailKind.effect,
             gradeId: filter.displayName,
             timeMs: timeMs,
+            revision: revision,
           );
       if (!mounted || generation != _thumbnailGeneration) return;
       setState(() {
@@ -760,6 +786,10 @@ class _EffectCatalogState extends ConsumerState<EffectCatalog> {
     });
     ref.listen(editorProvider.select((state) => state.renderRevision), (_, __) {
       _loadEffects();
+      // Tiles render over the clip's current chain; a revision
+      // change means they are stale. Re-priming clears them (see
+      // _thumbnailRevision) and the service keys by revision.
+      _primeThumbnails();
     });
 
     if (_loading) {
@@ -1123,6 +1153,7 @@ class _EffectCatalogState extends ConsumerState<EffectCatalog> {
           StudioSpace.x3, 0, StudioSpace.x3, StudioSpace.x4),
       children: [
         if (!supports) _selectionHint(),
+        if (supports) _autoEnhanceRow(enabled),
         if (_query.trim().isEmpty && !_favoritesOnly)
           _categoryChips(
             categories: const ['All', ..._kEffectCategories],
@@ -1187,6 +1218,164 @@ class _EffectCatalogState extends ConsumerState<EffectCatalog> {
         ],
       ],
     );
+  }
+
+  // ── One-tap auto-enhancements ──────────────────────────────────────
+  //
+  // Both actions measure the composed frame in the engine and write
+  // the derived params as ordinary new Temperature/Saturation/
+  // Contrast/Brightness effects on the target clip (see
+  // EditorNotifier.applyColorMatch / applyAutoBalance). Auto balance
+  // is also exposed on the Scopes panel next to the measurement it
+  // derives from; this row is the Effects-side entry point.
+
+  String _mmss(int ms) =>
+      '${ms ~/ 60000}:${((ms % 60000) ~/ 1000).toString().padLeft(2, '0')}';
+
+  String _clipAssetName(ProjectModel project, ClipModel clip) =>
+      project.mediaAssets
+          .where((asset) => asset.id == clip.assetId)
+          .firstOrNull
+          ?.fileName ??
+      'Clip at ${_mmss(clip.startMs)}';
+
+  /// Other visible video clips that can serve as a color-match
+  /// reference, in timeline order.
+  List<ClipModel> _otherVisualClips() {
+    final project = ref.read(currentProjectProvider);
+    if (project == null) return const [];
+    final targetId =
+        ref.read(editorProvider).selectedClipId ?? _playheadClipId();
+    final clips = project.tracks
+        .where((track) => track.trackType == TrackType.video && track.visible)
+        .expand((track) => track.clips)
+        .where((clip) => clip.id != targetId)
+        .toList()
+      ..sort((a, b) => a.startMs.compareTo(b.startMs));
+    return clips;
+  }
+
+  Widget _autoEnhanceRow(bool enabled) {
+    final others = _otherVisualClips();
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 10),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            children: [
+              FilledButton.tonalIcon(
+                key: const ValueKey('auto-balance-button'),
+                onPressed: enabled ? _autoBalance : null,
+                icon: const Icon(Icons.auto_fix_high, size: 17),
+                label: const Text('Auto balance'),
+              ),
+              OutlinedButton.icon(
+                key: const ValueKey('match-color-button'),
+                onPressed: enabled && others.isNotEmpty
+                    ? _pickColorMatchReference
+                    : null,
+                icon: const Icon(Icons.color_lens_outlined, size: 17),
+                label: const Text('Match color to clip…'),
+              ),
+            ],
+          ),
+          if (others.isEmpty)
+            const Padding(
+              padding: EdgeInsets.only(top: 6),
+              child: Text(
+                'Add another clip to match color between clips.',
+                style:
+                    TextStyle(fontSize: 11, color: StudioColors.textSecondary),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+
+  Future<void> _autoBalance() async {
+    if (!_canEdit) return;
+    final clipId = ref.read(editorProvider).selectedClipId;
+    setState(() => _busy = true);
+    try {
+      final params = await ref.read(editorProvider.notifier).applyAutoBalance();
+      if (!mounted || !_sameClip(clipId)) return;
+      if (params == null) {
+        _message(ref.read(editorProvider).lastError ?? 'Auto balance failed');
+      } else if (params.isNearNeutral) {
+        _message(
+            'Already balanced — median luma ${params.medianLuma.round()}/255');
+      } else {
+        _message('Auto balance applied — median luma '
+            '${params.medianLuma.round()}/255 driven toward 118/255'
+            '${params.shadowsLift ? ', shadows lifted' : ''}');
+      }
+      await _loadEffects();
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  Future<void> _pickColorMatchReference() async {
+    if (!_canEdit) return;
+    final targetId = ref.read(editorProvider).selectedClipId;
+    final project = ref.read(currentProjectProvider);
+    final others = _otherVisualClips();
+    if (project == null || others.isEmpty) {
+      _message('Add another clip to match color between clips.');
+      return;
+    }
+    final reference = await showDialog<ClipModel>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Match color to clip'),
+        content: SizedBox(
+          width: 440,
+          child: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                for (final clip in others)
+                  ListTile(
+                    leading: const Icon(Icons.movie_outlined),
+                    title: Text(_clipAssetName(project, clip)),
+                    subtitle: Text(
+                        'Starts ${_mmss(clip.startMs)} · lasts ${_mmss(clip.durationMs)}'),
+                    onTap: () => Navigator.pop(context, clip),
+                  ),
+              ],
+            ),
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context),
+            child: const Text('Cancel'),
+          ),
+        ],
+      ),
+    );
+    if (reference == null || !mounted || !_sameClip(targetId)) return;
+    setState(() => _busy = true);
+    try {
+      final params =
+          await ref.read(editorProvider.notifier).applyColorMatch(reference.id);
+      if (!mounted || !_sameClip(targetId)) return;
+      if (params == null) {
+        _message(ref.read(editorProvider).lastError ?? 'Color match failed');
+      } else if (params.isNearNeutral) {
+        _message(
+            'Already matches ${_clipAssetName(project, reference)} — nothing to add');
+      } else {
+        _message('Color matched to ${_clipAssetName(project, reference)}');
+      }
+      await _loadEffects();
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
   }
 
   void _compare(String clipId) {

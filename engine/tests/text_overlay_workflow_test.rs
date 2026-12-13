@@ -214,3 +214,126 @@ fn embedded_font_faces_sizes_colors_and_positions_change_real_pixels() {
         .chunks_exact(4)
         .any(|p| p[1] > 200 && p[0] == 0 && p[2] == 0));
 }
+
+/// Build an overlay through the persisted-properties contract, exactly like
+/// the renderer does for timeline text clips.
+fn overlay_with_extras(color: &str, extras: serde_json::Value) -> TextOverlay {
+    let mut map = serde_json::Map::new();
+    for (key, value) in [
+        ("content", serde_json::json!("Hi")),
+        ("font_family", serde_json::json!("Inter")),
+        ("font_size", serde_json::json!(40.0)),
+        ("color_hex", serde_json::json!(color)),
+        ("position_x", serde_json::json!(0.5)),
+        ("position_y", serde_json::json!(0.5)),
+    ] {
+        map.insert(key.into(), value);
+    }
+    for (key, value) in extras.as_object().unwrap() {
+        map.insert(key.clone(), value.clone());
+    }
+    let properties: std::collections::HashMap<_, _> = map.into_iter().collect();
+    TextOverlay::from_properties(&properties)
+}
+
+fn render_on_white(overlay: &TextOverlay, progress: f32) -> Vec<u8> {
+    let mut rasterizer = TextRasterizer::new();
+    let mut frame = vec![255u8; 320 * 180 * 4];
+    rasterizer.render_text(overlay, &mut frame, 320, 180, progress, 1000);
+    frame
+}
+
+#[test]
+fn style_extras_change_real_pixels_background_outline_and_typewriter() {
+    use serde_json::json;
+    // Background box: white glyphs are invisible on a white frame, so any
+    // dark pixels can only come from the rendered background rectangle.
+    let plain = render_on_white(&overlay_with_extras("#FFFFFF", json!({})), 0.5);
+    // White-on-white glyphs may blend to 254 through f32 truncation, so this
+    // uses a brightness threshold rather than exact equality.
+    assert!(plain.chunks_exact(4).all(|p| p[0] > 200 && p[1] > 200 && p[2] > 200));
+    let boxed = render_on_white(
+        &overlay_with_extras(
+            "#FFFFFF",
+            json!({"background_color": "#000000", "background_opacity": 1.0, "background_padding": 8.0}),
+        ),
+        0.5,
+    );
+    let dark = boxed.chunks_exact(4).filter(|p| p[0] < 40 && p[1] < 40 && p[2] < 40).count();
+    assert!(dark > 500, "background box should paint {dark} dark pixels");
+
+    // Outline: black glyphs alone can never produce red pixels.
+    let outlined = render_on_white(
+        &overlay_with_extras(
+            "#000000",
+            json!({"outline_color": "#FF0000", "outline_width": 3.0}),
+        ),
+        0.5,
+    );
+    assert!(outlined
+        .chunks_exact(4)
+        .any(|p| p[0] > 150 && p[1] < 100 && p[2] < 100));
+    let unoutlined = render_on_white(&overlay_with_extras("#000000", json!({})), 0.5);
+    assert!(unoutlined
+        .chunks_exact(4)
+        .all(|p| !(p[0] > 150 && p[1] < 100 && p[2] < 100)));
+
+    // Typewriter: nothing at progress 0, glyphs by progress 1.
+    let typed = overlay_with_extras("#000000", json!({"animation": "typewriter"}));
+    let start = render_on_white(&typed, 0.0);
+    assert!(start.chunks_exact(4).all(|p| p[0] > 200 && p[1] > 200 && p[2] > 200));
+    let end = render_on_white(&typed, 1.0);
+    assert!(end.chunks_exact(4).any(|p| p[0] < 40 && p[1] < 40 && p[2] < 40));
+}
+
+#[test]
+fn set_text_extras_persists_validates_and_undoes() {
+    let mut engine = EditorsProEngine::new();
+    engine.initialize().unwrap();
+    engine.create_project("Text extras", None).unwrap();
+    let track = engine.add_track(TrackType::Text, None).unwrap();
+    let clip = engine
+        .add_text_clip(&track.id, "Caption", "Inter", 36.0, "#FFFFFF", 0.5, 0.85, 0, 1000)
+        .unwrap();
+    engine
+        .set_text_extras(
+            &clip.id,
+            r##"{"background_color":"#FFFF00","background_opacity":0.9,"background_padding":8,"outline_color":"#000000","outline_width":2,"animation":"pop_in","animation_duration_ms":350}"##,
+        )
+        .unwrap();
+    let props = engine
+        .get_timeline_state()
+        .unwrap()
+        .tracks
+        .into_iter()
+        .find(|t| t.id == track.id)
+        .unwrap()
+        .clips
+        .remove(0)
+        .properties;
+    assert_eq!(props["background_color"], "#FFFF00");
+    assert_eq!(props["animation"], "pop_in");
+    let frame = engine.get_frame(500).unwrap();
+    assert!(frame
+        .data
+        .chunks_exact(4)
+        .any(|p| p[0] > 150 && p[1] > 150 && p[2] < 120),
+        "highlight background must reach rendered pixels");
+    // Invalid extras are rejected without touching the clip. (Earlier in
+    // this test the frame above proves the extras render; a pure-pop_in
+    // opacity at 500ms is fully visible, so the yellow box shows.)
+    assert!(engine.set_text_extras(&clip.id, r#"{"background_opacity":2.0}"#).is_err());
+    assert!(engine.set_text_extras(&clip.id, r#"{"animation":"spin"}"#).is_err());
+    engine.undo().unwrap();
+    let undone = engine
+        .get_timeline_state()
+        .unwrap()
+        .tracks
+        .into_iter()
+        .find(|t| t.id == track.id)
+        .unwrap()
+        .clips
+        .remove(0)
+        .properties;
+    assert_eq!(undone, clip.properties);
+}

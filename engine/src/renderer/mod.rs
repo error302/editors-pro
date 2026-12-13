@@ -339,9 +339,47 @@ impl PreviewRenderer {
     pub(crate) fn compose_canvas_layers(
         &mut self, timeline: &Timeline, time_ms: u64, layers: Vec<CompositedLayer>,
     ) -> FrameData {
-        let mut frame = FrameData::blank(self.width, self.height);
-        frame.timestamp_ms = time_ms;
-        for pixel in frame.data.chunks_exact_mut(4) { pixel[3] = 255; }
+        // Fast path: one canvas-sized layer at full opacity whose pixels
+        // are all opaque. The blend below then computes, per pixel,
+        // `src * 1.0 + blank * 0.0` rounded — exactly the source RGB —
+        // and forces alpha 255, which the source already has. Reusing
+        // the layer buffer skips the blank-canvas allocation, the
+        // alpha-preset pass, and the per-pixel float blend entirely.
+        // Any deviation (multiple layers, opacity != 1, a non-opaque
+        // pixel, a size mismatch, a short buffer) falls back to the
+        // general path unchanged. A transition never reaches here as
+        // two layers: `transition_to` already merged them into one
+        // layer (with opacity 1.0) whose alpha the scan re-checks, so
+        // the shortcut is pixel-identical for transition output too.
+        let canvas_bytes = self.width as usize * self.height as usize * 4;
+        let mut layers = layers;
+        let fast_layer = (layers.len() == 1 && {
+            let layer = &layers[0];
+            layer.opacity == 1.0
+                && layer.frame.width == self.width
+                && layer.frame.height == self.height
+                && layer.frame.data.len() >= canvas_bytes
+                && layer.frame.data[..canvas_bytes]
+                    .chunks_exact(4)
+                    .all(|pixel| pixel[3] == 255)
+        })
+        .then(|| layers.remove(0));
+        let mut frame = match fast_layer {
+            Some(mut layer) => {
+                layer.frame.data.truncate(canvas_bytes);
+                layer.frame.timestamp_ms = time_ms;
+                // Match the general path's output struct exactly (the
+                // blank canvas is created with is_keyframe = true).
+                layer.frame.is_keyframe = true;
+                layer.frame
+            }
+            None => {
+                let mut frame = FrameData::blank(self.width, self.height);
+                frame.timestamp_ms = time_ms;
+                for pixel in frame.data.chunks_exact_mut(4) { pixel[3] = 255; }
+                frame
+            }
+        };
         for CompositedLayer { frame: layer, opacity } in layers {
             for (destination, pixel) in frame.data.chunks_exact_mut(4).zip(layer.data.chunks_exact(4)) {
                 let alpha = pixel[3] as f32 / 255.0 * opacity;
@@ -428,10 +466,39 @@ impl PreviewRenderer {
         pipeline.apply(&mut frame.data, frame.width, frame.height);
     }
 
-    /// Resize a frame to the target dimensions using bilinear interpolation.
+    /// Resize a frame to the target dimensions.
+    ///
+    /// Downscaling (either dimension) uses the anti-aliased
+    /// box-prefilter + bilinear resize
+    /// ([`crate::utils::math::resize_rgba_antialiased`]): point-bilinear
+    /// sampling aliases badly when a 4K source is fitted to a 1080p
+    /// canvas or a canvas is exported at a smaller size, moiréing on
+    /// fine detail in both preview and export (same shared path, so
+    /// the two stay identical). Pure upscaling keeps the original
+    /// point-bilinear sampling, where area averaging degenerates to
+    /// near-neighbour and bilinear is the smoother choice.
     pub fn resize_frame(&self, frame: &FrameData, target_width: u32, target_height: u32) -> FrameData {
         if frame.width == target_width && frame.height == target_height {
             return frame.clone();
+        }
+        if target_width == 0 || target_height == 0 || frame.width == 0 || frame.height == 0 {
+            return frame.clone();
+        }
+        if target_width <= frame.width || target_height <= frame.height {
+            return FrameData {
+                width: target_width,
+                height: target_height,
+                data: crate::utils::math::resize_rgba_antialiased(
+                    &frame.data,
+                    frame.width,
+                    frame.height,
+                    target_width,
+                    target_height,
+                ),
+                timestamp_ms: frame.timestamp_ms,
+                is_keyframe: frame.is_keyframe,
+                pooled: false,
+            };
         }
 
         let mut data = vec![0u8; (target_width * target_height * 4) as usize];
@@ -524,6 +591,70 @@ impl PreviewRenderer {
     /// Get the rendering resolution.
     pub fn resolution(&self) -> (u32, u32) {
         (self.width, self.height)
+    }
+}
+
+#[cfg(test)]
+mod resize_frame_tests {
+    use super::*;
+
+    fn frame(w: u32, h: u32, pixel: impl Fn(u32, u32) -> [u8; 4]) -> FrameData {
+        let mut data = Vec::with_capacity(w as usize * h as usize * 4);
+        for y in 0..h {
+            for x in 0..w {
+                data.extend_from_slice(&pixel(x, y));
+            }
+        }
+        FrameData {
+            width: w,
+            height: h,
+            data,
+            timestamp_ms: 7,
+            is_keyframe: false,
+            pooled: false,
+        }
+    }
+
+    #[test]
+    fn downscale_averages_checkerboard_instead_of_aliasing() {
+        let renderer = PreviewRenderer::new(2, 2);
+        let src = frame(4, 4, |x, y| {
+            let v = if (x + y) % 2 == 0 { 0 } else { 255 };
+            [v, v, v, 255]
+        });
+        let out = renderer.resize_frame(&src, 2, 2);
+        assert_eq!((out.width, out.height), (2, 2));
+        for px in out.data.chunks_exact(4) {
+            assert!((px[0] as i32 - 128).abs() <= 1, "got {px:?}");
+            assert_eq!(px[3], 255);
+        }
+        assert_eq!(out.timestamp_ms, 7);
+    }
+
+    #[test]
+    fn downscale_fractional_ratio_uses_partial_pixel_weights() {
+        let renderer = PreviewRenderer::new(2, 1);
+        let src = frame(3, 1, |x, _| [(x * 100) as u8, 0, 0, 255]);
+        let out = renderer.resize_frame(&src, 2, 1);
+        // Staged kernel (no box stage at 1.5x in one dim only):
+        // centre-aligned bilinear at src 0.25 / 1.75.
+        assert_eq!(out.data[0], 25, "0*0.75 + 100*0.25");
+        assert_eq!(out.data[4], 175, "100*0.25 + 200*0.75");
+    }
+
+    #[test]
+    fn same_size_is_clone_and_upscale_stays_bilinear_smooth() {
+        let renderer = PreviewRenderer::new(4, 1);
+        let src = frame(2, 1, |x, _| if x == 0 { [0, 0, 0, 255] } else { [255, 255, 255, 255] });
+        assert_eq!(renderer.resize_frame(&src, 2, 1).data, src.data);
+        let out = renderer.resize_frame(&src, 4, 1);
+        // Point-bilinear between the two pixels: intermediate values
+        // strictly between the endpoints (area/NN would not produce
+        // the middle ramp the same way, but must remain monotonic).
+        let ramp: Vec<u8> = out.data.chunks_exact(4).map(|p| p[0]).collect();
+        assert_eq!(ramp[0], 0);
+        assert_eq!(*ramp.last().unwrap(), 255);
+        assert!(ramp.windows(2).all(|w| w[0] <= w[1]), "ramp {ramp:?}");
     }
 }
 
@@ -655,5 +786,277 @@ impl RenderQuality {
             RenderQuality::ExportHigh => true,
             RenderQuality::ExportUltra => true,
         }
+    }
+}
+
+#[cfg(test)]
+mod compose_fast_path_tests {
+    use super::*;
+
+    /// The pre-fast-path blend, replicated verbatim as the oracle.
+    fn reference_blend(
+        width: u32,
+        height: u32,
+        layers: &[(Vec<u8>, f32)],
+    ) -> Vec<u8> {
+        let mut frame = vec![0u8; width as usize * height as usize * 4];
+        for pixel in frame.chunks_exact_mut(4) {
+            pixel[3] = 255;
+        }
+        for (data, opacity) in layers {
+            for (destination, pixel) in frame
+                .chunks_exact_mut(4)
+                .zip(data.chunks_exact(4))
+            {
+                let alpha = pixel[3] as f32 / 255.0 * opacity;
+                for channel in 0..3 {
+                    destination[channel] = (pixel[channel] as f32 * alpha
+                        + destination[channel] as f32 * (1.0 - alpha))
+                        .round()
+                        .clamp(0.0, 255.0) as u8;
+                }
+                destination[3] = 255;
+            }
+        }
+        frame
+    }
+
+    fn frame_with(w: u32, h: u32, pixels: &[[u8; 4]]) -> FrameData {
+        let mut data = Vec::with_capacity(pixels.len() * 4);
+        for pixel in pixels {
+            data.extend_from_slice(pixel);
+        }
+        FrameData {
+            width: w,
+            height: h,
+            data,
+            timestamp_ms: 999,
+            is_keyframe: false,
+            pooled: false,
+        }
+    }
+
+    fn compose(
+        width: u32,
+        height: u32,
+        layers: Vec<CompositedLayer>,
+    ) -> FrameData {
+        let mut renderer = PreviewRenderer::new(width, height);
+        renderer.compose_canvas_layers(&Timeline::new(), 42, layers)
+    }
+
+    #[test]
+    fn single_opaque_layer_matches_blended_path() {
+        let pixels: Vec<[u8; 4]> = (0..12)
+            .map(|i| [(i * 37 % 256) as u8, (i * 91 % 256) as u8, (i * 53 % 256) as u8, 255])
+            .collect();
+        let out = compose(
+            4,
+            3,
+            vec![CompositedLayer {
+                frame: frame_with(4, 3, &pixels),
+                opacity: 1.0,
+            }],
+        );
+        let mut expected = Vec::new();
+        for pixel in &pixels {
+            expected.extend_from_slice(pixel);
+        }
+        assert_eq!(out.data, expected);
+        assert_eq!(out.data, reference_blend(4, 3, &[(
+            pixels.iter().flat_map(|p| p.iter().copied()).collect::<Vec<u8>>(),
+            1.0,
+        )]));
+        assert_eq!((out.width, out.height), (4, 3));
+        assert_eq!(out.timestamp_ms, 42);
+        assert!(out.is_keyframe);
+    }
+
+    #[test]
+    fn single_layer_with_transparent_pixel_falls_back() {
+        let pixels: Vec<[u8; 4]> = vec![
+            [255, 0, 0, 255],
+            [0, 255, 0, 128],
+            [0, 0, 255, 0],
+            [10, 20, 30, 64],
+        ];
+        let data: Vec<u8> = pixels.iter().flat_map(|p| p.iter().copied()).collect();
+        let out = compose(
+            2,
+            2,
+            vec![CompositedLayer {
+                frame: frame_with(2, 2, &pixels),
+                opacity: 1.0,
+            }],
+        );
+        assert_eq!(out.data, reference_blend(2, 2, &[(data, 1.0)]));
+        // Semi-transparent green over black, fully transparent stays black.
+        assert_eq!(&out.data[4..8], &[0, 128, 0, 255]);
+        assert_eq!(&out.data[8..12], &[0, 0, 0, 255]);
+    }
+
+    #[test]
+    fn single_opaque_layer_below_full_opacity_falls_back() {
+        let pixels: Vec<[u8; 4]> = vec![[200, 100, 50, 255], [40, 80, 120, 255]];
+        let data: Vec<u8> = pixels.iter().flat_map(|p| p.iter().copied()).collect();
+        let out = compose(
+            2,
+            1,
+            vec![CompositedLayer {
+                frame: frame_with(2, 1, &pixels),
+                opacity: 0.5,
+            }],
+        );
+        assert_eq!(out.data, reference_blend(2, 1, &[(data, 0.5)]));
+        assert_eq!(&out.data[..4], &[100, 50, 25, 255]);
+    }
+
+    #[test]
+    fn two_opaque_layers_are_unchanged() {
+        let bottom: Vec<[u8; 4]> = vec![[255, 0, 0, 255], [0, 255, 0, 255]];
+        let top: Vec<[u8; 4]> = vec![[0, 0, 255, 255], [255, 255, 0, 128]];
+        let bottom_data: Vec<u8> =
+            bottom.iter().flat_map(|p| p.iter().copied()).collect();
+        let top_data: Vec<u8> = top.iter().flat_map(|p| p.iter().copied()).collect();
+        let out = compose(
+            2,
+            1,
+            vec![
+                CompositedLayer {
+                    frame: frame_with(2, 1, &bottom),
+                    opacity: 1.0,
+                },
+                CompositedLayer {
+                    frame: frame_with(2, 1, &top),
+                    opacity: 1.0,
+                },
+            ],
+        );
+        assert_eq!(
+            out.data,
+            reference_blend(2, 1, &[(bottom_data, 1.0), (top_data, 1.0)])
+        );
+        assert_eq!(&out.data[..4], &[0, 0, 255, 255]);
+    }
+
+    #[test]
+    fn short_or_mismatched_single_layer_falls_back() {
+        // 2x1 layer on a 2x2 canvas: the zip blend only touches the
+        // first row; the fast path must not claim it.
+        let pixels: Vec<[u8; 4]> = vec![[9, 8, 7, 255], [6, 5, 4, 255]];
+        let data: Vec<u8> = pixels.iter().flat_map(|p| p.iter().copied()).collect();
+        let out = compose(
+            2,
+            2,
+            vec![CompositedLayer {
+                frame: frame_with(2, 1, &pixels),
+                opacity: 1.0,
+            }],
+        );
+        assert_eq!(out.data, reference_blend(2, 2, &[(data, 1.0)]));
+        assert_eq!(&out.data[8..], &[0, 0, 0, 255, 0, 0, 0, 255]);
+    }
+
+    #[test]
+    fn pooled_oversized_opaque_layer_is_truncated_and_identical() {
+        // Pooled buffers round up to a size class; bytes past the
+        // canvas must not leak into the output.
+        let mut frame = FrameData::with_pool(2, 1);
+        let exact = [200u8, 100, 50, 255, 1, 2, 3, 255];
+        frame.data[..exact.len()].copy_from_slice(&exact);
+        for byte in &mut frame.data[exact.len()..] {
+            *byte = 77;
+        }
+        let out = compose(
+            2,
+            1,
+            vec![CompositedLayer {
+                frame,
+                opacity: 1.0,
+            }],
+        );
+        assert_eq!(out.data, exact.to_vec());
+        assert_eq!(out.data.len(), 8);
+    }
+
+    #[test]
+    fn empty_layers_still_produce_opaque_black() {
+        let out = compose(2, 1, Vec::new());
+        assert_eq!(out.data, vec![0, 0, 0, 255, 0, 0, 0, 255]);
+        assert_eq!(out.timestamp_ms, 42);
+    }
+
+    /// Host timing: general blend path (replicated) vs the fast path
+    /// through `compose_canvas_layers`. Prints only; no thresholds.
+    /// Run: cargo test --release --no-default-features \
+    ///          measure_compose -- --ignored --nocapture
+    #[test]
+    #[ignore = "perf measurement: cargo test --release --no-default-features measure_compose -- --ignored --nocapture"]
+    fn measure_compose_blend_vs_fast_path() {
+        use std::time::Instant;
+        let (w, h) = (1920u32, 1080u32);
+        let mut state: u32 = 0x2545_F491;
+        let mut next = move || {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (state >> 24) as u8
+        };
+        let mut data = vec![0u8; w as usize * h as usize * 4];
+        for pixel in data.chunks_exact_mut(4) {
+            pixel[0] = next();
+            pixel[1] = next();
+            pixel[2] = next();
+            pixel[3] = 255;
+        }
+        let reps = 30;
+
+        // Alpha scan alone (the fast path's only added work).
+        let start = Instant::now();
+        for _ in 0..reps {
+            std::hint::black_box(
+                data.chunks_exact(4).all(|pixel| pixel[3] == 255),
+            );
+        }
+        eprintln!(
+            "alpha scan 1080p: {:.3} ms/iter",
+            start.elapsed().as_secs_f64() * 1e3 / reps as f64
+        );
+
+        // General path replica: blank alloc is inside reference_blend.
+        let start = Instant::now();
+        for _ in 0..reps {
+            std::hint::black_box(reference_blend(w, h, &[(data.clone(), 1.0)]));
+        }
+        eprintln!(
+            "general blend (blank+preset+float blend, incl. source clone): {:.3} ms/iter",
+            start.elapsed().as_secs_f64() * 1e3 / reps as f64
+        );
+
+        // Fast path through the real function (fresh layer clone per
+        // iter so the measurement includes buffer reuse honestly).
+        let timeline = Timeline::new();
+        let mut renderer = PreviewRenderer::new(w, h);
+        let first = Instant::now();
+        for _ in 0..reps {
+            let layer = CompositedLayer {
+                frame: FrameData {
+                    width: w,
+                    height: h,
+                    data: data.clone(),
+                    timestamp_ms: 0,
+                    is_keyframe: false,
+                    pooled: false,
+                },
+                opacity: 1.0,
+            };
+            std::hint::black_box(renderer.compose_canvas_layers(
+                &timeline,
+                0,
+                vec![layer],
+            ));
+        }
+        eprintln!(
+            "fast path compose_canvas_layers (incl. source clone): {:.3} ms/iter",
+            first.elapsed().as_secs_f64() * 1e3 / reps as f64
+        );
     }
 }
