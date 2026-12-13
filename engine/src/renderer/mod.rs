@@ -32,7 +32,15 @@ pub(crate) struct CompositedLayer {
 }
 
 impl CompositedLayer {
-    pub(crate) fn transition_to(mut self, incoming: Self, transition: &Transition, progress: f32) -> Self {
+    pub(crate) fn transition_to(mut self, mut incoming: Self, transition: &Transition, progress: f32) -> Self {
+        if transition.transition_type.uses_frame_transform() {
+            Self::scale_alpha(&mut self.frame.data, self.opacity);
+            Self::scale_alpha(&mut incoming.frame.data, incoming.opacity);
+            self.frame.data = transition.blend_frames(&self.frame.data, &incoming.frame.data,
+                self.frame.width, self.frame.height, progress);
+            self.opacity = 1.0;
+            return self;
+        }
         let amount = transition.blend_at_progress(progress);
         match transition.transition_type {
             TransitionType::SlideLeft => return self.slide(incoming, amount, true),
@@ -45,7 +53,8 @@ impl CompositedLayer {
         // incoming layer through the same predicate blend_frames uses, so
         // the timeline path and the standalone blend agree per pixel.
         if matches!(transition.transition_type,
-            TransitionType::CircleWipe | TransitionType::DiagonalWipe | TransitionType::ClockWipe)
+            TransitionType::CircleWipe | TransitionType::DiagonalWipe | TransitionType::ClockWipe
+            | TransitionType::BarnDoors | TransitionType::Letterbox | TransitionType::Diamond | TransitionType::Blinds | TransitionType::Checkerboard | TransitionType::CrossIris)
         {
             for (index, (from, to)) in self.frame.data.chunks_exact_mut(4)
                 .zip(incoming.frame.data.chunks_exact(4)).enumerate()
@@ -240,8 +249,37 @@ impl PreviewRenderer {
         self.apply_stabilization(&mut source, clip, time_ms);
         self.apply_effects(&mut source, &clip.effects);
         let mut frame = self.fit_to_canvas(source);
-        if clip.has_keyframes() {
-            frame = apply_clip_transform(&frame, &clip.interpolate_at(time_ms), self.width, self.height);
+        let mut transform = clip.interpolate_at(time_ms);
+        let mut animate = clip.has_keyframes();
+        let elapsed = time_ms.saturating_sub(clip.start_ms) as f32;
+        let progress = (elapsed / clip.effective_duration().max(1) as f32).min(1.0);
+        let eased = progress * progress * (3.0 - 2.0 * progress);
+        let phase = elapsed * std::f32::consts::TAU / 1000.0;
+        for effect in clip.enabled_effects() {
+            let Some(param) = effect.parameters.first() else { continue };
+            let amount = param.value.clamp(0.0, 1.0);
+            if amount == 0.0 { continue; }
+            let (zoom, x, y) = match param.name.as_str() {
+                "slow_push" => (0.6 * eased, 0.0, 0.0),
+                "pull_back" => (0.6 * (1.0 - eased), 0.0, 0.0),
+                "drift_left" => (0.4, 0.19 - 0.38 * eased, 0.0),
+                "drift_right" => (0.4, 0.38 * eased - 0.19, 0.0),
+                "float" => (0.14, 0.0, 0.06 * (phase * 0.4).sin()),
+                "heartbeat" => (0.24 * phase.sin().powi(6), 0.0, 0.0),
+                "pop_in" => {
+                    let t = (elapsed / 550.0).min(1.0);
+                    (-0.95 * (1.0-t).powi(3) * (t*9.0).cos(), 0.0, 0.0)
+                }
+                "shake" => (0.12, 0.042 * (phase*6.4).sin(), 0.036 * (phase*9.3).sin()),
+                _ => continue,
+            };
+            animate = true;
+            transform.scale *= 1.0 + zoom * amount;
+            transform.position_x += self.width as f32 * x * amount;
+            transform.position_y += self.height as f32 * y * amount;
+        }
+        if animate {
+            frame = apply_clip_transform(&frame, &transform, self.width, self.height);
         }
         CompositedLayer { frame, opacity: clip.opacity.clamp(0.0, 1.0) }
     }

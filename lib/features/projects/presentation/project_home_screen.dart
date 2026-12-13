@@ -5,9 +5,9 @@ import 'package:flutter/material.dart';
 import 'package:flutter_animate/flutter_animate.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
-import 'package:image_picker/image_picker.dart';
 import 'package:share_plus/share_plus.dart';
 
+import '../../../core/services/gallery_picker.dart';
 import '../../../core/constants/app_icons.dart';
 import '../../../core/constants/frame_rates.dart';
 import '../../../core/extensions/context_extensions.dart';
@@ -204,7 +204,7 @@ class _ProjectHomeScreenState extends ConsumerState<ProjectHomeScreen> {
       ),
       child: Row(
         children: [
-          const Icon(Icons.refresh_rounded, size: 18, color: StudioColors.blue),
+          const Icon(Icons.refresh_rounded, size: 18, color: StudioColors.control),
           const SizedBox(width: 8),
           Expanded(
             child: Text(
@@ -261,11 +261,11 @@ class _ProjectHomeScreenState extends ConsumerState<ProjectHomeScreen> {
     bool primary = false,
   }) =>
       Material(
-        color: primary ? StudioColors.blueSoft : StudioColors.surface,
+        color: primary ? StudioColors.controlSoft : StudioColors.surface,
         shape: RoundedRectangleBorder(
           borderRadius: BorderRadius.circular(16),
           side: BorderSide(
-            color: primary ? StudioColors.blueBorder : StudioColors.hairline,
+            color: primary ? StudioColors.controlBorder : StudioColors.hairline,
           ),
         ),
         clipBehavior: Clip.antiAlias,
@@ -278,7 +278,7 @@ class _ProjectHomeScreenState extends ConsumerState<ProjectHomeScreen> {
               children: [
                 DecoratedBox(
                   decoration: BoxDecoration(
-                    color: primary ? StudioColors.blue : StudioColors.elevated,
+                    color: primary ? StudioColors.control : StudioColors.elevated,
                     borderRadius: BorderRadius.circular(9),
                   ),
                   child: SizedBox.square(
@@ -286,7 +286,7 @@ class _ProjectHomeScreenState extends ConsumerState<ProjectHomeScreen> {
                     child: Icon(icon,
                         size: 21,
                         color:
-                            primary ? StudioColors.canvas : StudioColors.blue),
+                            primary ? StudioColors.canvas : StudioColors.control),
                   ),
                 ),
                 const SizedBox(height: 6),
@@ -566,7 +566,7 @@ class _ProjectHomeScreenState extends ConsumerState<ProjectHomeScreen> {
           child: BackdropFilter(
             filter: ImageFilter.blur(sigmaX: 18, sigmaY: 18),
             child: Container(
-              height: 56,
+              height: 64,
               decoration: BoxDecoration(
                 color: StudioColors.surface.withValues(alpha: 0.82),
                 borderRadius: BorderRadius.circular(28),
@@ -574,17 +574,17 @@ class _ProjectHomeScreenState extends ConsumerState<ProjectHomeScreen> {
               ),
               child: Row(
                 children: [
-                  _navItem(Icons.movie_filter_outlined, 'Studio', _section == 0,
+                  _navItem(Icons.movie_creation_rounded, 'Studio', _section == 0,
                       () => _selectHomeSection(0)),
-                  _navItem(Icons.folder_outlined, 'Projects', _section == 1,
+                  _navItem(Icons.folder_copy_rounded, 'Projects', _section == 1,
                       () => _selectHomeSection(1)),
                   _navItem(Icons.grid_view_rounded, 'Templates', _section == 2,
                       () => _selectHomeSection(2)),
-                  _navItem(Icons.auto_awesome_outlined, 'AI', _section == 3,
+                  _navItem(Icons.auto_awesome_rounded, 'AI', _section == 3,
                       () => _selectHomeSection(3)),
                   _navItem(Icons.ios_share_rounded, 'Exports', false,
                       () => _showExports(context)),
-                  _navItem(Icons.settings_outlined, 'Settings', false,
+                  _navItem(Icons.settings_rounded, 'Settings', false,
                       _openSettings),
                 ],
               ),
@@ -612,7 +612,7 @@ class _ProjectHomeScreenState extends ConsumerState<ProjectHomeScreen> {
     bool active,
     VoidCallback onTap,
   ) {
-    final color = active ? StudioColors.blue : StudioColors.textSecondary;
+    final color = active ? StudioColors.textPrimary : StudioColors.textSecondary;
     return Expanded(
       child: InkResponse(
         onTap: onTap,
@@ -620,18 +620,28 @@ class _ProjectHomeScreenState extends ConsumerState<ProjectHomeScreen> {
         child: Column(
           mainAxisAlignment: MainAxisAlignment.center,
           children: [
-            Icon(icon, size: 20, color: color),
-            const SizedBox(height: 2),
-            Text(
+            AnimatedContainer(
+              duration: const Duration(milliseconds: 180),
+              width: 44, height: 30,
+              decoration: BoxDecoration(
+                borderRadius: BorderRadius.circular(16),
+                color: active ? StudioColors.elevatedHigh : Colors.transparent,
+              ),
+              child: Icon(icon, size: 22, color: color),
+            ),
+            const SizedBox(height: 3),
+            FittedBox(fit: BoxFit.scaleDown, child: Text(
               label,
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
               style: TextStyle(
-                fontSize: 10,
-                fontWeight: active ? FontWeight.w700 : FontWeight.w500,
-                color: color,
+                fontFamily: 'Inter',
+                fontSize: 11.5,
+                letterSpacing: -0.1,
+                fontWeight: active ? FontWeight.w700 : FontWeight.w600,
+                color: active ? StudioColors.textPrimary : color,
               ),
-            ),
+            )),
           ],
         ),
       ),
@@ -818,7 +828,7 @@ class _ProjectHomeScreenState extends ConsumerState<ProjectHomeScreen> {
     if (_startingVideo || _projectDialogOpen) return;
     _startingVideo = true;
     try {
-      final sources = await ImagePicker().pickMultipleMedia(limit: 20);
+      final sources = await pickGallery();
       if (!mounted || sources.isEmpty) return;
       await ref.read(settingsProvider.notifier).ensureLoaded();
       if (!mounted) return;

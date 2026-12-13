@@ -532,6 +532,18 @@ impl EditorsProEngineApi {
         })
     }
 
+    /// Measure the composited frame without sending a full PNG through JSON.
+    pub fn timeline_scopes(&self, time_ms: u64) -> Result<crate::analysis::scopes::Scopes, String> {
+        use crate::analysis::scopes::{compute_scopes, downsample_for_scopes, SCOPES_MAX_WIDTH};
+        self.with_engine_recovery(|engine| {
+            let frame = engine.get_frame(time_ms).map_err(|e| e.to_string())?;
+            let (pixels, w, h) = downsample_for_scopes(
+                &frame.data, frame.width as usize, frame.height as usize, SCOPES_MAX_WIDTH,
+            );
+            Ok(compute_scopes(&pixels, w, h))
+        })
+    }
+
     /// Fast preview frame for playback and scrubbing.
     ///
     /// A full-resolution PNG costs far more to encode than a 30 fps frame
@@ -543,6 +555,27 @@ impl EditorsProEngineApi {
         self.with_engine_recovery(|engine| {
             let frame = engine.get_frame(time_ms).map_err(|e| format!("{}", e))?;
             encode_preview_jpeg(&frame.data, frame.width, frame.height, max_width)
+        })
+    }
+
+    /// Compare the same composite with and without the selected clip's effects.
+    /// Only the cloned render request changes. Other layers and the LUT stay on.
+    pub fn compare_clip_effects(&self, clip_id: &str, time_ms: u64) -> Result<[Vec<u8>; 2], String> {
+        self.with_engine_recovery(|engine| {
+            use crate::api::ProjectTimeline;
+            let (_, clip) = engine.project.as_ref()
+                .and_then(|project| project.timeline().find_clip(clip_id))
+                .filter(|(track, _)| track.visible && track.track_type == TrackType::Video)
+                .ok_or("Select a visible video clip")?;
+            let time = time_ms.clamp(clip.start_ms, clip.end_ms().saturating_sub(1).max(clip.start_ms));
+            let mut render = |bypass| {
+                let frame = engine.get_frame_internal(time, true, true, bypass)
+                    .map_err(|e| e.to_string())?;
+                let width = (1600.0 * frame.width as f64 / frame.width.max(frame.height).max(1) as f64)
+                    .round().max(1.0) as u32;
+                encode_preview_jpeg(&frame.data, frame.width, frame.height, width)
+            };
+            Ok([render(Some(clip_id))?, render(None)?])
         })
     }
 
@@ -1058,6 +1091,10 @@ impl EditorsProEngineApi {
         filter_type_name: String,
     ) -> Result<EffectInfo, String> {
         self.with_engine_recovery(|engine| engine.add_effect(&clip_id, &filter_type_name))
+    }
+
+    pub fn add_library_effect(&self, clip_id: String, name: String, amount: f32) -> Result<EffectInfo, String> {
+        self.with_engine_recovery(|engine| engine.add_effect_with_amount(&clip_id, &name, Some(amount)))
     }
 
     /// Remove an effect from a clip by its effect ID.

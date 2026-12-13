@@ -5,21 +5,15 @@ class AppTheme {
   AppTheme._();
 
   // ─── Brand Color (single accent) ───────────────────────────────
-  /// Primary accent — a clean, confident blue used for ALL interactive
-  /// highlights. One accent, consistently applied.
-  static const Color primary = Color(0xFF527FC4);
+  static const Color primary = Color(0xFF646970);
+  static const Color primaryLight = Color(0xFFD7DADF);
+  static const Color primaryDark = Color(0xFF41454B);
+  static const Color scopeTrace = Color(0xFF527FC4);
 
-  /// Lighter shade for hovers and fills
-  static const Color primaryLight = Color(0xFF91B6EE);
-
-  /// Deep shade for pressed states
-  static const Color primaryDark = Color(0xFF3E65A3);
-
-  // ─── Semantic Colors (desaturated, used sparingly) ─────────────
   static const Color success = Color(0xFF22C55E);
   static const Color warning = Color(0xFFF59E0B);
   static const Color error = Color(0xFFEF4444);
-  static const Color info = Color(0xFF3B82F6);
+  static const Color info = Color(0xFF646970);
 
   // ─── Surface Tones (neutral tinted-black) ──────────────────────
   /// App background — true near-black, no purple tint
@@ -50,7 +44,7 @@ class AppTheme {
   static const Color audioTrackColorLight = Color(0xFF6FBF73);
   static const Color textTrackColor = Color(0xFFE0A040);
   static const Color effectTrackColor = Color(0xFFE05080);
-  static const Color playheadColor = Color(0xFFFF3B30);
+  static const Color playheadColor = Color(0xFFE67D70);
 
   // Legacy aliases for backward compatibility
   static const Color secondary = primary;
@@ -60,7 +54,7 @@ class AppTheme {
   static const LinearGradient primaryGradient = LinearGradient(
     begin: Alignment.topLeft,
     end: Alignment.bottomRight,
-    colors: [Color(0xFF3B82F6), Color(0xFF2563EB)],
+    colors: [Color(0xFF646970), Color(0xFF52565C)],
   );
 
   static const LinearGradient secondaryGradient = primaryGradient;
@@ -81,7 +75,7 @@ class AppTheme {
   // ─── Shadows & Glows (subtle, tinted) ──────────────────────────
   static List<BoxShadow> primaryGlow({double opacity = 0.3}) => [
         BoxShadow(
-          color: primary.withValues(alpha: opacity),
+          color: Colors.black.withValues(alpha: opacity),
           blurRadius: 16,
           offset: const Offset(0, 2),
         ),
@@ -89,7 +83,7 @@ class AppTheme {
 
   static List<BoxShadow> accentGlow({double opacity = 0.2}) => [
         BoxShadow(
-          color: primary.withValues(alpha: opacity),
+          color: Colors.black.withValues(alpha: opacity),
           blurRadius: 12,
           offset: const Offset(0, 1),
         ),
@@ -140,7 +134,10 @@ class AppTheme {
   static final ThemeData darkTheme = ThemeData(
     useMaterial3: true,
     brightness: Brightness.dark,
-    colorSchemeSeed: primary,
+    colorScheme: ColorScheme.fromSeed(
+      seedColor: primary, brightness: Brightness.dark,
+      dynamicSchemeVariant: DynamicSchemeVariant.monochrome,
+    ),
     scaffoldBackgroundColor: background,
     fontFamily: 'Inter',
     appBarTheme: const AppBarTheme(
@@ -245,7 +242,7 @@ class AppTheme {
       ),
     ),
     sliderTheme: const SliderThemeData(
-      activeTrackColor: primary,
+      activeTrackColor: primaryLight,
       thumbColor: Colors.white,
       inactiveTrackColor: borderLight,
       trackHeight: 3,
@@ -360,7 +357,7 @@ class AppTheme {
   static final ThemeData lightTheme = ThemeData(
     useMaterial3: true,
     brightness: Brightness.light,
-    colorSchemeSeed: primary,
+    colorScheme: ColorScheme.fromSeed(seedColor: primary, dynamicSchemeVariant: DynamicSchemeVariant.monochrome),
     scaffoldBackgroundColor: lightBackground,
     fontFamily: 'Inter',
     appBarTheme: const AppBarTheme(

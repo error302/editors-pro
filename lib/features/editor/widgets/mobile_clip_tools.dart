@@ -83,7 +83,7 @@ class MobileClipTools extends ConsumerWidget {
                   const SizedBox(width: StudioSpace.x3),
                   Icon(
                     locked ? Icons.lock_outline : Icons.movie_outlined,
-                    color: StudioColors.blue,
+                    color: StudioColors.textPrimary,
                     size: 15,
                   ),
                   const SizedBox(width: StudioSpace.x2),
@@ -127,7 +127,7 @@ class MobileClipTools extends ConsumerWidget {
                             : Icons.volume_up_rounded,
                         size: 18,
                         color: clip.muted
-                            ? StudioColors.blue
+                            ? StudioColors.textPrimary
                             : StudioColors.textSecondary,
                       ),
                     ),
@@ -257,7 +257,7 @@ class MobileClipTools extends ConsumerWidget {
         : destructive
             ? StudioColors.error
             : highlighted
-                ? StudioColors.blue
+                ? StudioColors.textPrimary
                 : StudioColors.textPrimary;
     final content = Column(
       mainAxisSize: MainAxisSize.min,
@@ -269,7 +269,7 @@ class MobileClipTools extends ConsumerWidget {
           height: 28,
           decoration: BoxDecoration(
             color: highlighted && onTap != null
-                ? StudioColors.blueSoft
+                ? StudioColors.elevatedHigh
                 : Colors.transparent,
             borderRadius: BorderRadius.circular(9),
           ),
@@ -293,7 +293,7 @@ class MobileClipTools extends ConsumerWidget {
             color: destructive || !isAvailable
                 ? color
                 : highlighted
-                    ? StudioColors.blue
+                    ? StudioColors.textPrimary
                     : StudioColors.textSecondary,
           ),
         ),
@@ -656,12 +656,12 @@ class MobileEditActionLabel extends StatelessWidget {
     final iconColor = !enabled
         ? StudioColors.textTertiary
         : primary
-            ? StudioColors.blue
+            ? StudioColors.textPrimary
             : StudioColors.textPrimary;
     final labelColor = !enabled
         ? StudioColors.textTertiary
         : primary
-            ? StudioColors.blue
+            ? StudioColors.textPrimary
             : StudioColors.textSecondary;
     return Column(
       mainAxisAlignment: MainAxisAlignment.center,
@@ -669,15 +669,15 @@ class MobileEditActionLabel extends StatelessWidget {
         AnimatedContainer(
           duration: StudioMotion.fast,
           curve: StudioMotion.snappy,
-          width: 34,
-          height: 26,
+          width: 42,
+          height: 28,
           decoration: BoxDecoration(
             color: primary && enabled
-                ? StudioColors.blueSoft
+                ? StudioColors.elevatedHigh
                 : Colors.transparent,
             borderRadius: BorderRadius.circular(9),
           ),
-          child: Icon(icon, size: 20, color: iconColor),
+          child: Icon(icon, size: 22, color: iconColor),
         ),
         const SizedBox(height: 2),
         Text(
@@ -685,7 +685,9 @@ class MobileEditActionLabel extends StatelessWidget {
           maxLines: 1,
           overflow: TextOverflow.ellipsis,
           style: TextStyle(
-            fontSize: 11,
+            fontFamily: 'Inter',
+            fontSize: 11.5,
+            letterSpacing: -0.12,
             height: 1.1,
             fontWeight: primary && enabled ? FontWeight.w700 : FontWeight.w600,
             color: labelColor,

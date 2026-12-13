@@ -31,6 +31,35 @@ import java.io.OutputStream
  */
 object StorageIntegration {
 
+    // Run on the storage task queue. ImageDecoder applies the camera orientation.
+    fun decodeGalleryPhoto(context: Context, path: String): String {
+        require(Build.VERSION.SDK_INT >= 28) { "This photo needs Android 9 or newer." }
+        val source = android.graphics.ImageDecoder.createSource(File(path))
+        val bitmap = android.graphics.ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
+            decoder.allocator = android.graphics.ImageDecoder.ALLOCATOR_SOFTWARE
+            val longest = maxOf(info.size.width, info.size.height)
+            if (longest > 4096) {
+                val scale = 4096.0 / longest
+                decoder.setTargetSize(maxOf(1, (info.size.width * scale).toInt()),
+                    maxOf(1, (info.size.height * scale).toInt()))
+            }
+        }
+        try {
+            val output = File.createTempFile("photo_", ".png", context.cacheDir)
+            try {
+                output.outputStream().use {
+                    check(bitmap.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it))
+                }
+                return output.absolutePath
+            } catch (e: Exception) {
+                output.delete()
+                throw e
+            }
+        } finally {
+            bitmap.recycle()
+        }
+    }
+
     private const val TAG = "StorageIntegration"
 
     // ─── Content URI to File Path ────────────────────────────────────

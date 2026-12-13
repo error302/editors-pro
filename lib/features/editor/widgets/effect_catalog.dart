@@ -15,6 +15,8 @@ import '../../../src/rust/api/effect_thumbnails.dart';
 import '../../onboarding/providers/onboarding_provider.dart';
 import '../../projects/providers/project_provider.dart';
 import '../providers/editor_provider.dart';
+import '../../../core/services/engine_service.dart';
+import 'effect_comparison.dart';
 import 'transition_picker.dart';
 
 /// Effects Studio — library first, controls second (master plan §4.4.F).
@@ -25,6 +27,7 @@ import 'transition_picker.dart';
 /// reveals precision controls once something is applied. The library, the
 /// stack, the saved looks and every native call are unchanged underneath.
 const _kEffectCategories = [
+  'Animation',
   'Color',
   'Stylize',
   'Detail',
@@ -38,6 +41,8 @@ const _kEffectCategories = [
 
 const _lookCollections = <String, Set<String>>{
   'Everyday': {
+    'linen',
+    'coast',
     'clean',
     'cool',
     'warm',
@@ -48,6 +53,8 @@ const _lookCollections = <String, Set<String>>{
     'forest',
   },
   'Cinema': {
+    'silver_print',
+    'tungsten',
     'cinematic',
     'dramatic',
     'soft_film',
@@ -56,8 +63,18 @@ const _lookCollections = <String, Set<String>>{
     'mono_chrome',
     'midnight',
   },
-  'Film & tape': {'vintage', 'film_stock', 'vhs_89', 'faded_film', 'retro_8mm'},
+  'Film & tape': {
+    'newsprint',
+    'contact_sheet',
+    'vintage',
+    'film_stock',
+    'vhs_89',
+    'faded_film',
+    'retro_8mm'
+  },
   'Creative': {
+    'split_glass',
+    'burn_in',
     'neon_nights',
     'dreamscape',
     'miniature',
@@ -100,6 +117,7 @@ class _EffectCatalogState extends ConsumerState<EffectCatalog> {
   List<FilterPresetInfo> _looks = [];
   List<EffectInfo> _effects = [];
   List<UserLook> _myLooks = [];
+  final _fxScroll = ScrollController();
   final _searchController = TextEditingController();
   String _query = '';
   String _category = 'All';
@@ -175,6 +193,7 @@ class _EffectCatalogState extends ConsumerState<EffectCatalog> {
 
   @override
   void dispose() {
+    _fxScroll.dispose();
     _searchController.dispose();
     super.dispose();
   }
@@ -346,20 +365,65 @@ class _EffectCatalogState extends ConsumerState<EffectCatalog> {
     _persistPreferences();
   }
 
-  Future<void> _addFilter(FilterTypeInfo filter) async {
+  EffectInfo? _applied(FilterTypeInfo filter) => _effects
+      .where((fx) =>
+          fx.name == filter.displayName &&
+          !fx.parameters.any((p) => p.name.startsWith('__look')))
+      .lastOrNull;
+
+  void _focusAdjustment(String id) {
+    if (_searching) _toggleSearch();
+    setState(() => _focusedEffectId = id);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && _fxScroll.hasClients) _fxScroll.jumpTo(0);
+    });
+  }
+
+  Future<void> _previewFilter(FilterTypeInfo filter) async {
+    if (!_canEdit) return;
+    final current = _applied(filter);
+    if (current != null) return _focusAdjustment(current.id);
+    final state = ref.read(editorProvider);
+    final id = state.selectedClipId;
+    final clip = ref
+        .read(currentProjectProvider)
+        ?.tracks
+        .expand((t) => t.clips)
+        .where((c) => c.id == id)
+        .firstOrNull;
+    if (id == null || clip == null) return;
+    final amount = await showModalBottomSheet<double>(
+      context: context,
+      isScrollControlled: true,
+      useSafeArea: true,
+      backgroundColor: StudioColors.surface,
+      builder: (_) => _FxAudition(
+          filter: filter,
+          clip: clip,
+          timeMs: state.currentTimeMs,
+          initial: _thumbnails['fx:${filter.name}']),
+    );
+    if (amount != null && mounted && _sameClip(id))
+      await _addFilter(filter, amount);
+  }
+
+  Future<void> _addFilter(FilterTypeInfo filter, [double? amount]) async {
     if (!_canEdit) return;
     final clipId = ref.read(editorProvider).selectedClipId;
     setState(() => _busy = true);
     try {
-      final id = await ref.read(editorProvider.notifier).addEffect(filter.name);
+      final editor = ref.read(editorProvider.notifier);
+      final id = amount == null
+          ? await editor.addEffect(filter.name)
+          : await editor.addEffectAtStrength(filter.name, amount);
       if (!mounted || !_sameClip(clipId)) return;
       if (id == null) {
         _message(
             ref.read(editorProvider).lastError ?? 'Could not add adjustment');
       } else {
         _rememberFilter(filter.name);
-        setState(() => _focusedEffectId = id);
         await _loadEffects();
+        if (mounted && _sameClip(clipId)) _focusAdjustment(id);
       }
     } finally {
       if (mounted) setState(() => _busy = false);
@@ -718,107 +782,206 @@ class _EffectCatalogState extends ConsumerState<EffectCatalog> {
       final clipId = state.selectedClipId;
       final showControls =
           !_searching || (_query.isEmpty && !searchingWithKeyboard);
-      return Material(
-        color: StudioColors.surface,
-        child: Column(
-          children: [
-            if (!searchingWithKeyboard)
-              Padding(
-                padding: const EdgeInsets.fromLTRB(StudioSpace.x3,
-                    StudioSpace.x2, StudioSpace.x2, StudioSpace.x2),
-                child: Row(
-                  children: [
-                    Expanded(
-                      child: StudioSegmented(
-                        semanticLabel: 'Effect library sections',
-                        items: constraints.maxWidth < 430
-                            ? const ['Looks', 'FX', 'Applied', 'Cuts', 'Saved']
-                            : const [
-                                'Looks',
-                                'Visual FX',
-                                'Applied',
-                                'Transitions',
-                                'Saved',
-                              ],
-                        index: _tab,
-                        onChanged: (index) =>
-                            _updateBrowser(() => _tab = index),
-                      ),
-                    ),
-                    const SizedBox(width: 4),
-                    StudioTapTarget(
-                      label: _searching ? 'Close search' : 'Search effects',
-                      onTap: _toggleSearch,
-                      child: Icon(
-                        _searching ? Icons.close : Icons.search,
-                        size: 20,
-                        color: _searching
-                            ? StudioColors.blue
-                            : StudioColors.textSecondary,
-                      ),
-                    ),
-                    StudioTapTarget(
-                      label: _favoritesOnly ? 'Show all' : 'Show favourites',
-                      onTap: () => _updateBrowser(
-                          () => _favoritesOnly = !_favoritesOnly),
-                      child: Icon(
-                        _favoritesOnly
-                            ? Icons.bookmark
-                            : Icons.bookmark_border_rounded,
-                        size: 20,
-                        color: _favoritesOnly
-                            ? StudioColors.warning
-                            : StudioColors.textSecondary,
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-            if (_searching)
-              Padding(
-                padding: const EdgeInsets.fromLTRB(
-                    StudioSpace.x3, 0, StudioSpace.x3, StudioSpace.x2),
-                child: TextField(
-                  key: const ValueKey('effect-search'),
-                  controller: _searchController,
-                  autofocus: true,
-                  style: const TextStyle(fontSize: 13),
-                  decoration: InputDecoration(
-                    isDense: true,
-                    hintText: 'Search effects and looks',
-                    prefixIcon: const Icon(Icons.search, size: 18),
-                    suffixIcon: searchingWithKeyboard
-                        ? IconButton(
-                            tooltip: 'Close search',
-                            onPressed: _toggleSearch,
-                            icon: const Icon(Icons.close),
-                          )
-                        : null,
-                    filled: true,
-                    fillColor: StudioColors.elevated,
-                    border: OutlineInputBorder(
-                      borderRadius: BorderRadius.circular(StudioRadius.control),
-                      borderSide: BorderSide.none,
+      final theme = Theme.of(context);
+      const silver = Color(0xFFCED6DF);
+      return Theme(
+          data: theme.copyWith(
+            colorScheme: theme.colorScheme.copyWith(
+                primary: silver,
+                onPrimary: StudioColors.canvas,
+                secondaryContainer: StudioColors.elevatedHigh,
+                onSecondaryContainer: StudioColors.textPrimary),
+            sliderTheme: theme.sliderTheme.copyWith(
+                activeTrackColor: silver,
+                inactiveTrackColor: StudioColors.elevatedHigh,
+                thumbColor: silver,
+                trackHeight: 3,
+                thumbShape: const RoundSliderThumbShape(enabledThumbRadius: 6)),
+            switchTheme: SwitchThemeData(
+                trackColor: WidgetStateProperty.resolveWith((states) =>
+                    states.contains(WidgetState.selected)
+                        ? silver
+                        : StudioColors.elevatedHigh)),
+            textButtonTheme: TextButtonThemeData(
+                style: TextButton.styleFrom(
+                    foregroundColor: silver,
+                    textStyle: const TextStyle(
+                        fontFamily: 'Inter',
+                        fontSize: 12,
+                        fontWeight: FontWeight.w600))),
+          ),
+          child: Material(
+            color: StudioColors.surface,
+            child: Column(
+              children: [
+                if (!searchingWithKeyboard)
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(StudioSpace.x3,
+                        StudioSpace.x2, StudioSpace.x2, StudioSpace.x2),
+                    child: Row(
+                      children: [
+                        Expanded(
+                          child: _sections(constraints.maxWidth < 480),
+                        ),
+                        if (_tab == 2 && clipId != null && _effects.isNotEmpty)
+                          TextButton.icon(
+                            onPressed: enabled ? () => _compare(clipId) : null,
+                            icon: const Icon(Icons.compare_rounded, size: 18),
+                            label: const Text('Compare'),
+                          ),
+                        if (_tab < 2) ...[
+                          const SizedBox(width: 4),
+                          StudioTapTarget(
+                            label:
+                                _searching ? 'Close search' : 'Search effects',
+                            onTap: _toggleSearch,
+                            child: Icon(
+                              _searching ? Icons.close : Icons.search,
+                              size: 20,
+                              color: _searching
+                                  ? StudioColors.textPrimary
+                                  : StudioColors.textSecondary,
+                            ),
+                          ),
+                          StudioTapTarget(
+                            label:
+                                _favoritesOnly ? 'Show all' : 'Show favourites',
+                            onTap: () => _updateBrowser(
+                                () => _favoritesOnly = !_favoritesOnly),
+                            child: Icon(
+                              _favoritesOnly
+                                  ? Icons.bookmark
+                                  : Icons.bookmark_border_rounded,
+                              size: 20,
+                              color: _favoritesOnly
+                                  ? StudioColors.textPrimary
+                                  : StudioColors.textSecondary,
+                            ),
+                          ),
+                        ],
+                      ],
                     ),
                   ),
-                  onChanged: (value) => _updateBrowser(() => _query = value),
+                if (_searching)
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(
+                        StudioSpace.x3, 0, StudioSpace.x3, StudioSpace.x2),
+                    child: TextField(
+                      key: const ValueKey('effect-search'),
+                      controller: _searchController,
+                      autofocus: true,
+                      style: const TextStyle(fontSize: 13),
+                      decoration: InputDecoration(
+                        isDense: true,
+                        hintText: 'Search effects and looks',
+                        prefixIcon: const Icon(Icons.search, size: 18),
+                        suffixIcon: searchingWithKeyboard
+                            ? IconButton(
+                                tooltip: 'Close search',
+                                onPressed: _toggleSearch,
+                                icon: const Icon(Icons.close),
+                              )
+                            : null,
+                        filled: true,
+                        fillColor: StudioColors.elevated,
+                        border: OutlineInputBorder(
+                          borderRadius:
+                              BorderRadius.circular(StudioRadius.control),
+                          borderSide: BorderSide.none,
+                        ),
+                      ),
+                      onChanged: (value) =>
+                          _updateBrowser(() => _query = value),
+                    ),
+                  ),
+                if (_busy) const LinearProgressIndicator(minHeight: 2),
+                Expanded(
+                  child: _buildTabBody(
+                    enabled,
+                    supports,
+                    clipId,
+                    inlineLookControls: inlineControls && showControls,
+                  ),
                 ),
-              ),
-            if (_busy) const LinearProgressIndicator(minHeight: 2),
-            Expanded(
-              child: _buildTabBody(
-                enabled,
-                supports,
-                clipId,
-                inlineLookControls: inlineControls && showControls,
+                if (!inlineControls && showControls && _tab != 3)
+                  _buildBottomBar(enabled, supports, clipId),
+              ],
+            ),
+          ));
+    });
+  }
+
+  void _selectSection(int index) {
+    if (_searching && index >= 2) _toggleSearch();
+    _updateBrowser(() => _tab = index);
+  }
+
+  Widget _sections(bool compact) {
+    final labels = compact
+        ? const ['Looks', 'FX', 'Applied', 'Cuts', 'Saved']
+        : const ['Looks', 'Visual FX', 'Applied', 'Transitions', 'Saved'];
+    const icons = [
+      Icons.photo_filter_rounded,
+      Icons.blur_on_rounded,
+      Icons.layers_rounded,
+      Icons.join_inner_rounded,
+      Icons.bookmarks_rounded
+    ];
+    return Row(children: [
+      for (var i = 0; i < labels.length; i++)
+        Expanded(
+          flex: compact && i == 1
+              ? 8
+              : i == 2 || i == 3 && !compact
+                  ? 14
+                  : 11,
+          child: Semantics(
+            selected: i == _tab,
+            button: true,
+            label: i == 3 ? 'Transitions' : labels[i],
+            excludeSemantics: true,
+            onTap: () => _selectSection(i),
+            child: InkWell(
+              borderRadius: BorderRadius.circular(12),
+              onTap: () => _selectSection(i),
+              child: AnimatedContainer(
+                duration: StudioMotion.fast,
+                height: 46,
+                padding: const EdgeInsets.symmetric(horizontal: 2),
+                decoration: BoxDecoration(
+                  color: i == _tab
+                      ? StudioColors.elevatedHigh
+                      : Colors.transparent,
+                  borderRadius: BorderRadius.circular(12),
+                ),
+                child: Column(
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    children: [
+                      Icon(icons[i],
+                          size: 18,
+                          color: i == _tab
+                              ? StudioColors.textPrimary
+                              : StudioColors.textSecondary),
+                      const SizedBox(height: 3),
+                      FittedBox(
+                          fit: BoxFit.scaleDown,
+                          child: Text(labels[i],
+                              style: TextStyle(
+                                  fontFamily: 'Inter',
+                                  fontSize: 11.5,
+                                  height: 1.1,
+                                  fontWeight: i == _tab
+                                      ? FontWeight.w700
+                                      : FontWeight.w600,
+                                  color: i == _tab
+                                      ? StudioColors.textPrimary
+                                      : StudioColors.textSecondary))),
+                    ]),
               ),
             ),
-            if (!inlineControls && showControls && _tab != 3)
-              _buildBottomBar(enabled, supports, clipId),
-          ],
+          ),
         ),
-      );
-    });
+    ]);
   }
 
   void _updateBrowser(VoidCallback update) {
@@ -843,7 +1006,7 @@ class _EffectCatalogState extends ConsumerState<EffectCatalog> {
           mainAxisSize: MainAxisSize.min,
           children: [
             const Icon(Icons.warning_amber_rounded,
-                color: StudioColors.warning, size: 28),
+                color: StudioColors.textPrimary, size: 28),
             const SizedBox(height: StudioSpace.x3),
             Text(
               _error!,
@@ -917,7 +1080,7 @@ class _EffectCatalogState extends ConsumerState<EffectCatalog> {
         if (looks.isEmpty)
           _emptyHint(
             _favoritesOnly
-                ? 'No favourite looks yet. Tap the star on a look to pin it here.'
+                ? 'No favourite looks yet. Bookmark a look to keep it here.'
                 : 'No look matches that search.',
           )
         else
@@ -955,6 +1118,7 @@ class _EffectCatalogState extends ConsumerState<EffectCatalog> {
         _effects.where((effect) => effect.id == _focusedEffectId).firstOrNull;
     final visible = _visibleFilters;
     return ListView(
+      controller: _fxScroll,
       padding: const EdgeInsets.fromLTRB(
           StudioSpace.x3, 0, StudioSpace.x3, StudioSpace.x4),
       children: [
@@ -969,6 +1133,12 @@ class _EffectCatalogState extends ConsumerState<EffectCatalog> {
         const SizedBox(height: StudioSpace.x2),
         if (focused != null && _query.trim().isEmpty)
           _effectRow(focused, enabled, clipId, focused: true),
+        if (enabled && focused == null)
+          const Padding(
+              padding: EdgeInsets.only(bottom: 10),
+              child: Text('Tap to preview or adjust. Use + to add instantly.',
+                  style: TextStyle(
+                      fontSize: 12, color: StudioColors.textSecondary))),
         if (visible.isEmpty)
           _emptyHint('No effect matches that search.')
         else
@@ -991,7 +1161,8 @@ class _EffectCatalogState extends ConsumerState<EffectCatalog> {
                     _persistPreferences();
                   }),
                   onAdd: () => _addFilter(filter),
-                  onTap: () => _addFilter(filter),
+                  selected: _applied(filter) != null,
+                  onTap: () => _previewFilter(filter),
                 ),
             ],
           ),
@@ -1009,13 +1180,25 @@ class _EffectCatalogState extends ConsumerState<EffectCatalog> {
                 for (final filter in _filters.where((f) => f.name == name))
                   ActionChip(
                     label: Text(filter.displayName),
-                    onPressed: enabled ? () => _addFilter(filter) : null,
+                    onPressed: enabled ? () => _previewFilter(filter) : null,
                   ),
             ],
           ),
         ],
       ],
     );
+  }
+
+  void _compare(String clipId) {
+    final state = ref.read(editorProvider);
+    if (state.isPlaying) ref.read(editorProvider.notifier).togglePlayback();
+    FocusScope.of(context).unfocus();
+    Navigator.of(context).push(MaterialPageRoute<void>(
+      fullscreenDialog: true,
+      builder: (_) => EffectComparison(
+          load: () => EngineService.instance.api
+              .compareClipEffects(clipId, state.currentTimeMs)),
+    ));
   }
 
   Widget _buildStack(bool enabled, bool supports, String? clipId) {
@@ -1102,8 +1285,8 @@ class _EffectCatalogState extends ConsumerState<EffectCatalog> {
           if (_libraryError != null) ...[
             const SizedBox(height: StudioSpace.x3),
             Text(_libraryError!,
-                style:
-                    const TextStyle(color: StudioColors.warning, fontSize: 12)),
+                style: const TextStyle(
+                    color: StudioColors.textPrimary, fontSize: 12)),
             TextButton(onPressed: _loadMyLooks, child: const Text('Retry')),
           ] else if (_myLooks.isEmpty)
             const Padding(
@@ -1118,11 +1301,11 @@ class _EffectCatalogState extends ConsumerState<EffectCatalog> {
                 width: 38,
                 height: 38,
                 decoration: BoxDecoration(
-                  color: StudioColors.blueSoft,
+                  color: StudioColors.elevatedHigh,
                   borderRadius: BorderRadius.circular(StudioRadius.control),
                 ),
                 child: const Icon(Icons.bookmark_outline,
-                    size: 18, color: StudioColors.blue),
+                    size: 18, color: StudioColors.textPrimary),
               ),
               title: Text(look.name),
               subtitle: const Text('Tap to apply to the selected clip'),
@@ -1160,9 +1343,9 @@ class _EffectCatalogState extends ConsumerState<EffectCatalog> {
             crossAxisCount: columns,
             shrinkWrap: true,
             physics: const NeverScrollableScrollPhysics(),
-            mainAxisSpacing: StudioSpace.x3,
-            crossAxisSpacing: StudioSpace.x3,
-            childAspectRatio: 1.03,
+            mainAxisSpacing: StudioSpace.x1,
+            crossAxisSpacing: StudioSpace.x1,
+            childAspectRatio: 0.90,
             children: children,
           );
         },
@@ -1186,7 +1369,13 @@ class _EffectCatalogState extends ConsumerState<EffectCatalog> {
   }) {
     final thumbnail = _clipThumbnailPath;
     final placeholder = Center(
-      child: Icon(icon, size: 24, color: StudioColors.textSecondary),
+      child: DecoratedBox(
+        decoration: const BoxDecoration(
+            shape: BoxShape.circle, color: StudioColors.surface),
+        child: Padding(
+            padding: const EdgeInsets.all(9),
+            child: Icon(icon, size: 22, color: StudioColors.textPrimary)),
+      ),
     );
     final preview = switch ((artwork, thumbnail)) {
       (final Uint8List pixels, _) => Image.memory(
@@ -1208,10 +1397,10 @@ class _EffectCatalogState extends ConsumerState<EffectCatalog> {
       onTap: enabled ? onTap : null,
       child: DecoratedBox(
         decoration: BoxDecoration(
-          color: selected ? StudioColors.blueSoft : StudioColors.elevated,
+          color: selected ? StudioColors.elevatedHigh : StudioColors.surface,
           borderRadius: BorderRadius.circular(StudioRadius.control),
           border: Border.all(
-            color: selected ? StudioColors.blue : StudioColors.hairline,
+            color: selected ? StudioColors.textPrimary : Colors.transparent,
             width: selected ? 2 : 1,
           ),
         ),
@@ -1223,7 +1412,7 @@ class _EffectCatalogState extends ConsumerState<EffectCatalog> {
                 child: ClipRRect(
                   borderRadius: BorderRadius.circular(7),
                   child: ColoredBox(
-                    color: StudioColors.surface,
+                    color: StudioColors.elevated,
                     child: Stack(
                       fit: StackFit.expand,
                       children: [
@@ -1233,7 +1422,7 @@ class _EffectCatalogState extends ConsumerState<EffectCatalog> {
                             left: 5,
                             top: 5,
                             child: Icon(Icons.check_circle,
-                                size: 19, color: StudioColors.blue),
+                                size: 19, color: StudioColors.textPrimary),
                           ),
                         if (onFavorite != null)
                           Positioned(
@@ -1251,7 +1440,7 @@ class _EffectCatalogState extends ConsumerState<EffectCatalog> {
                               style: IconButton.styleFrom(
                                 backgroundColor: Colors.black54,
                                 foregroundColor: favorite
-                                    ? StudioColors.warning
+                                    ? StudioColors.textPrimary
                                     : StudioColors.textPrimary,
                               ),
                               icon: Icon(favorite
@@ -1276,7 +1465,9 @@ class _EffectCatalogState extends ConsumerState<EffectCatalog> {
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
                           style: const TextStyle(
-                            fontSize: 12,
+                            fontFamily: 'Inter',
+                            fontSize: 12.5,
+                            letterSpacing: -0.15,
                             fontWeight: FontWeight.w600,
                             color: StudioColors.textPrimary,
                           ),
@@ -1329,7 +1520,7 @@ class _EffectCatalogState extends ConsumerState<EffectCatalog> {
                   final category = categories[index];
                   final selected = selection == category;
                   return StudioPressable(
-                    borderRadius: StudioRadius.capsule,
+                    borderRadius: 4,
                     onTap: () => onChanged(category),
                     child: AnimatedContainer(
                       duration: StudioMotion.fast,
@@ -1337,26 +1528,23 @@ class _EffectCatalogState extends ConsumerState<EffectCatalog> {
                       padding: const EdgeInsets.symmetric(horizontal: 12),
                       alignment: Alignment.center,
                       decoration: BoxDecoration(
-                        color: selected
-                            ? StudioColors.blueSoft
-                            : StudioColors.elevated,
-                        borderRadius:
-                            BorderRadius.circular(StudioRadius.capsule),
-                        border: Border.all(
+                        border: Border(
+                            bottom: BorderSide(
                           color: selected
-                              ? StudioColors.blueBorder
+                              ? StudioColors.textPrimary
                               : Colors.transparent,
-                        ),
+                          width: 2,
+                        )),
                       ),
                       child: Text(
                         category,
                         style: TextStyle(
                           fontFamily: 'Inter',
-                          fontSize: 11.5,
+                          fontSize: 12,
                           fontWeight:
                               selected ? FontWeight.w700 : FontWeight.w500,
                           color: selected
-                              ? StudioColors.blue
+                              ? StudioColors.textPrimary
                               : StudioColors.textSecondary,
                         ),
                       ),
@@ -1378,7 +1566,7 @@ class _EffectCatalogState extends ConsumerState<EffectCatalog> {
                   for (final category in categories)
                     PopupMenuItem(value: category, child: Text(category)),
                 ],
-                child: const Icon(Icons.segment, size: 18),
+                child: const Icon(Icons.tune_rounded, size: 18),
                 padding: EdgeInsets.zero,
               ),
             ),
@@ -1404,7 +1592,7 @@ class _EffectCatalogState extends ConsumerState<EffectCatalog> {
         color: StudioColors.elevated,
         borderRadius: BorderRadius.circular(StudioRadius.card),
         border: Border.all(
-            color: focused ? StudioColors.blueBorder : StudioColors.hairline),
+            color: focused ? StudioColors.textSecondary : Colors.transparent),
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
@@ -1581,6 +1769,12 @@ class _EffectCatalogState extends ConsumerState<EffectCatalog> {
               alignment: WrapAlignment.spaceBetween,
               spacing: StudioSpace.x2,
               children: [
+                if (clipId != null)
+                  IconButton(
+                    tooltip: 'Compare effects',
+                    icon: const Icon(Icons.compare_rounded, size: 20),
+                    onPressed: enabled ? () => _compare(clipId) : null,
+                  ),
                 TextButton.icon(
                   onPressed: enabled ? () => _applyLook('') : null,
                   icon: const Icon(Icons.close, size: 15),
@@ -1697,5 +1891,176 @@ class _EffectCatalogState extends ConsumerState<EffectCatalog> {
       default:
         return Icons.auto_fix_high;
     }
+  }
+}
+
+class _FxAudition extends StatefulWidget {
+  const _FxAudition(
+      {required this.filter,
+      required this.clip,
+      required this.timeMs,
+      this.initial});
+  final FilterTypeInfo filter;
+  final ClipModel clip;
+  final int timeMs;
+  final Uint8List? initial;
+
+  @override
+  State<_FxAudition> createState() => _FxAuditionState();
+}
+
+class _FxAuditionState extends State<_FxAudition> {
+  double amount = .75;
+  late int time;
+  Uint8List? frame, before;
+  bool comparing = false, failed = false, rendering = false;
+  Timer? debounce;
+  int generation = 0;
+  bool get motion => widget.filter.category == 'Animation';
+  int get last =>
+      widget.clip.startMs + (widget.clip.durationMs - 1).clamp(0, 1 << 50);
+
+  @override
+  void initState() {
+    super.initState();
+    final start = widget.clip.startMs;
+    time = motion
+        ? start + ((last - start) * .35).round()
+        : widget.timeMs.clamp(start, last);
+    frame = widget.initial;
+    _render();
+  }
+
+  void _schedule() {
+    generation++;
+    debounce?.cancel();
+    debounce = Timer(const Duration(milliseconds: 130), _render);
+  }
+
+  Future<void> _render() async {
+    if (rendering || !mounted) return;
+    rendering = true;
+    final request = generation;
+    final stamp = BigInt.from(time);
+    try {
+      final api = EngineService.instance.api;
+      final result = await api.renderEffectPreview(
+          clipId: widget.clip.id,
+          effectName: widget.filter.displayName,
+          intensity: amount,
+          timeMs: stamp,
+          maxWidth: 720);
+      if (!mounted || request != generation) return;
+      setState(() {
+        frame = result;
+        failed = false;
+      });
+      if (before == null) {
+        final base = await api.getFramePreview(timeMs: stamp);
+        if (mounted && request == generation) setState(() => before = base);
+      }
+    } catch (_) {
+      if (mounted && request == generation) setState(() => failed = true);
+    } finally {
+      rendering = false;
+      if (mounted && request != generation) _schedule();
+    }
+  }
+
+  @override
+  void dispose() {
+    debounce?.cancel();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final display = comparing ? before : frame;
+    return SafeArea(
+        child: SingleChildScrollView(
+      padding: const EdgeInsets.fromLTRB(18, 10, 18, 14),
+      child: Column(mainAxisSize: MainAxisSize.min, children: [
+        Row(children: [
+          Expanded(
+              child: Text(widget.filter.displayName,
+                  style: const TextStyle(
+                      fontSize: 18, fontWeight: FontWeight.w600))),
+          const CloseButton(),
+        ]),
+        if (widget.filter.description.isNotEmpty)
+          Align(
+              alignment: Alignment.centerLeft,
+              child: Text(widget.filter.description)),
+        const SizedBox(height: 12),
+        ClipRRect(
+            borderRadius: BorderRadius.circular(8),
+            child: ColoredBox(
+                color: Colors.black,
+                child: SizedBox(
+                    width: double.infinity,
+                    height: MediaQuery.sizeOf(context).height * .34,
+                    child: display == null
+                        ? Center(
+                            child: failed
+                                ? const Text('Preview unavailable')
+                                : const CircularProgressIndicator())
+                        : Image.memory(display,
+                            gaplessPlayback: true,
+                            fit: BoxFit.contain,
+                            errorBuilder: (_, __, ___) => const Center(
+                                child: Text('Preview unavailable')))))),
+        if (failed && display != null) const Text('Preview could not refresh'),
+        if (motion && last > widget.clip.startMs)
+          Row(children: [
+            const Text('Scrub'),
+            Expanded(
+                child: Slider(
+                    min: widget.clip.startMs.toDouble(),
+                    max: last.toDouble(),
+                    value: time.toDouble(),
+                    onChanged: (value) {
+                      setState(() {
+                        time = value.round();
+                        before = null;
+                      });
+                      _schedule();
+                    })),
+            Text(
+                '${((time - widget.clip.startMs) / 1000).toStringAsFixed(2)} s'),
+          ]),
+        if (widget.filter.parameters.isNotEmpty &&
+            widget.filter.icon != 'chroma_key')
+          Row(children: [
+            const Text('Strength'),
+            Expanded(
+                child: Slider(
+                    value: amount,
+                    min: .01,
+                    divisions: 99,
+                    onChanged: (value) {
+                      setState(() => amount = value);
+                      _schedule();
+                    })),
+            Text('${(amount * 100).round()}%'),
+          ]),
+        const SizedBox(height: 12),
+        Row(children: [
+          Expanded(
+              child: Listener(
+            onPointerDown: (_) => setState(() => comparing = before != null),
+            onPointerUp: (_) => setState(() => comparing = false),
+            onPointerCancel: (_) => setState(() => comparing = false),
+            child: OutlinedButton(
+                onPressed: before == null ? null : () {},
+                child: Text(comparing ? 'Before' : 'Hold to compare')),
+          )),
+          const SizedBox(width: 12),
+          Expanded(
+              child: FilledButton(
+                  onPressed: () => Navigator.pop(context, amount),
+                  child: const Text('Apply effect'))),
+        ]),
+      ]),
+    ));
   }
 }

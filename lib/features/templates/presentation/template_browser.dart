@@ -1,4 +1,6 @@
-import 'package:file_picker/file_picker.dart';
+import 'package:path/path.dart' as p;
+import '../../../core/services/gallery_picker.dart';
+import '../../editor/services/media_library_service.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
@@ -6,6 +8,8 @@ import 'package:go_router/go_router.dart';
 import '../../../core/extensions/context_extensions.dart';
 import '../../../core/theme/app_theme.dart';
 import '../providers/template_provider.dart';
+
+final templateGalleryProvider = Provider((ref) => pickGallery);
 
 /// Template category filter options
 enum TemplateCategoryFilter {
@@ -1051,6 +1055,12 @@ class _TemplateDetailSheetState extends ConsumerState<_TemplateDetailSheet> {
   /// Slot assignments: slotId -> mediaPath
   final Map<String, String> _assignments = {};
   bool _isCreating = false;
+  bool _picking = false;
+  String? _galleryError;
+  List<PlaceholderSlotData> get _openShots => _slots
+      .where((slot) =>
+          slot.mediaType == 'video' && !_assignments.containsKey(slot.id))
+      .toList();
 
   /// Get the placeholder slots for this template
   List<PlaceholderSlotData> get _slots =>
@@ -1058,7 +1068,7 @@ class _TemplateDetailSheetState extends ConsumerState<_TemplateDetailSheet> {
 
   /// Whether at least one video slot is filled
   bool get _canCreate {
-    if (_isCreating) return false;
+    if (_isCreating || _picking) return false;
     // At least one video slot must be filled
     final videoSlots = _slots.where((s) => s.mediaType == 'video');
     return videoSlots.any((s) => _assignments.containsKey(s.id));
@@ -1229,6 +1239,23 @@ class _TemplateDetailSheetState extends ConsumerState<_TemplateDetailSheet> {
                 const SizedBox(height: AppTheme.spacing12),
               ],
 
+              if (_openShots.isNotEmpty)
+                SizedBox(
+                    width: double.infinity,
+                    child: OutlinedButton.icon(
+                      onPressed:
+                          _picking || _isCreating ? null : () => _pickMedia(),
+                      icon: const Icon(Icons.photo_library_outlined, size: 19),
+                      label: const Text('Choose from Gallery'),
+                    )),
+              if (_openShots.length > 1)
+                Text(
+                    'Choose up to ${_openShots.length} photos or videos to fill empty shots in order.',
+                    style: context.textTheme.bodySmall),
+              if (_galleryError != null)
+                Text(_galleryError!,
+                    style: const TextStyle(color: AppTheme.error)),
+              const SizedBox(height: 12),
               // Placeholder slot items
               ...slots.map((slot) {
                 final isFilled = _assignments.containsKey(slot.id);
@@ -1236,7 +1263,7 @@ class _TemplateDetailSheetState extends ConsumerState<_TemplateDetailSheet> {
                   slot: slot,
                   isFilled: isFilled,
                   assignedPath: _assignments[slot.id],
-                  onPickMedia: () => _pickMediaForSlot(slot),
+                  onPickMedia: () => _pickMedia(slot),
                   onRemove:
                       isFilled ? () => _removeMediaFromSlot(slot.id) : null,
                 );
@@ -1286,38 +1313,40 @@ class _TemplateDetailSheetState extends ConsumerState<_TemplateDetailSheet> {
     );
   }
 
-  Future<void> _pickMediaForSlot(PlaceholderSlotData slot) async {
+  Future<void> _pickMedia([PlaceholderSlotData? target]) async {
+    if (_picking || _isCreating) return;
+    final slots = target == null ? _openShots : [target];
+    if (slots.isEmpty) return;
+    setState(() {
+      _picking = true;
+      _galleryError = null;
+    });
     try {
-      final allowedExtensions = slot.mediaType == 'video'
-          ? ['mp4', 'mov', 'avi', 'mkv', 'webm']
-          : ['jpg', 'jpeg', 'png', 'webp', 'gif'];
-
-      final result = await FilePicker.platform.pickFiles(
-        type: FileType.custom,
-        allowedExtensions: allowedExtensions,
-        allowMultiple: false,
+      final files = await ref.read(templateGalleryProvider)(
+        multiple: slots.length > 1,
+        photosOnly: target?.mediaType == 'image',
+        limit: slots.length,
       );
-
-      if (result != null && result.files.single.path != null) {
-        setState(() {
-          _assignments[slot.id] = result.files.single.path!;
-        });
-      }
-    } catch (e) {
-      // File picker not available on all platforms; fall back gracefully
-      if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text(
-            'Could not open file picker: $e',
-          ),
-          duration: const Duration(seconds: 2),
-        ),
-      );
+      if (!mounted || files.isEmpty) return;
+      setState(() {
+        for (var i = 0; i < files.length && i < slots.length; i++) {
+          _assignments[slots[i].id] = files[i].path;
+        }
+        if (files.length > slots.length) {
+          _galleryError = 'Only the first ${slots.length} selections fit.';
+        }
+      });
+    } catch (error) {
+      if (mounted)
+        setState(() => _galleryError =
+            'Could not read the selection. Try another photo or video.');
+    } finally {
+      if (mounted) setState(() => _picking = false);
     }
   }
 
   void _removeMediaFromSlot(String slotId) {
+    if (_picking || _isCreating) return;
     setState(() {
       _assignments.remove(slotId);
     });
@@ -1331,12 +1360,20 @@ class _TemplateDetailSheetState extends ConsumerState<_TemplateDetailSheet> {
       // the template in the engine and registers the project (library/DB,
       // .epp, current project) via the project provider, returning the
       // registered project ID only on full success.
+      final library = MediaLibraryService();
+      final saved = <String, String>{};
+      for (final path in _assignments.values.toSet()) {
+        final file = await library.copyIntoLibrary(
+            sourcePath: path, fileName: p.basename(path));
+        saved[path] = file.path;
+      }
+      if (!mounted) return;
       final notifier = ref.read(templateProvider.notifier);
       notifier.selectTemplate(widget.template);
 
       // Apply all assignments to the provider
       for (final entry in _assignments.entries) {
-        notifier.assignMedia(entry.key, entry.value);
+        notifier.assignMedia(entry.key, saved[entry.value]!);
       }
 
       final projectId = await notifier.createProject();
@@ -1502,7 +1539,7 @@ class _PlaceholderSlotItem extends StatelessWidget {
                     Text(
                       isFilled
                           ? assignedPath!.split('/').last
-                          : 'Tap to select ${isVideoSlot ? "video" : "image"}',
+                          : '${isVideoSlot ? "Photo or video" : "Photo overlay"} · Tap to choose',
                       style: context.textTheme.bodySmall?.copyWith(
                         color:
                             isFilled ? AppTheme.success : AppTheme.textDisabled,

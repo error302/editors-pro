@@ -65,7 +65,8 @@ void main() {
 
     final saveButton = find.text('Save to Gallery');
     expect(find.text('Remove local copy'), findsNothing);
-    await tester.drag(find.byType(ListView), const Offset(0, -400));
+    await tester.scrollUntilVisible(saveButton.hitTestable(), 100,
+        scrollable: find.byType(Scrollable).first);
     await tester.pump(const Duration(milliseconds: 500));
     await tester.tap(saveButton);
     await tester.pump();

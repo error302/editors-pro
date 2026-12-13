@@ -81,7 +81,8 @@ void main() {
     expect(find.descendant(of: summary, matching: find.text('1280 × 720')), findsOneWidget);
     expect(find.descendant(of: summary, matching: find.text('H.265')), findsOneWidget);
     final rate = find.byKey(const ValueKey('export-frame-rate'));
-    await tester.ensureVisible(rate);
+    await tester.scrollUntilVisible(rate.hitTestable(), -120,
+        scrollable: find.byType(Scrollable).first);
     await tester.pump();
     expect(find.textContaining('For TikTok, export at 60 fps or lower.'), findsOneWidget);
     await tester.tap(rate);

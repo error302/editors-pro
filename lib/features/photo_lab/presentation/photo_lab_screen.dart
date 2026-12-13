@@ -1,10 +1,8 @@
-import 'dart:io';
-
-import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
+import '../../../core/services/gallery_picker.dart';
 import '../data/photo_look_store.dart';
 import '../data/photo_project_repository.dart';
 import '../data/photo_render_service.dart';
@@ -120,21 +118,11 @@ class _PhotoLabScreenState extends ConsumerState<PhotoLabScreen> {
     if (_busy) return;
     setState(() => _importing = true);
     try {
-      final selection = await FilePicker.platform.pickFiles(
-        type: FileType.custom,
-        allowedExtensions: const ['jpg', 'jpeg', 'png', 'webp', 'bmp'],
-        withReadStream: true,
-      );
-      if (!mounted || selection == null) return;
-      final picked = selection.files.single;
-      final path = picked.path;
-      final source =
-          picked.readStream ?? (path != null ? File(path).openRead() : null);
-      if (source == null)
-        throw const FileSystemException('Could not read the selected image.');
+      final picked = (await pickGallery(photosOnly: true)).singleOrNull;
+      if (!mounted || picked == null) return;
       final project = await ref.read(photoProjectsProvider).create(
             fileName: picked.name,
-            source: source,
+            source: picked.openRead(),
             probe: ref.read(photoRendererProvider).probe,
           );
       if (mounted) await _open(project);

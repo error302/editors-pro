@@ -2,17 +2,17 @@ import 'package:flutter/material.dart';
 
 /// Editors Pro canonical design tokens (master plan §4.4.A).
 ///
-/// One blue accent, near-black canvas, graphite panels. Everything in the
+/// Neutral controls, near-black canvas, graphite panels. Everything in the
 /// editor and studio chrome should read from here rather than inventing
 /// per-screen values, so a change lands everywhere at once.
 class StudioColors {
   StudioColors._();
 
-  // Brand / accent — the only ordinary selection colour.
-  static const Color blue = Color(0xFF328BFF);
-  static const Color bluePressed = Color(0xFF1F6FE0);
-  static const Color blueSoft = Color(0x29328BFF); // 16% blue
-  static const Color blueBorder = Color(0x66328BFF); // 40% blue
+  // Neutral chrome keeps the viewer and color tools visually independent.
+  static const Color control = Color(0xFFDEE1E5);
+  static const Color controlSoft = Color(0x1FDEE1E5);
+  static const Color controlBorder = Color(0x66DEE1E5);
+  static const Color blue = Color(0xFF328BFF); // Blue histogram channel.
 
   // Surfaces.
   static const Color canvas = Color(0xFF0B0C0F);
@@ -33,11 +33,11 @@ class StudioColors {
   static const Color error = Color(0xFFFF453A);
 
   // Track accents — distinguishable, low saturation.
-  static const Color trackVideo = Color(0xFF4B9CD3);
-  static const Color trackAudio = Color(0xFF30D158);
-  static const Color trackText = Color(0xFFB39DFF);
-  static const Color trackOverlay = Color(0xFFFFB340);
-  static const Color playhead = Color(0xFFFF453A);
+  static const Color trackVideo = Color(0xFF91A7B9);
+  static const Color trackAudio = Color(0xFF84AF9F);
+  static const Color trackText = Color(0xFFB2A5C3);
+  static const Color trackOverlay = Color(0xFFC6AB85);
+  static const Color playhead = Color(0xFFE67D70);
 }
 
 class StudioSpace {

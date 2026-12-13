@@ -36,6 +36,18 @@ pub enum FilterType {
     Glitch,
     Posterize,
     Solarize,
+    SlowPush,
+    PullBack,
+    DriftLeft,
+    DriftRight,
+    Float,
+    Heartbeat,
+    PopIn,
+    Shake,
+    Mirror,
+    Scanlines,
+    Frost,
+    Ink,
     Pixelate,
 }
 
@@ -65,6 +77,18 @@ impl FilterType {
             FilterType::Glitch => "Glitch",
             FilterType::Posterize => "Posterize",
             FilterType::Solarize => "Solarize",
+            FilterType::SlowPush => "Slow Push",
+            FilterType::PullBack => "Pull Back",
+            FilterType::DriftLeft => "Drift Left",
+            FilterType::DriftRight => "Drift Right",
+            FilterType::Float => "Float",
+            FilterType::Heartbeat => "Heartbeat",
+            FilterType::PopIn => "Pop In",
+            FilterType::Shake => "Shake",
+            FilterType::Mirror => "Mirror",
+            FilterType::Scanlines => "Scanlines",
+            FilterType::Frost => "Frost",
+            FilterType::Ink => "Ink",
             FilterType::Pixelate => "Pixelate",
         }
     }
@@ -85,6 +109,8 @@ impl FilterType {
             | FilterType::Solarize
             | FilterType::Pixelate
             | FilterType::Posterize => "Stylize",
+            FilterType::SlowPush | FilterType::PullBack | FilterType::DriftLeft | FilterType::DriftRight | FilterType::Float | FilterType::Heartbeat | FilterType::PopIn | FilterType::Shake => "Animation",
+            FilterType::Mirror | FilterType::Ink | FilterType::Scanlines | FilterType::Frost => "Stylize",
             FilterType::Blur | FilterType::Sharpen => "Detail",
             FilterType::Halation | FilterType::ChromaticAberration | FilterType::TiltShift => "Optics",
             FilterType::FilmGrain => "Analog",
@@ -119,6 +145,18 @@ impl FilterType {
             FilterType::Glitch => "Banded displacement and RGB split.",
             FilterType::Posterize => "Quantize color into flat levels.",
             FilterType::Solarize => "Invert tones brighter than the threshold.",
+            FilterType::SlowPush => "Ease closer over the shot.",
+            FilterType::PullBack => "Start close and ease back.",
+            FilterType::DriftLeft => "Pan toward the right edge.",
+            FilterType::DriftRight => "Pan toward the left edge.",
+            FilterType::Float => "Gently bob up and down.",
+            FilterType::Heartbeat => "Pulse twice each second.",
+            FilterType::PopIn => "Spring into the frame.",
+            FilterType::Shake => "Add handheld camera motion.",
+            FilterType::Mirror => "Reflect the left half across the center.",
+            FilterType::Scanlines => "Add horizontal broadcast lines.",
+            FilterType::Frost => "Cool the shadows and lift blues.",
+            FilterType::Ink => "Draw dark contours over paper.",
             FilterType::Pixelate => "Reduce the frame to coarse color blocks.",
         }
     }
@@ -148,6 +186,18 @@ impl FilterType {
             FilterType::Glitch => "glitch",
             FilterType::Posterize => "posterize",
             FilterType::Solarize => "solarize",
+            FilterType::SlowPush => "slow_push",
+            FilterType::PullBack => "pull_back",
+            FilterType::DriftLeft => "drift_left",
+            FilterType::DriftRight => "drift_right",
+            FilterType::Float => "float",
+            FilterType::Heartbeat => "heartbeat",
+            FilterType::PopIn => "pop_in",
+            FilterType::Shake => "shake",
+            FilterType::Mirror => "mirror",
+            FilterType::Scanlines => "scanlines",
+            FilterType::Frost => "frost",
+            FilterType::Ink => "ink",
             FilterType::Pixelate => "pixelate",
         }
     }
@@ -164,6 +214,30 @@ impl FilterType {
             parameters: params,
             stabilization_track: None,
         }
+    }
+
+    /// Start library previews and their undoable insert at the same setting.
+    pub fn library_effect(&self, amount: f32) -> Effect {
+        let mut effect = self.to_effect();
+        let t = if amount.is_finite() { amount.clamp(0.0, 1.0) } else { 1.0 };
+        for p in &mut effect.parameters {
+            p.value = match p.name.as_str() {
+                "brightness" => t * 0.32,
+                "contrast" => t * 0.65,
+                "saturation" => 1.0 + t,
+                "hue" => (t * 120.0).round(),
+                "blur" => (t * 24.0).round() / 2.0,
+                "sharpen" => t * 1.5,
+                "temperature" => t * 0.8,
+                "posterize_levels" => (16.0 - t * 12.0).round(),
+                "solarize_threshold" => 1.0 - t * 0.8,
+                "pixel_size" => (2.0 + t * 22.0).round(),
+                "halation_threshold" | "halation_radius" | "grain_size" | "leak_hue"
+                | "duotone_hue" | "tilt_focus" | "vignette_radius" => p.value,
+                _ => t * p.value.max(0.8),
+            };
+        }
+        effect
     }
 
     /// Get the default parameters for this filter
@@ -240,6 +314,18 @@ impl FilterType {
             FilterType::Solarize => vec![
                 EffectParameter::new("solarize_threshold", "Threshold", 0.5, 0.0, 1.0, 0.01),
             ],
+            FilterType::SlowPush => vec![EffectParameter::new("slow_push", "Amount", 0.8, 0.0, 1.0, 0.01)],
+            FilterType::PullBack => vec![EffectParameter::new("pull_back", "Amount", 0.8, 0.0, 1.0, 0.01)],
+            FilterType::DriftLeft => vec![EffectParameter::new("drift_left", "Amount", 0.8, 0.0, 1.0, 0.01)],
+            FilterType::DriftRight => vec![EffectParameter::new("drift_right", "Amount", 0.8, 0.0, 1.0, 0.01)],
+            FilterType::Float => vec![EffectParameter::new("float", "Amount", 0.8, 0.0, 1.0, 0.01)],
+            FilterType::Heartbeat => vec![EffectParameter::new("heartbeat", "Amount", 0.8, 0.0, 1.0, 0.01)],
+            FilterType::PopIn => vec![EffectParameter::new("pop_in", "Amount", 0.8, 0.0, 1.0, 0.01)],
+            FilterType::Shake => vec![EffectParameter::new("shake", "Amount", 0.8, 0.0, 1.0, 0.01)],
+            FilterType::Mirror => vec![EffectParameter::new("mirror", "Amount", 0.8, 0.0, 1.0, 0.01)],
+            FilterType::Scanlines => vec![EffectParameter::new("scanlines", "Amount", 0.8, 0.0, 1.0, 0.01)],
+            FilterType::Frost => vec![EffectParameter::new("frost", "Amount", 0.8, 0.0, 1.0, 0.01)],
+            FilterType::Ink => vec![EffectParameter::new("ink", "Amount", 0.8, 0.0, 1.0, 0.01)],
             FilterType::Pixelate => vec![
                 EffectParameter::new("pixel_size", "Block Size", 8.0, 2.0, 32.0, 1.0),
             ],
@@ -271,6 +357,18 @@ impl FilterType {
             FilterType::Glitch,
             FilterType::Posterize,
             FilterType::Solarize,
+            FilterType::SlowPush,
+            FilterType::PullBack,
+            FilterType::DriftLeft,
+            FilterType::DriftRight,
+            FilterType::Float,
+            FilterType::Heartbeat,
+            FilterType::PopIn,
+            FilterType::Shake,
+            FilterType::Mirror,
+            FilterType::Scanlines,
+            FilterType::Frost,
+            FilterType::Ink,
             FilterType::Pixelate,
         ]
     }
@@ -378,6 +476,35 @@ impl FilterType {
             FilterType::Solarize => {
                 let threshold = param_value(params, "solarize_threshold", 0.5);
                 apply_solarize(data, threshold);
+            }
+            // Motion is sampled in canvas coordinates with the clip keyframes.
+            FilterType::SlowPush | FilterType::PullBack | FilterType::DriftLeft | FilterType::DriftRight | FilterType::Float | FilterType::Heartbeat | FilterType::PopIn | FilterType::Shake => {},
+            FilterType::Mirror | FilterType::Ink | FilterType::Scanlines | FilterType::Frost => {
+                if width == 0 || height == 0 { return; }
+                let amount = param_value(params, self.icon(), 0.8).clamp(0.0,1.0);
+                let stride = width as usize * 4;
+                let src = data.to_vec();
+                data.par_chunks_exact_mut(4).enumerate().for_each(|(i,p)| {
+                    let j = i*4;
+                    let x = j % stride;
+                    let ink = if *self == FilterType::Ink {
+                        let right = if x+4 < stride {j+4} else {j};
+                        let down = if j+stride < src.len() {j+stride} else {j};
+                        let edge: f32 = (0..3).map(|c| src[j+c].abs_diff(src[right+c]) as f32
+                            + src[j+c].abs_diff(src[down+c]) as f32).sum();
+                        (248.0 - 1.6*edge).max(0.0)
+                    } else {0.0};
+                    for c in 0..3 {
+                        let original = p[c] as f32;
+                        let target = match self {
+                            FilterType::Mirror => src[j-x+x.min(stride-4-x)+c] as f32,
+                            FilterType::Scanlines => if (j/stride)%3 == 0 {original*0.22} else {original},
+                            FilterType::Frost => original * [0.78,0.93,0.96][c] + [3.0,18.0,46.0][c],
+                            _ => ink,
+                        };
+                        p[c] = (original+(target-original)*amount).round() as u8;
+                    }
+                });
             }
             FilterType::Pixelate => {
                 let size = param_value(params, "pixel_size", 8.0);
@@ -1052,6 +1179,22 @@ impl FilterPreset {
             parameter_overrides: values.into_iter().map(|(key, value)| (key.into(), value)).collect(),
         };
         vec![
+            recipe("linen", "Linen", "Soft whites and quiet warm mids", vec![Brightness, Contrast, Temperature, Saturation],
+                vec![("brightness", 0.035), ("contrast", -0.08), ("temperature", 0.08), ("saturation", 0.83)]),
+            recipe("coast", "Coast", "Clear daylight and cool saturated shadows", vec![Temperature, Contrast, Saturation],
+                vec![("temperature", -0.09), ("contrast", 0.09), ("saturation", 1.17)]),
+            recipe("silver_print", "Silver Print", "Fine grain over soft monochrome", vec![Grayscale, Contrast, FilmGrain],
+                vec![("grayscale", 1.0), ("contrast", -0.09), ("grain", 0.17)]),
+            recipe("tungsten", "Tungsten", "Warm practical lights with a soft bloom", vec![Temperature, Halation, Contrast],
+                vec![("temperature", 0.23), ("halation_intensity", 0.32), ("contrast", 0.12)]),
+            recipe("newsprint", "Newsprint", "Hard monochrome with coarse paper texture", vec![Grayscale, Contrast, FilmGrain],
+                vec![("grayscale", 1.0), ("contrast", 0.38), ("grain", 0.42)]),
+            recipe("contact_sheet", "Contact Sheet", "Sepia print with dark corners and grain", vec![Sepia, Vignette, FilmGrain],
+                vec![("sepia", 0.65), ("vignette", 0.32), ("vignette_radius", 0.58), ("grain", 0.23)]),
+            recipe("split_glass", "Split Glass", "Prismatic edges on a desaturated base", vec![Saturation, ChromaticAberration, Vignette],
+                vec![("saturation", 0.45), ("aberration", 0.68), ("vignette", 0.25)]),
+            recipe("burn_in", "Burn In", "Light spill and halation over rough film", vec![LightLeak, FilmGrain, Halation],
+                vec![("leak", 0.58), ("grain", 0.32), ("halation_intensity", 0.35)]),
             recipe("clean", "Clean", "Subtle brightness, contrast and color", vec![Brightness, Contrast, Saturation],
                 vec![("brightness", 0.012), ("contrast", 0.04), ("saturation", 1.04)]),
             recipe("cinematic", "Cinematic", "Muted color, gentle warmth and contrast", vec![Temperature, Saturation, Contrast],
@@ -1284,7 +1427,7 @@ mod tests {
 
     #[test]
     fn test_filter_type_all_filters_count() {
-        assert_eq!(FilterType::all_filters().len(), 23);
+        assert_eq!(FilterType::all_filters().len(), 35);
     }
 
     #[test]
@@ -1354,7 +1497,7 @@ mod tests {
     #[test]
     fn every_builtin_preset_override_is_real_in_range_and_applies() {
         let presets = FilterPreset::built_in_presets();
-        assert_eq!(presets.len(), 28);
+        assert_eq!(presets.len(), 36);
         let mut ids = std::collections::HashSet::new();
         for preset in &presets {
             assert!(ids.insert(preset.id.as_str()), "duplicate preset id {}", preset.id);

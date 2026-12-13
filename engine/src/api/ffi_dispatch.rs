@@ -577,6 +577,11 @@ fn dispatch_method(
             let time_ms = parse_u64(args, "time_ms");
             to_json_string(api.get_frame(time_ms))
         }
+        "compare_clip_effects" => {
+            let clip = args.get("clip_id").and_then(|v| v.as_str()).unwrap_or_default();
+            to_json_string(api.compare_clip_effects(clip, parse_u64(args, "time_ms"))
+                .map(|frames| frames.map(|bytes| base64_encode_bytes(&bytes))))
+        }
         "render_effect_preview" => {
             let clip_id = args
                 .get("clip_id")
@@ -801,7 +806,11 @@ fn dispatch_method(
                 Some(f) => f.to_string(),
                 None => return to_json_err("missing 'filter_type_name'"),
             };
-            to_json_string(api.add_effect(clip_id, filter_type_name))
+            if let Some(t) = args.get("amount").and_then(|v| v.as_f64()) {
+                to_json_string(api.add_library_effect(clip_id, filter_type_name, t as f32))
+            } else {
+                to_json_string(api.add_effect(clip_id, filter_type_name))
+            }
         }
         "remove_effect" => {
             let clip_id = match args.get("clip_id").and_then(|v| v.as_str()) {
@@ -1210,6 +1219,7 @@ fn dispatch_method(
         }
 
         // Color scopes (engine/src/analysis/scopes.rs)
+        "timeline_scopes" => to_json_string(api.timeline_scopes(parse_u64(args, "time_ms"))),
         "compute_scopes" => {
             let frame_b64 = args.get("frame").and_then(|v| v.as_str()).unwrap_or("");
             let width = args.get("width").and_then(|v| v.as_u64()).unwrap_or(0) as usize;

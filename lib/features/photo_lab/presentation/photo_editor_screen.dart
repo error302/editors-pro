@@ -565,7 +565,7 @@ class _PhotoWorkspaceState extends ConsumerState<_PhotoWorkspace> {
                       alignment: Alignment.centerRight,
                       child: TextButton(
                         style: TextButton.styleFrom(
-                          foregroundColor: StudioColors.blue,
+                          foregroundColor: StudioColors.control,
                           textStyle: const TextStyle(
                             fontSize: 12.5,
                             fontWeight: FontWeight.w600,
@@ -915,7 +915,7 @@ class _PhotoWorkspaceState extends ConsumerState<_PhotoWorkspace> {
         data: Theme.of(context).copyWith(
           chipTheme: ChipThemeData(
             backgroundColor: StudioColors.elevated,
-            selectedColor: StudioColors.blueSoft,
+            selectedColor: StudioColors.controlSoft,
             labelStyle: const TextStyle(
               fontSize: 12,
               fontWeight: FontWeight.w500,
@@ -954,7 +954,7 @@ class _PhotoWorkspaceState extends ConsumerState<_PhotoWorkspace> {
           children: [
             Row(
               children: [
-                Icon(icon, size: 17, color: StudioColors.blue),
+                Icon(icon, size: 17, color: StudioColors.control),
                 const SizedBox(width: StudioSpace.x2),
                 Text(
                   title,
@@ -999,18 +999,18 @@ class _PhotoWorkspaceState extends ConsumerState<_PhotoWorkspace> {
                 width: 36,
                 height: 28,
                 decoration: BoxDecoration(
-                  color: selected ? StudioColors.blueSoft : Colors.transparent,
+                  color: selected ? StudioColors.controlSoft : Colors.transparent,
                   borderRadius: BorderRadius.circular(9),
                   border: Border.all(
                     color:
-                        selected ? StudioColors.blueBorder : Colors.transparent,
+                        selected ? StudioColors.controlBorder : Colors.transparent,
                   ),
                 ),
                 child: Icon(
                   icon,
                   size: 19,
                   color:
-                      selected ? StudioColors.blue : StudioColors.textSecondary,
+                      selected ? StudioColors.control : StudioColors.textSecondary,
                 ),
               ),
               const SizedBox(height: 3),
@@ -1693,7 +1693,7 @@ class _PhotoWorkspaceState extends ConsumerState<_PhotoWorkspace> {
           label: name,
           child: SliderTheme(
             data: SliderTheme.of(context).copyWith(
-              activeTrackColor: StudioColors.blue,
+              activeTrackColor: StudioColors.control,
               inactiveTrackColor: StudioColors.hairline,
               thumbColor: Colors.white,
               trackHeight: 3,

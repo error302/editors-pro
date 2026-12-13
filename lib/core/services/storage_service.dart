@@ -15,6 +15,12 @@ class StorageService {
 
   static const _channel = MethodChannel('com.editorspro/storage');
 
+  static Future<String> decodeGalleryPhoto(String path) async {
+    final output = await _channel.invokeMethod<String>('decodeGalleryPhoto', {'path': path});
+    if (output == null) throw const FormatException('Could not decode this photo.');
+    return output;
+  }
+
   /// Runtime capability used to keep preview playback off the texture-crop path
   /// on modern Android, while retaining the older-device player fallback.
   static Future<int?> androidSdkVersion() async {

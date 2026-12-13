@@ -138,7 +138,7 @@ class _ActionRow extends StatelessWidget {
     final tint = action.destructive
         ? StudioColors.error
         : action.primary
-            ? StudioColors.blue
+            ? StudioColors.control
             : StudioColors.textSecondary;
     return StudioPressable(
       semanticLabel: action.label,

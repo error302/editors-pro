@@ -9,7 +9,11 @@ import 'package:editors_pro/features/editor/providers/editor_provider.dart';
 import 'package:editors_pro/features/editor/widgets/all_tools_sheet.dart';
 import 'package:editors_pro/features/editor/widgets/effect_catalog.dart';
 import 'package:editors_pro/features/editor/widgets/mobile_clip_tools.dart';
+import 'package:editors_pro/features/editor/widgets/timeline_panel.dart';
+import 'package:editors_pro/features/export/presentation/export_screen.dart';
+import 'package:editors_pro/features/onboarding/providers/onboarding_provider.dart';
 import 'package:editors_pro/features/projects/providers/project_provider.dart';
+import 'package:editors_pro/features/settings/providers/settings_provider.dart';
 import 'package:editors_pro/src/rust/api/bridge_api.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
@@ -34,6 +38,21 @@ class _ScreenshotEditor extends EditorNotifier {
       currentTimeMs: 6240,
     );
   }
+
+  @override
+  Future<List<TransitionTypeInfo>> getTransitionCatalog() async => [
+        for (final name in const [
+          'Barn Doors', 'Letterbox', 'Diamond', 'Blinds', 'Checkerboard',
+          'Cross Iris', 'Circle Wipe', 'Diagonal Wipe', 'Clock Wipe',
+          'Fade', 'Dissolve', 'Slide Left',
+        ])
+          TransitionTypeInfo(
+            name: name,
+            displayName: name,
+            category: 'Basic',
+            icon: name.toLowerCase().replaceAll(' ', '_'),
+          ),
+      ];
 
   @override
   Future<List<FilterTypeInfo>> getFilterCatalog() async => [
@@ -124,7 +143,13 @@ final _project = ProjectModel(
           id: 'clip',
           assetId: 'media',
           startMs: 0,
-          durationMs: 24000,
+          durationMs: 12000,
+        ),
+        ClipModel(
+          id: 'second',
+          assetId: 'media',
+          startMs: 12000,
+          durationMs: 12000,
         )
       ],
     ),
@@ -152,6 +177,9 @@ Future<void> _pump(
   await tester.pumpWidget(
     ProviderScope(
       overrides: [
+        sharedPreferencesProvider.overrideWithValue(await SharedPreferences.getInstance()),
+        settingsProvider.overrideWith(
+            (ref) => SettingsNotifier(ref.read(sharedPreferencesProvider))),
         currentProjectProvider.overrideWithValue(_project),
         editorProvider.overrideWith((ref) => _ScreenshotEditor(ref)),
       ],
@@ -163,7 +191,7 @@ Future<void> _pump(
           scaffoldBackgroundColor: StudioColors.canvas,
           fontFamily: 'Inter',
           colorScheme: const ColorScheme.dark(
-            primary: StudioColors.blue,
+            primary: StudioColors.control,
             surface: StudioColors.surface,
           ),
         ),
@@ -231,6 +259,41 @@ void main() {
   });
 
   setUp(() => SharedPreferences.setMockInitialValues({}));
+
+  testWidgets('transitions at a valid video cut', (tester) async {
+    await _pump(tester, const SizedBox.expand(child: EffectCatalog(initialTab: 3)));
+    await tester.pumpAndSettle();
+    expect(find.text('Barn Doors'), findsOneWidget);
+    await _capture(tester, 'transitions-393x852');
+    await tester.tap(find.text('Preview motion'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 180));
+    expect(tester.binding.hasScheduledFrame, isTrue);
+    await tester.pumpAndSettle();
+    expect(find.text('Barn Doors'), findsOneWidget);
+    await tester.longPress(find.text('Barn Doors'));
+    await tester.pumpAndSettle();
+    expect(find.byTooltip('Replay transition'), findsOneWidget);
+    await tester.tap(find.byTooltip('Replay transition'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byType(CloseButton));
+    await tester.pumpAndSettle();
+    expect(find.byTooltip('Replay transition'), findsNothing);
+  });
+
+  testWidgets('compact timeline and ruler', (tester) async {
+    await _pump(tester, const TimelinePanel(compact: true, height: 152),
+        size: const Size(393, 152));
+    await tester.pumpAndSettle();
+    await _capture(tester, 'timeline-393x152');
+  });
+
+  testWidgets('export configuration on a phone', (tester) async {
+    await _pump(tester, ExportScreen(projectId: _project.id));
+    await tester.pumpAndSettle();
+    expect(find.text('Export Video'), findsOneWidget);
+    await _capture(tester, 'export-393x852');
+  });
 
   testWidgets('effects library screenshot', (tester) async {
     await _pump(tester, const SizedBox.expand(child: EffectCatalog()));

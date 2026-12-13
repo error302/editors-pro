@@ -83,7 +83,7 @@ class EffectThumbnailService {
     double intensity,
     int bucket,
   ) =>
-      '$clipId|${kind.name}:$gradeId|${(intensity * 100).round()}|$bucket|'
+      'v2|$clipId|${kind.name}:$gradeId|${(intensity * 100).round()}|$bucket|'
       '$maxWidth';
 
   Future<T> _enqueue<T>(Future<T> Function() task) {

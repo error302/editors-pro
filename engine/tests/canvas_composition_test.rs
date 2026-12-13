@@ -58,6 +58,20 @@ fn striped_slide_project(width: u32, height: u32)
 }
 
 #[test]
+fn audition_matches_animated_insert_and_undo() {
+    let (_dir, mut engine, clip, _) = striped_slide_project(64, 64);
+    let before = engine.get_frame(800).unwrap().data.clone();
+    let preview = engine.render_effect_preview(&clip, "", "Drift Left", 0.6, 800).unwrap();
+    assert_ne!(preview.data, before);
+    assert_eq!(engine.get_frame(800).unwrap().data, before);
+    engine.add_effect_with_amount(&clip, "Drift Left", Some(0.6)).unwrap();
+    assert_eq!(engine.get_frame(800).unwrap().data, preview.data);
+    assert_ne!(engine.get_frame(200).unwrap().data, preview.data);
+    engine.undo().unwrap();
+    assert_eq!(engine.get_frame(800).unwrap().data, before);
+}
+
+#[test]
 fn replace_source_keeps_timing_and_renders_the_new_asset_after_reopen() {
     let (directory, mut engine, left, right) = two_clip_project(64, 64, 1000);
     let project = engine.get_timeline_state().unwrap();
@@ -343,7 +357,7 @@ fn transitions_require_a_supported_effect_and_touching_clips() {
     let (_directory, mut engine, left, _) = two_clip_project(16, 16, 1_100);
     assert!(engine.add_transition(&left, "Fade", 500, "out").is_err());
     let (_directory, mut engine, left, _) = two_clip_project(16, 16, 1_000);
-    assert!(engine.add_transition(&left, "Spin", 500, "out").is_err());
+    assert!(engine.add_transition(&left, "Unknown", 500, "out").is_err());
 }
 
 #[test]
@@ -378,6 +392,12 @@ fn spatial_mask_wipes_reveal_expected_regions_and_survive_reopen() {
         ("Circle Wipe", (8, 8), (0, 0)),
         ("Diagonal Wipe", (0, 0), (15, 15)),
         ("Clock Wipe", (8, 0), (7, 15)),
+        ("Barn Doors", (8, 0), (0, 8)),
+        ("Letterbox", (0, 8), (8, 0)),
+        ("Diamond", (8, 8), (0, 0)),
+        ("Blinds", (0, 0), (0, 1)),
+        ("Cross Iris", (0, 8), (0, 0)),
+        ("Checkerboard", (0, 0), (2, 0)),
     ] {
         engine.add_transition(&left, name, 500, "out").unwrap();
         engine.save_project(path.to_str().unwrap()).unwrap();
@@ -534,4 +554,30 @@ fn visible_video_tracks_blend_in_order_and_hidden_tracks_do_not_render() {
     saved.save_as_epp(&path).unwrap();
     engine.load_project(path.to_str().unwrap()).unwrap();
     assert_eq!(&engine.get_frame(500).unwrap().data[..4], &[255, 0, 0, 255]);
+}
+
+#[test]
+fn timeline_scopes_measure_the_composited_frame_at_the_requested_time() {
+    use editors_pro_engine::api::bridge_api::{BridgeProjectSettings, EditorsProEngineApi};
+    let dir = tempfile::tempdir().unwrap();
+    let api = EditorsProEngineApi::new();
+    api.initialize().unwrap();
+    api.create_project("Scopes".into(), Some(BridgeProjectSettings {
+        width: 16, height: 16, fps: 30.0,
+    })).unwrap();
+    let track = api.add_track("Video".into(), None).unwrap();
+    for (start, value) in [(0, 0u8), (1000, 255u8)] {
+        let path = dir.path().join(format!("frame-{start}.png"));
+        image::RgbaImage::from_pixel(16, 16, image::Rgba([value, value, value, 255]))
+            .save(&path).unwrap();
+        let asset = api.import_media(path.to_str().unwrap().into()).unwrap();
+        api.add_clip(track.id.clone(), asset.id, start, 1000).unwrap();
+    }
+    for (time, bin) in [(999, 0), (1000, 255)] {
+        let data = api.timeline_scopes(time).unwrap();
+        assert_eq!(data.histogram.bins[bin], 256);
+        assert_eq!(data.waveform.columns[0][bin], 16);
+        assert_eq!(data.rgb_parade.red[0][bin], 16);
+        assert_eq!(data.vectorscope.grid.iter().sum::<u32>(), 256);
+    }
 }

@@ -119,7 +119,7 @@ class _MediaAssetTile extends StatelessWidget {
                         decoration: BoxDecoration(
                           color: missing
                               ? StudioColors.error.withValues(alpha: 0.9)
-                              : StudioColors.blue.withValues(alpha: 0.9),
+                              : StudioColors.control.withValues(alpha: 0.9),
                           shape: BoxShape.circle,
                         ),
                         child: Padding(
@@ -127,7 +127,7 @@ class _MediaAssetTile extends StatelessWidget {
                           child: Icon(
                             missing ? Icons.link_off : Icons.add,
                             size: 14,
-                            color: Colors.white,
+                            color: missing ? Colors.white : StudioColors.canvas,
                           ),
                         ),
                       ),

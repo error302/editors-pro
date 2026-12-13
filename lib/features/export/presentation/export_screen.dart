@@ -1,7 +1,7 @@
 import 'dart:async';
-
+import 'dart:io';
 import 'package:flutter/material.dart';
-import 'package:flutter_animate/flutter_animate.dart';
+
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_svg/flutter_svg.dart';
 import 'package:go_router/go_router.dart';
@@ -22,16 +22,7 @@ import '../providers/export_provider.dart';
 import 'social_share_panel.dart';
 
 /// Export screen — Configure and export the final video.
-///
-/// Premium export dialog inspired by CapCut / Premiere Pro:
-/// - 16:9 preview card with accent resolution badge
-/// - Resolution preset grid (720p, 1080p, 4K, Social Vertical, Social Square)
-/// - Codec selection (H.264, H.265, VP9) via SegmentedButton
-/// - Format selection (MP4, WebM, MOV) via SegmentedButton
-/// - Live export summary card with dividers
-/// - Gradient export button with subtle pulse
-/// - 3-stage progress indicator (Prepare → Encode → Finalize)
-/// - Complete and error states with status iconography + glow
+
 class ExportScreen extends ConsumerStatefulWidget {
   const ExportScreen({required this.projectId, super.key});
 
@@ -41,8 +32,11 @@ class ExportScreen extends ConsumerStatefulWidget {
   ConsumerState<ExportScreen> createState() => _ExportScreenState();
 }
 
-class _ExportScreenState extends ConsumerState<ExportScreen>
-    with TickerProviderStateMixin {
+class _ExportScreenState extends ConsumerState<ExportScreen> {
+  static const _paper = Color(0xFFE5E9EF);
+  static const _ink = Color(0xFF16191E);
+  static const _steel = Color(0xFF46586B);
+  static const _mist = Color(0xFFB4C4D4);
   String _selectedPreset = '1080p';
   String _selectedCodec = 'H.264';
   String _selectedFormat = 'MP4';
@@ -54,15 +48,11 @@ class _ExportScreenState extends ConsumerState<ExportScreen>
   bool _savedToGallery = false;
   bool _removingLocalCopy = false;
   String? _gallerySourcePath;
-  late AnimationController _pulseController;
 
   @override
   void initState() {
     super.initState();
-    _pulseController = AnimationController(
-      vsync: this,
-      duration: const Duration(milliseconds: 1200),
-    )..repeat(reverse: true);
+
     unawaited(Future<void>.microtask(_loadDefaults));
   }
 
@@ -118,12 +108,6 @@ class _ExportScreenState extends ConsumerState<ExportScreen>
   }
 
   @override
-  void dispose() {
-    _pulseController.dispose();
-    super.dispose();
-  }
-
-  @override
   Widget build(BuildContext context) {
     final project = ref.watch(currentProjectProvider);
     final exportState = ref.watch(exportProvider);
@@ -168,7 +152,7 @@ class _ExportScreenState extends ConsumerState<ExportScreen>
                   child: Text(
                     exportState.progressText,
                     style: context.textTheme.titleSmall?.copyWith(
-                      color: AppTheme.accent,
+                      color: _mist,
                       fontWeight: FontWeight.bold,
                     ),
                   ),
@@ -281,8 +265,9 @@ class _ExportScreenState extends ConsumerState<ExportScreen>
   Widget _buildSectionHeading(BuildContext context, String text) {
     return Text(
       text,
-      style: context.textTheme.titleMedium?.copyWith(
-        fontWeight: FontWeight.w700,
+      style: context.textTheme.titleSmall?.copyWith(
+        letterSpacing: -0.15,
+        fontWeight: FontWeight.w600,
       ),
     );
   }
@@ -290,105 +275,50 @@ class _ExportScreenState extends ConsumerState<ExportScreen>
   // ── Preview Card ────────────────────────────────────────────────
 
   Widget _buildPreviewCard(BuildContext context, ProjectModel? project) {
-    return AspectRatio(
-      aspectRatio: 16 / 9,
-      child: Container(
-        decoration: BoxDecoration(
-          color: Colors.black,
-          borderRadius: BorderRadius.circular(AppTheme.radiusLarge),
-          border: Border.all(color: AppTheme.border, width: 1),
-        ),
-        child: Stack(
-          fit: StackFit.expand,
-          children: [
-            // Centered film icon + project name + resolution info
-            Center(
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  const AppIcon(
-                    AppIcons.film,
-                    size: 48,
-                    color: AppTheme.textDisabled,
-                  ),
-                  const SizedBox(height: 12),
-                  Text(
-                    project?.name ?? 'Untitled',
-                    style: context.textTheme.titleMedium?.copyWith(
-                      color: Colors.white,
-                      fontWeight: FontWeight.w600,
-                    ),
-                  ),
-                  const SizedBox(height: 4),
-                  if (project != null)
-                    Text(
-                      '${project.width} × ${project.height}  ·  '
-                      '${project.fps.toStringAsFixed(0)} fps',
-                      style: context.textTheme.bodySmall?.copyWith(
-                        color: AppTheme.textSecondary,
-                      ),
-                    ),
-                ],
-              ),
-            ),
-
-            // Subtle gradient overlay from bottom
-            Positioned(
-              left: 0,
-              right: 0,
-              bottom: 0,
-              height: 80,
-              child: IgnorePointer(
-                child: Container(
-                  decoration: BoxDecoration(
-                    borderRadius: const BorderRadius.vertical(
-                      bottom: Radius.circular(AppTheme.radiusLarge),
-                    ),
-                    gradient: LinearGradient(
-                      begin: Alignment.bottomCenter,
-                      end: Alignment.topCenter,
-                      colors: [
-                        Colors.black.withValues(alpha: 0.3),
-                        Colors.transparent,
-                      ],
-                    ),
-                  ),
-                ),
-              ),
-            ),
-
-            // Top-right resolution badge
-            Positioned(
-              top: 12,
-              right: 12,
-              child: Container(
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 12,
-                  vertical: 6,
-                ),
-                decoration: BoxDecoration(
-                  gradient: AppTheme.accentGradient,
-                  borderRadius: BorderRadius.circular(AppTheme.radiusFull),
-                  boxShadow: AppTheme.accentGlow(),
-                ),
-                child: Text(
-                  _selectedPreset,
-                  style: const TextStyle(
-                    fontSize: 11,
-                    fontWeight: FontWeight.bold,
-                    color: Colors.white,
-                    letterSpacing: 0.3,
-                  ),
-                ),
-              ),
-            ),
-          ],
-        ),
-      ),
-    );
+    final first = project?.tracks
+        .where((t) => t.visible && t.trackType == TrackType.video)
+        .expand((t) => t.clips)
+        .firstOrNull;
+    final path = project?.mediaAssets
+        .where((a) => a.id == first?.assetId)
+        .firstOrNull
+        ?.thumbnailPath;
+    const fallback = ColoredBox(
+        color: AppTheme.surfaceVariant,
+        child: Icon(Icons.movie_outlined, color: _mist, size: 24));
+    return Row(children: [
+      ClipRRect(
+          borderRadius: BorderRadius.circular(8),
+          child: SizedBox(
+              width: 80,
+              height: 64,
+              child: path == null || path.isEmpty
+                  ? fallback
+                  : Image.file(File(path),
+                      fit: BoxFit.cover,
+                      cacheWidth: 240,
+                      errorBuilder: (_, __, ___) => fallback))),
+      const SizedBox(width: 16),
+      Expanded(
+          child:
+              Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        Text(project?.name ?? 'Untitled',
+            maxLines: 2,
+            overflow: TextOverflow.ellipsis,
+            style: context.textTheme.titleMedium
+                ?.copyWith(fontWeight: FontWeight.w600, letterSpacing: -0.3)),
+        if (project != null) ...[
+          const SizedBox(height: 4),
+          Text(
+              '${project.width} × ${project.height}  ·  ${project.fps.toStringAsFixed(project.fps % 1 == 0 ? 0 : 2)} fps',
+              style: const TextStyle(
+                  color: AppTheme.textSecondary,
+                  fontSize: 12,
+                  fontFeatures: [FontFeature.tabularFigures()])),
+        ]
+      ])),
+    ]);
   }
-
-  // ── Preset Selector ─────────────────────────────────────────────
 
   Widget _buildPresetSelector(
     BuildContext context,
@@ -423,11 +353,11 @@ class _ExportScreenState extends ConsumerState<ExportScreen>
             ),
             decoration: BoxDecoration(
               color: isSelected
-                  ? AppTheme.accent.withValues(alpha: 0.12)
+                  ? _mist.withValues(alpha: 0.12)
                   : AppTheme.surfaceVariant,
               borderRadius: BorderRadius.circular(AppTheme.radiusMedium),
               border: Border.all(
-                color: isSelected ? AppTheme.accent : AppTheme.border,
+                color: isSelected ? _mist : AppTheme.border,
                 width: isSelected ? 2 : 1,
               ),
             ),
@@ -461,7 +391,7 @@ class _ExportScreenState extends ConsumerState<ExportScreen>
                     child: AppIcon(
                       AppIcons.check,
                       size: 16,
-                      color: AppTheme.accent,
+                      color: _mist,
                     ),
                   ),
               ],
@@ -512,7 +442,7 @@ class _ExportScreenState extends ConsumerState<ExportScreen>
     return ButtonStyle(
       backgroundColor: WidgetStateProperty.resolveWith<Color>((states) {
         if (states.contains(WidgetState.selected)) {
-          return AppTheme.primary;
+          return _steel;
         }
         return AppTheme.surfaceVariant;
       }),
@@ -600,10 +530,8 @@ class _ExportScreenState extends ConsumerState<ExportScreen>
       height: 56,
       child: DecoratedBox(
         decoration: BoxDecoration(
-          gradient: enabled ? AppTheme.accentGradient : null,
-          color: enabled ? null : AppTheme.surfaceVariant,
+          color: enabled ? _paper : AppTheme.surfaceVariant,
           borderRadius: BorderRadius.circular(AppTheme.radiusLarge),
-          boxShadow: enabled ? AppTheme.accentGlow() : null,
         ),
         child: Material(
           color: Colors.transparent,
@@ -618,13 +546,13 @@ class _ExportScreenState extends ConsumerState<ExportScreen>
                   AppIcon(
                     AppIcons.exportIcon,
                     size: 22,
-                    color: enabled ? Colors.white : AppTheme.textDisabled,
+                    color: enabled ? _ink : AppTheme.textDisabled,
                   ),
                   const SizedBox(width: 10),
                   Text(
                     enabled ? 'Export Video' : 'Loading defaults…',
                     style: TextStyle(
-                      color: enabled ? Colors.white : AppTheme.textDisabled,
+                      color: enabled ? _ink : AppTheme.textDisabled,
                       fontSize: 16,
                       fontWeight: FontWeight.w700,
                       letterSpacing: 0.3,
@@ -637,17 +565,7 @@ class _ExportScreenState extends ConsumerState<ExportScreen>
         ),
       ),
     );
-    if (!enabled) return button;
-    return button
-        .animate(
-          onPlay: (c) => c.repeat(reverse: true),
-        )
-        .scaleXY(
-          begin: 1.0,
-          end: 1.02,
-          duration: 1500.ms,
-          curve: Curves.easeInOut,
-        );
+    return button;
   }
 
   // ── Export Progress (when exporting) ────────────────────────────
@@ -683,8 +601,8 @@ class _ExportScreenState extends ConsumerState<ExportScreen>
                   ? null
                   : state.progress,
               backgroundColor: AppTheme.border,
-              valueColor: const AlwaysStoppedAnimation<Color>(AppTheme.accent),
-              minHeight: 12,
+              valueColor: const AlwaysStoppedAnimation<Color>(_mist),
+              minHeight: 6,
             ),
           ),
           const SizedBox(height: 14),
@@ -723,31 +641,12 @@ class _ExportScreenState extends ConsumerState<ExportScreen>
 
           const SizedBox(height: 16),
 
-          // Pulsing dot + stage name
           Row(
             children: [
-              FadeTransition(
-                opacity: _pulseController,
-                child: Container(
-                  width: 10,
-                  height: 10,
-                  decoration: const BoxDecoration(
-                    color: AppTheme.accent,
-                    shape: BoxShape.circle,
-                    boxShadow: [
-                      BoxShadow(
-                        color: AppTheme.accent,
-                        blurRadius: 8,
-                      ),
-                    ],
-                  ),
-                ),
-              ),
-              const SizedBox(width: 10),
               Text(
                 '${state.stageName}…',
                 style: context.textTheme.bodyMedium?.copyWith(
-                  color: AppTheme.accent,
+                  color: _mist,
                   fontWeight: FontWeight.w600,
                 ),
               ),
@@ -755,28 +654,26 @@ class _ExportScreenState extends ConsumerState<ExportScreen>
           ),
           const SizedBox(height: 20),
 
-          // Warning box (orange tinted)
           Container(
             padding: const EdgeInsets.all(12),
             decoration: BoxDecoration(
-              color: AppTheme.warning.withValues(alpha: 0.1),
+              color: AppTheme.surfaceVariant,
               borderRadius: BorderRadius.circular(AppTheme.radiusMedium),
-              border:
-                  Border.all(color: AppTheme.warning.withValues(alpha: 0.3)),
+              border: Border.all(color: AppTheme.border),
             ),
             child: Row(
               children: [
                 const AppIcon(
                   AppIcons.warning,
                   size: 18,
-                  color: AppTheme.warning,
+                  color: _mist,
                 ),
                 const SizedBox(width: 10),
                 Expanded(
                   child: Text(
                     'Do not close the app during export',
                     style: context.textTheme.bodySmall?.copyWith(
-                      color: AppTheme.warning,
+                      color: _mist,
                       fontWeight: FontWeight.w500,
                     ),
                   ),
@@ -829,14 +726,11 @@ class _ExportScreenState extends ConsumerState<ExportScreen>
             height: size,
             decoration: BoxDecoration(
               shape: BoxShape.circle,
-              color: status == 'pending'
-                  ? AppTheme.surfaceVariant
-                  : AppTheme.accent,
+              color: status == 'pending' ? AppTheme.surfaceVariant : _steel,
               border: Border.all(
-                color: status == 'pending' ? AppTheme.border : AppTheme.accent,
+                color: status == 'pending' ? AppTheme.border : _mist,
                 width: 2,
               ),
-              boxShadow: status == 'active' ? AppTheme.accentGlow() : const [],
             ),
             child: _buildStageIcon(status),
           ),
@@ -845,8 +739,7 @@ class _ExportScreenState extends ConsumerState<ExportScreen>
             label,
             style: TextStyle(
               fontSize: 11,
-              color:
-                  status == 'pending' ? AppTheme.textDisabled : AppTheme.accent,
+              color: status == 'pending' ? AppTheme.textDisabled : _mist,
               fontWeight:
                   status == 'pending' ? FontWeight.w500 : FontWeight.bold,
             ),
@@ -888,7 +781,7 @@ class _ExportScreenState extends ConsumerState<ExportScreen>
       child: Container(
         width: 20,
         height: 2,
-        color: completed ? AppTheme.accent : AppTheme.border,
+        color: completed ? _mist : AppTheme.border,
       ),
     );
   }
@@ -920,35 +813,13 @@ class _ExportScreenState extends ConsumerState<ExportScreen>
       ),
       child: Column(
         children: [
-          // Large check circle with success glow
-          Container(
-            width: 64,
-            height: 64,
-            decoration: BoxDecoration(
-              shape: BoxShape.circle,
-              color: AppTheme.success.withValues(alpha: 0.15),
-              border: Border.all(color: AppTheme.success, width: 2),
-              boxShadow: [
-                BoxShadow(
-                  color: AppTheme.success.withValues(alpha: 0.4),
-                  blurRadius: 24,
-                  spreadRadius: 4,
-                ),
-              ],
-            ),
-            child: const Center(
-              child: AppIcon(
-                AppIcons.check,
-                size: 32,
-                color: AppTheme.success,
-              ),
-            ),
-          ),
+          const Icon(Icons.check_circle_outline_rounded,
+              size: 46, color: _mist),
           const SizedBox(height: 16),
           Text(
-            'Export Complete!',
+            'Export complete',
             style: context.textTheme.headlineSmall?.copyWith(
-              color: AppTheme.success,
+              color: _paper,
               fontWeight: FontWeight.w700,
             ),
           ),
@@ -996,7 +867,7 @@ class _ExportScreenState extends ConsumerState<ExportScreen>
                 ),
                 style: FilledButton.styleFrom(
                   backgroundColor:
-                      _savedToGallery ? AppTheme.success : AppTheme.accent,
+                      _savedToGallery ? AppTheme.surfaceVariant : _steel,
                   foregroundColor: Colors.white,
                   shape: RoundedRectangleBorder(
                     borderRadius: BorderRadius.circular(AppTheme.radiusLarge),
@@ -1081,13 +952,6 @@ class _ExportScreenState extends ConsumerState<ExportScreen>
               shape: BoxShape.circle,
               color: AppTheme.error.withValues(alpha: 0.15),
               border: Border.all(color: AppTheme.error, width: 2),
-              boxShadow: [
-                BoxShadow(
-                  color: AppTheme.error.withValues(alpha: 0.3),
-                  blurRadius: 20,
-                  spreadRadius: 2,
-                ),
-              ],
             ),
             child: const Center(
               child: AppIcon(
@@ -1115,8 +979,8 @@ class _ExportScreenState extends ConsumerState<ExportScreen>
           ),
           const SizedBox(height: 24),
 
-          // Try Again button (accent gradient)
-          _buildGradientButton(
+          // Try Again button
+          _buildActionButton(
             onTap: () => ref.read(exportProvider.notifier).reset(),
             icon: AppIcons.exportIcon,
             label: 'Try Again',
@@ -1126,9 +990,9 @@ class _ExportScreenState extends ConsumerState<ExportScreen>
     );
   }
 
-  // ── Shared gradient button (Share / Try Again) ──────────────────
+  // ── Shared action button (Share / Try Again) ──────────────────
 
-  Widget _buildGradientButton({
+  Widget _buildActionButton({
     required VoidCallback onTap,
     required String icon,
     required String label,
@@ -1138,9 +1002,8 @@ class _ExportScreenState extends ConsumerState<ExportScreen>
       height: 52,
       child: DecoratedBox(
         decoration: BoxDecoration(
-          gradient: AppTheme.accentGradient,
+          color: _steel,
           borderRadius: BorderRadius.circular(AppTheme.radiusLarge),
-          boxShadow: AppTheme.accentGlow(),
         ),
         child: Material(
           color: Colors.transparent,

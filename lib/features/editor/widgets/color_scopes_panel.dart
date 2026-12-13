@@ -131,7 +131,8 @@ class _ColorScopesPanelState extends State<ColorScopesPanel> {
     // full pixel count at Y=0.
     final measuredEmpty = data != null && scopesDataIsEmpty(data);
     final showStale = widget.isStale && data != null && !measuredEmpty;
-    return Column(
+    return LayoutBuilder(builder: (context, constraints) {
+      final content = Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         // The scope itself is the feature: it gets every spare pixel.
@@ -203,7 +204,7 @@ class _ColorScopesPanelState extends State<ColorScopesPanel> {
                         height: 18,
                         child: CircularProgressIndicator(
                           strokeWidth: 2,
-                          color: AppTheme.primary,
+                          color: AppTheme.scopeTrace,
                         ),
                       ),
                     ),
@@ -261,6 +262,9 @@ class _ColorScopesPanelState extends State<ColorScopesPanel> {
         ),
       ],
     );
+      if (constraints.maxHeight >= 186) return content;
+      return SingleChildScrollView(child: SizedBox(height: 186, child: content));
+    });
   }
 }
 
@@ -423,7 +427,7 @@ class _ScopePainter extends CustomPainter {
 
   void _paintWaveform(Canvas canvas, Size size, WaveformData wf) {
     _paintColumns(canvas, Rect.fromLTWH(0, 0, size.width, size.height),
-        wf.columns, AppTheme.primary);
+        wf.columns, AppTheme.scopeTrace);
   }
 
   /// Bucketed waveform paint: source columns/luma rows are aggregated
@@ -526,7 +530,7 @@ class _ScopePainter extends CustomPainter {
         }
         if (count == 0) continue;
         final alpha = math.sqrt(count / maxCount).clamp(0.0, 1.0);
-        paint.color = AppTheme.primary.withValues(alpha: alpha);
+        paint.color = AppTheme.scopeTrace.withValues(alpha: alpha);
         canvas.drawRect(
           Rect.fromLTWH(
             plot.left + px2 * plot.width / px,
@@ -671,7 +675,7 @@ class _ScopePainter extends CustomPainter {
         .toDouble()
         .clamp(1.0, double.infinity);
     final paint = Paint()
-      ..color = AppTheme.primary.withValues(alpha: 0.85)
+      ..color = AppTheme.scopeTrace.withValues(alpha: 0.85)
       ..style = PaintingStyle.fill;
     // The x-axis is always the full 0–255 luma scale (256 bins),
     // regardless of how many bins a malformed DTO carries.
@@ -690,7 +694,7 @@ class _ScopePainter extends CustomPainter {
     // and the one above at bin 236's left edge (236/256 — the first
     // illegal bin). This matches the caption's <16 / >235 test.
     final legalPaint = Paint()
-      ..color = AppTheme.primary.withValues(alpha: 0.55)
+      ..color = AppTheme.scopeTrace.withValues(alpha: 0.55)
       ..style = PaintingStyle.stroke
       ..strokeWidth = 1.0;
     for (final legalX in [16 / 256.0, 236 / 256.0]) {
@@ -709,7 +713,7 @@ class _ScopePainter extends CustomPainter {
     final top = size.height * (20.0 / 256.0);
     final bottom = size.height * (240.0 / 256.0);
     final paint = Paint()
-      ..color = AppTheme.primary.withValues(alpha: 0.55)
+      ..color = AppTheme.scopeTrace.withValues(alpha: 0.55)
       ..style = PaintingStyle.stroke
       ..strokeWidth = 1.0;
     canvas.drawLine(Offset(0, top), Offset(size.width, top), paint);

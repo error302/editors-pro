@@ -196,11 +196,11 @@ void main() {
       addTearDown(tester.view.resetDevicePixelRatio);
       final editingSaved = size.width < size.height;
       final track = _project.tracks.single;
-      final project = editingSaved
-          ? _project.copyWith(tracks: [
+      const next = ClipModel(id: 'next', assetId: 'video', startMs: 10000, durationMs: 2000);
+      final project = _project.copyWith(tracks: [
               track.copyWith(clips: [
                 track.clips.single.copyWith(
-                  transitionOut: const TransitionModel(
+                  transitionOut: !editingSaved ? null : const TransitionModel(
                     id: 'saved',
                     transitionType: 'WipeDown',
                     durationMs: 700,
@@ -209,9 +209,9 @@ void main() {
                     easing: 'linear',
                   ),
                 ),
+                next,
               ]),
-            ])
-          : _project;
+            ]);
       late _Editor editor;
       await tester.pumpWidget(ProviderScope(
         overrides: [

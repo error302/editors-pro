@@ -315,7 +315,7 @@ class _AllToolsSheetState extends State<AllToolsSheetView> {
                   focusedBorder: OutlineInputBorder(
                     borderRadius: BorderRadius.circular(StudioRadius.control),
                     borderSide:
-                        const BorderSide(color: StudioColors.blue, width: 1.5),
+                        const BorderSide(color: StudioColors.control, width: 1.5),
                   ),
                   suffixIcon: _query.isEmpty
                       ? null
@@ -417,7 +417,7 @@ class _AllToolsSheetState extends State<AllToolsSheetView> {
                           borderRadius: BorderRadius.circular(8),
                         ),
                         child: Icon(tool.icon,
-                            size: 18, color: StudioColors.blue),
+                            size: 18, color: StudioColors.control),
                       ),
                       const SizedBox(width: StudioSpace.x3),
                       Expanded(

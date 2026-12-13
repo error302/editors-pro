@@ -53,6 +53,55 @@ void main() {
       await tester.pump(const Duration(milliseconds: 100));
     }
 
+    testWidgets(
+        'portrait filmstrip covers the track with contiguous full-height tiles',
+        (tester) async {
+      const project = ProjectModel(
+        id: 'strip',
+        name: 'Strip',
+        createdAt: 0,
+        updatedAt: 0,
+        width: 1920,
+        height: 1080,
+        fps: 30,
+        durationMs: 3000,
+        mediaAssets: [
+          MediaAssetModel(
+              id: 'media',
+              filePath: 'portrait.mp4',
+              fileName: 'portrait.mp4',
+              mediaType: MediaType.video,
+              durationMs: 3000,
+              width: 1080,
+              height: 1920,
+              thumbnailPath: 'stub.jpg')
+        ],
+        tracks: [
+          TrackModel(
+              id: 'video',
+              name: 'Video',
+              trackType: TrackType.video,
+              orderIndex: 0,
+              clips: [
+                ClipModel(
+                    id: 'clip', assetId: 'media', startMs: 0, durationMs: 3000)
+              ])
+        ],
+      );
+      await pumpTimeline(tester,
+          project: project, editorState: const EditorState(zoomLevel: 1));
+      final images = find.byType(Image);
+      expect(images.evaluate().length, greaterThan(2));
+      final first = tester.getRect(images.first);
+      expect(first.height, greaterThan(30));
+      expect(tester.getRect(images.last).right - first.left, closeTo(300, 4));
+      for (var i = 1; i < images.evaluate().length; i++) {
+        expect(tester.getRect(images.at(i)).left,
+            closeTo(tester.getRect(images.at(i - 1)).right, .01));
+        expect(tester.widget<Image>(images.at(i)).fit, BoxFit.cover);
+      }
+    });
+
     testWidgets('renders without crashing', (tester) async {
       await pumpTimeline(tester);
       expect(find.byType(TimelinePanel), findsOneWidget);
@@ -442,8 +491,7 @@ void main() {
             trackType: TrackType.video,
             orderIndex: 0,
             clips: [
-              ClipModel(
-                  id: 'c1', assetId: 'a1', startMs: 0, durationMs: 6000),
+              ClipModel(id: 'c1', assetId: 'a1', startMs: 0, durationMs: 6000),
               ClipModel(
                   id: 'c2', assetId: 'a2', startMs: 6000, durationMs: 6000),
               ClipModel(
@@ -520,8 +568,7 @@ void main() {
             trackType: TrackType.video,
             orderIndex: 0,
             clips: [
-              ClipModel(
-                  id: 'c1', assetId: 'a1', startMs: 0, durationMs: 6000),
+              ClipModel(id: 'c1', assetId: 'a1', startMs: 0, durationMs: 6000),
               ClipModel(
                   id: 'c2', assetId: 'a2', startMs: 6000, durationMs: 6000),
               ClipModel(
@@ -618,8 +665,7 @@ void main() {
             trackType: TrackType.video,
             orderIndex: 0,
             clips: [
-              ClipModel(
-                  id: 'c1', assetId: 'a1', startMs: 0, durationMs: 6000),
+              ClipModel(id: 'c1', assetId: 'a1', startMs: 0, durationMs: 6000),
               ClipModel(
                   id: 'c2', assetId: 'a2', startMs: 6000, durationMs: 6000),
               ClipModel(
@@ -675,8 +721,7 @@ void main() {
           reason: 'clip drag should reach moveClip when zoomed in');
       expect(notifier.moves.single.$1, 'c2');
       expect(notifier.moves.single.$2, lessThan(6000));
-      expect(notifier.seeks, isEmpty,
-          reason: 'clip drags must not scrub');
+      expect(notifier.seeks, isEmpty, reason: 'clip drags must not scrub');
     });
 
     testWidgets('pinch on track area zooms without seeking', (tester) async {
@@ -699,8 +744,7 @@ void main() {
             trackType: TrackType.video,
             orderIndex: 0,
             clips: [
-              ClipModel(
-                  id: 'c1', assetId: 'a1', startMs: 0, durationMs: 6000),
+              ClipModel(id: 'c1', assetId: 'a1', startMs: 0, durationMs: 6000),
             ],
           ),
           TrackModel(
@@ -778,8 +822,7 @@ void main() {
             trackType: TrackType.video,
             orderIndex: 0,
             clips: [
-              ClipModel(
-                  id: 'c1', assetId: 'a1', startMs: 0, durationMs: 12000),
+              ClipModel(id: 'c1', assetId: 'a1', startMs: 0, durationMs: 12000),
               ClipModel(
                   id: 'c2', assetId: 'a2', startMs: 12000, durationMs: 6000),
               ClipModel(

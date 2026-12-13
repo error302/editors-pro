@@ -317,6 +317,7 @@ class EditorToolbar extends ConsumerWidget {
                     child: iconExport
                         ? IconButton.filled(
                             tooltip: 'Export',
+                            style: IconButton.styleFrom(backgroundColor: StudioColors.textPrimary, foregroundColor: StudioColors.canvas),
                             onPressed: openExport,
                             icon: const Icon(Icons.ios_share, size: 20),
                           )
@@ -325,8 +326,8 @@ class EditorToolbar extends ConsumerWidget {
                             icon: const Icon(Icons.ios_share, size: 16),
                             label: const Text('Export'),
                             style: FilledButton.styleFrom(
-                              backgroundColor: StudioColors.blue,
-                              foregroundColor: Colors.white,
+                              backgroundColor: StudioColors.textPrimary,
+                              foregroundColor: StudioColors.canvas,
                               padding: EdgeInsets.symmetric(
                                 horizontal: compact || short ? 12 : 20,
                               ),

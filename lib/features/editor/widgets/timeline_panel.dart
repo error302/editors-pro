@@ -335,101 +335,106 @@ class _TimelinePanelState extends ConsumerState<TimelinePanel> {
                                           behavior: HitTestBehavior.opaque,
                                           gestures: _scrubGestures,
                                           child: GestureDetector(
-                                          behavior: HitTestBehavior.opaque,
-                                          onTapUp: (details) => _seekAt(
-                                            details.localPosition.dx,
-                                            pixelsPerMs,
-                                            duration,
-                                          ),
-                                          // Single-pointer drags on empty
-                                          // track areas scrub via the eager
-                                          // _ScrubPanGestureRecognizer
-                                          // wrapper (it rejects drags
-                                          // starting on clips/the playhead
-                                          // strip, whose own pans are
-                                          // deeper); this scale focal-point
-                                          // scrub remains as the fallback
-                                          // for clip-area drags with no
-                                          // clip pan. Two pointers
-                                          // pinch-zoom.
-                                          onScaleStart: (_) => _gestureZoom =
-                                              ref
-                                                  .read(editorProvider)
-                                                  .zoomLevel,
-                                          onScaleUpdate: (details) {
-                                            if (details.pointerCount > 1) {
-                                              ref
-                                                  .read(editorProvider.notifier)
-                                                  .setZoom(_gestureZoom *
-                                                      details.scale);
-                                            } else {
-                                              _seekAt(
-                                                details.localFocalPoint.dx,
-                                                pixelsPerMs,
-                                                duration,
-                                              );
-                                            }
-                                          },
-                                          child: SizedBox(
-                                            width: totalWidth,
-                                            child: Stack(
-                                              children: tracks
-                                                  .asMap()
-                                                  .entries
-                                                  .map((entry) {
-                                                final index = entry.key;
-                                                final track = entry.value;
-                                                return _TrackRow(
-                                                  track: track,
-                                                  trackIndex: index,
-                                                  zoomLevel:
-                                                      editorState.zoomLevel,
-                                                  compact: widget.compact,
-                                                  selectedClipId: editorState
-                                                      .selectedClipId,
-                                                  assets: assets,
-                                                  waveformCache: _waveformCache,
-                                                  onClipTap: (clipId, timeMs) {
-                                                    ref
-                                                        .read(editorProvider
-                                                            .notifier)
-                                                        .selectClip(clipId);
-                                                    if (timeMs != null) {
-                                                      _seekAt(
-                                                          timeMs * pixelsPerMs,
-                                                          pixelsPerMs,
-                                                          duration);
-                                                    }
-                                                  },
-                                                  onTrim: (clipId, timeMs,
-                                                      trimStart) {
-                                                    ref
-                                                        .read(editorProvider
-                                                            .notifier)
-                                                        .trimClipTo(
-                                                          clipId: clipId,
-                                                          timeMs: timeMs,
-                                                          trimStart: trimStart,
-                                                        );
-                                                  },
-                                                  onClipDragEnd:
-                                                      (clipId, finalStartMs) {
-                                                    ref
-                                                        .read(
-                                                          editorProvider
-                                                              .notifier,
-                                                        )
-                                                        .moveClip(
-                                                          clipId: clipId,
-                                                          newStartMs:
-                                                              finalStartMs,
-                                                        );
-                                                  },
+                                            behavior: HitTestBehavior.opaque,
+                                            onTapUp: (details) => _seekAt(
+                                              details.localPosition.dx,
+                                              pixelsPerMs,
+                                              duration,
+                                            ),
+                                            // Single-pointer drags on empty
+                                            // track areas scrub via the eager
+                                            // _ScrubPanGestureRecognizer
+                                            // wrapper (it rejects drags
+                                            // starting on clips/the playhead
+                                            // strip, whose own pans are
+                                            // deeper); this scale focal-point
+                                            // scrub remains as the fallback
+                                            // for clip-area drags with no
+                                            // clip pan. Two pointers
+                                            // pinch-zoom.
+                                            onScaleStart: (_) => _gestureZoom =
+                                                ref
+                                                    .read(editorProvider)
+                                                    .zoomLevel,
+                                            onScaleUpdate: (details) {
+                                              if (details.pointerCount > 1) {
+                                                ref
+                                                    .read(
+                                                        editorProvider.notifier)
+                                                    .setZoom(_gestureZoom *
+                                                        details.scale);
+                                              } else {
+                                                _seekAt(
+                                                  details.localFocalPoint.dx,
+                                                  pixelsPerMs,
+                                                  duration,
                                                 );
-                                              }).toList(),
+                                              }
+                                            },
+                                            child: SizedBox(
+                                              width: totalWidth,
+                                              child: Stack(
+                                                children: tracks
+                                                    .asMap()
+                                                    .entries
+                                                    .map((entry) {
+                                                  final index = entry.key;
+                                                  final track = entry.value;
+                                                  return _TrackRow(
+                                                    track: track,
+                                                    trackIndex: index,
+                                                    zoomLevel:
+                                                        editorState.zoomLevel,
+                                                    compact: widget.compact,
+                                                    selectedClipId: editorState
+                                                        .selectedClipId,
+                                                    assets: assets,
+                                                    waveformCache:
+                                                        _waveformCache,
+                                                    onClipTap:
+                                                        (clipId, timeMs) {
+                                                      ref
+                                                          .read(editorProvider
+                                                              .notifier)
+                                                          .selectClip(clipId);
+                                                      if (timeMs != null) {
+                                                        _seekAt(
+                                                            timeMs *
+                                                                pixelsPerMs,
+                                                            pixelsPerMs,
+                                                            duration);
+                                                      }
+                                                    },
+                                                    onTrim: (clipId, timeMs,
+                                                        trimStart) {
+                                                      ref
+                                                          .read(editorProvider
+                                                              .notifier)
+                                                          .trimClipTo(
+                                                            clipId: clipId,
+                                                            timeMs: timeMs,
+                                                            trimStart:
+                                                                trimStart,
+                                                          );
+                                                    },
+                                                    onClipDragEnd:
+                                                        (clipId, finalStartMs) {
+                                                      ref
+                                                          .read(
+                                                            editorProvider
+                                                                .notifier,
+                                                          )
+                                                          .moveClip(
+                                                            clipId: clipId,
+                                                            newStartMs:
+                                                                finalStartMs,
+                                                          );
+                                                    },
+                                                  );
+                                                }).toList(),
+                                              ),
                                             ),
                                           ),
-                                        ),
                                         ),
                                       ),
                                     ),
@@ -572,7 +577,8 @@ class _TimelinePanelState extends ConsumerState<TimelinePanel> {
                 '${(state.zoomLevel * 100).round()}%',
                 textAlign: TextAlign.center,
                 style: context.textTheme.labelSmall?.copyWith(
-                  fontFamily: 'monospace',
+                  fontFamily: 'Inter',
+                  fontFeatures: [FontFeature.tabularFigures()],
                   color: AppTheme.textSecondary,
                 ),
               ),
@@ -704,10 +710,17 @@ class _TimeRuler extends StatelessWidget {
     const intervals = [100, 200, 500, 1000, 2000, 5000, 10000, 30000, 60000];
     final pixelsPerMs = AppConstants.timelinePixelsPerMs * zoomLevel;
     for (final interval in intervals) {
-      if (interval * pixelsPerMs >= 40) return interval;
+      if (interval * pixelsPerMs >= 16) return interval;
     }
     return 60000;
   }
+}
+
+String rulerTimecode(int ms, {bool tenths = false}) {
+  final time = Duration(milliseconds: ms);
+  final hours = time.inHours == 0 ? '' : '${time.inHours}:';
+  final fraction = tenths ? '.${ms ~/ 100 % 10}' : '';
+  return '$hours${time.shortFormatted}$fraction';
 }
 
 class _TimeRulerPainter extends CustomPainter {
@@ -727,10 +740,10 @@ class _TimeRulerPainter extends CustomPainter {
   void paint(Canvas canvas, Size size) {
     final pixelsPerMs = AppConstants.timelinePixelsPerMs * zoomLevel;
 
-    // Background wash.
+    // Keep the ruler distinct from the media lanes.
     canvas.drawRect(
       Offset.zero & size,
-      Paint()..color = AppTheme.surfaceVariant,
+      Paint()..color = StudioColors.surface,
     );
 
     // Baseline separator.
@@ -767,13 +780,14 @@ class _TimeRulerPainter extends CustomPainter {
       );
 
       if (isMajor) {
-        final label = Duration(milliseconds: ms).shortFormatted;
+        final label = rulerTimecode(ms, tenths: tickInterval < 200);
         textPainter.text = TextSpan(
           text: label,
           style: const TextStyle(
             color: AppTheme.textSecondary,
             fontSize: 10,
-            fontFamily: 'monospace',
+            fontFamily: 'Inter',
+            fontFeatures: [FontFeature.tabularFigures()],
             fontWeight: FontWeight.w500,
             height: 1.2,
           ),
@@ -967,6 +981,9 @@ class _TrackRow extends StatelessWidget {
 }
 
 /// Gesture feedback stays local until the user releases the clip or handle.
+// Tiles arrive after the cover has already been published to the project.
+final filmstripReady = ValueNotifier<String?>(null);
+
 class _DraggableClipWidget extends StatefulWidget {
   const _DraggableClipWidget({
     required this.clip,
@@ -1008,7 +1025,20 @@ class _DraggableClipWidgetState extends State<_DraggableClipWidget> {
   @override
   void initState() {
     super.initState();
+    filmstripReady.addListener(_tilesReady);
     _refreshFilmstrip();
+  }
+
+  void _tilesReady() {
+    if (widget.asset?.id != filmstripReady.value) return;
+    _filmstripKey = null;
+    setState(_refreshFilmstrip);
+  }
+
+  @override
+  void dispose() {
+    filmstripReady.removeListener(_tilesReady);
+    super.dispose();
   }
 
   @override
@@ -1024,7 +1054,7 @@ class _DraggableClipWidgetState extends State<_DraggableClipWidget> {
     // Re-scan while empty: the thumbnail worker writes tiles after this
     // widget first builds, and the thumb path (the key) does not change
     // when only tiles arrive.
-    if (key == _filmstripKey && _filmstripPaths.isNotEmpty) return;
+    if (key != null && key == _filmstripKey) return;
     _filmstripKey = key;
     if (asset == null || thumb == null || thumb.isEmpty) {
       _filmstripPaths = const [];
@@ -1055,9 +1085,9 @@ class _DraggableClipWidgetState extends State<_DraggableClipWidget> {
             : null);
     final width = clip.durationMs * widget.pixelsPerMs;
     final color = _trackColor(widget.trackType);
-    // Selected clips read as outlined media, not a filled blue block.
-    final borderColor =
-        widget.isSelected ? StudioColors.blue : color.withValues(alpha: 0.5);
+    final borderColor = widget.isSelected
+        ? StudioColors.textPrimary
+        : color.withValues(alpha: 0.48);
 
     return Semantics(
       button: true,
@@ -1091,84 +1121,59 @@ class _DraggableClipWidgetState extends State<_DraggableClipWidget> {
           offset: Offset(_moving ? _offset : 0, 0),
           child: Container(
             decoration: BoxDecoration(
-              gradient: LinearGradient(
-                begin: Alignment.topCenter,
-                end: Alignment.bottomCenter,
-                colors: [
-                  color.withValues(alpha: 0.30),
-                  color.withValues(alpha: 0.18),
-                ],
-              ),
-              borderRadius: BorderRadius.circular(7),
+              color: Color.alphaBlend(
+                  color.withValues(alpha: .18), StudioColors.surface),
+              borderRadius: BorderRadius.circular(5),
               border: Border.all(
                 color: borderColor,
                 width: widget.isSelected ? 2 : 1,
               ),
-              boxShadow: widget.isSelected
-                  ? [
-                      BoxShadow(
-                        color: StudioColors.blue.withValues(alpha: 0.22),
-                        blurRadius: 8,
-                      ),
-                    ]
-                  : null,
             ),
             child: Stack(
               children: [
                 if (widget.trackType == TrackType.video &&
-                    _filmstripPaths.isNotEmpty &&
-                    width > 36)
+                    (_filmstripPaths.isNotEmpty ||
+                        (thumbnail != null && thumbnail.isNotEmpty)))
                   Positioned.fill(
                     child: ClipRRect(
-                      borderRadius: BorderRadius.circular(5),
-                      child: Row(
-                        children: [
-                          for (final tile in _filmstripPaths)
-                            Expanded(
-                              child: Image.file(
-                                File(tile),
-                                fit: BoxFit.cover,
-                                cacheHeight: 120,
-                                cacheWidth: 240,
-                                errorBuilder: (_, __, ___) =>
-                                    const SizedBox.shrink(),
-                              ),
-                            ),
-                        ],
-                      ),
-                    ),
-                  ),
-                if (widget.trackType == TrackType.video &&
-                    _filmstripPaths.isEmpty &&
-                    thumbnail != null &&
-                    thumbnail.isNotEmpty &&
-                    width > 36)
-                  Positioned(
-                    left: 0,
-                    top: 0,
-                    bottom: 0,
-                    width: math.min(width, 76),
-                    child: ClipRRect(
-                      borderRadius: const BorderRadius.horizontal(
-                        left: Radius.circular(5),
-                      ),
-                      child: ShaderMask(
-                        blendMode: BlendMode.dstIn,
-                        shaderCallback: (rect) => const LinearGradient(
-                          colors: [
-                            Colors.white,
-                            Colors.white,
-                            Colors.transparent
-                          ],
-                          stops: [0, 0.55, 1],
-                        ).createShader(rect),
-                        child: Image.file(
-                          File(thumbnail),
-                          fit: BoxFit.cover,
-                          cacheHeight: 160,
-                          errorBuilder: (_, __, ___) => const SizedBox.shrink(),
-                        ),
-                      ),
+                      borderRadius: BorderRadius.circular(4),
+                      child: LayoutBuilder(builder: (context, bounds) {
+                        final paths = _filmstripPaths.isEmpty
+                            ? [thumbnail!]
+                            : _filmstripPaths;
+                        final portrait = (widget.asset?.height ?? 0) >
+                            (widget.asset?.width ?? 0);
+                        final tileWidth = bounds.maxHeight.clamp(1, 1000) *
+                            (portrait ? .62 : 1.12);
+                        final tiles =
+                            (bounds.maxWidth / tileWidth).ceil().clamp(1, 120);
+                        final sourceMs = widget.asset?.durationMs ?? 0;
+                        return Row(
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          children: List.generate(tiles, (i) {
+                            final fraction = (i + .5) / tiles;
+                            final position = sourceMs > 0
+                                ? (clip.trimStartMs +
+                                        fraction *
+                                            clip.durationMs *
+                                            clip.speed) /
+                                    sourceMs
+                                : fraction;
+                            final index = (position * paths.length)
+                                .floor()
+                                .clamp(0, paths.length - 1);
+                            return Expanded(
+                                child: Image.file(
+                              File(paths[index]),
+                              fit: BoxFit.cover,
+                              cacheHeight: 160,
+                              gaplessPlayback: true,
+                              errorBuilder: (_, __, ___) =>
+                                  const SizedBox.shrink(),
+                            ));
+                          }),
+                        );
+                      }),
                     ),
                   ),
                 if (widget.waveformPeaks case final peaks?
@@ -1193,16 +1198,41 @@ class _DraggableClipWidgetState extends State<_DraggableClipWidget> {
                       alignment: thumbnail == null
                           ? Alignment.centerLeft
                           : Alignment.bottomLeft,
-                      child: Text(
-                        label,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: context.textTheme.labelSmall
-                            ?.copyWith(color: Colors.white, shadows: const [
-                          Shadow(color: Colors.black, blurRadius: 6),
-                        ]),
+                      child: Container(
+                        margin: const EdgeInsets.only(bottom: 2),
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 4, vertical: 1),
+                        decoration: BoxDecoration(
+                          color: Colors.black.withValues(alpha: .62),
+                          borderRadius: BorderRadius.circular(3),
+                        ),
+                        child: Text(
+                          thumbnail != null &&
+                                  widget.trackType == TrackType.video
+                              ? '${(clip.durationMs / 1000).toStringAsFixed(1)}s'
+                              : label,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                              fontFamily: 'Inter',
+                              fontWeight: FontWeight.w600,
+                              fontSize: 10.5,
+                              color: Colors.white),
+                        ),
                       ),
                     ),
+                  ),
+                if (width >= 92 &&
+                    (clip.transitionIn != null || clip.transitionOut != null))
+                  Positioned(
+                    top: 2,
+                    left: clip.transitionIn != null ? 9 : null,
+                    right: clip.transitionIn == null ? 9 : null,
+                    child: const IgnorePointer(
+                        child: ColoredBox(
+                            color: Colors.black54,
+                            child: Icon(Icons.join_inner_rounded,
+                                size: 15, color: Colors.white))),
                   ),
                 if (widget.onTrim != null && width >= 40) ...[
                   _handle(true, width, borderColor),
@@ -1295,90 +1325,96 @@ class _PlayheadIndicatorState extends State<_PlayheadIndicator> {
     final currentTimeMs = widget.currentTimeMs;
     final pixelsPerMs = widget.pixelsPerMs;
     final scrollController = widget.scrollController;
-    return AnimatedBuilder(
-      animation: scrollController,
-      builder: (context, _) {
-        final offset =
-            scrollController.hasClients ? scrollController.offset : 0.0;
-        final x = currentTimeMs * pixelsPerMs - offset;
-        final timeLabel = Duration(milliseconds: currentTimeMs).shortFormatted;
-        return Stack(
-          clipBehavior: Clip.none,
-          children: [
-            // Wide invisible grab strip over the playhead line.
-            Positioned(
-              left: x - 16,
-              top: 0,
-              bottom: 0,
-              width: 32,
-              child: GestureDetector(
-                behavior: HitTestBehavior.opaque,
-                onHorizontalDragStart: (_) {
-                  _dragAccumX = 0;
-                  _dragStartMs = widget.currentTimeMs;
-                },
-                onHorizontalDragUpdate: (details) {
-                  _dragAccumX += details.delta.dx;
-                  final target = (_dragStartMs + _dragAccumX / pixelsPerMs)
-                      .round()
-                      .clamp(0, widget.durationMs);
-                  widget.onSeekToMs(target);
-                },
-                onHorizontalDragEnd: (_) => _dragAccumX = 0,
-                onHorizontalDragCancel: () => _dragAccumX = 0,
-              ),
-            ),
-            // Vertical 2px line — starts below the badge and handle.
-            Positioned(
-              left: x - AppTheme.playheadWidth / 2,
-              top: compact ? 0 : 24,
-              bottom: 0,
-              child: Container(
-                width: AppTheme.playheadWidth,
-                color: AppTheme.playheadColor,
-              ),
-            ),
-            // The mobile transport already shows the timecode.
-            if (!compact)
-              Positioned(
-                left: x - 22,
-                top: 0,
-                child: Container(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 4,
-                    vertical: 1,
-                  ),
-                  decoration: BoxDecoration(
-                    color: AppTheme.playheadColor,
-                    borderRadius: BorderRadius.circular(3),
-                  ),
-                  child: Text(
-                    timeLabel,
-                    style: const TextStyle(
-                      color: Colors.white,
-                      fontSize: 10,
-                      fontWeight: FontWeight.w500,
-                      fontFamily: 'monospace',
-                      height: 1.2,
+    return LayoutBuilder(
+        builder: (context, constraints) => AnimatedBuilder(
+              animation: scrollController,
+              builder: (context, _) {
+                final offset =
+                    scrollController.hasClients ? scrollController.offset : 0.0;
+                final x = currentTimeMs * pixelsPerMs - offset;
+                final timeLabel = rulerTimecode(currentTimeMs, tenths: true);
+                final viewport = constraints.maxWidth;
+                final badgeWidth = timeLabel.length * 7.0 + 8;
+                return Stack(
+                  clipBehavior: Clip.none,
+                  children: [
+                    // Vertical 2px line — starts below the badge and handle.
+                    Positioned(
+                      left: x - AppTheme.playheadWidth / 2,
+                      top: compact ? 0 : 24,
+                      bottom: 0,
+                      child: Container(
+                        width: AppTheme.playheadWidth,
+                        color: AppTheme.playheadColor,
+                      ),
                     ),
-                  ),
-                ),
-              ),
-            // Triangle handle (12×8) just below the time badge, pointing down.
-            Positioned(
-              left: x - 6,
-              top: 16,
-              child: const CustomPaint(
-                size: Size(12, 8),
-                painter: _TriangleHandlePainter(
-                  color: AppTheme.playheadColor,
-                ),
-              ),
-            ),
-          ],
-        );
-      },
-    );
+                    // The mobile transport already shows the timecode.
+                    if (!compact && x >= 0 && x <= viewport)
+                      Positioned(
+                        left: (x - badgeWidth / 2)
+                            .clamp(0.0, math.max(0.0, viewport - badgeWidth)),
+                        top: 0,
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 4,
+                            vertical: 1,
+                          ),
+                          decoration: BoxDecoration(
+                            color: AppTheme.playheadColor,
+                            borderRadius: BorderRadius.circular(3),
+                          ),
+                          child: Text(
+                            timeLabel,
+                            style: const TextStyle(
+                              color: StudioColors.canvas,
+                              fontSize: 10,
+                              fontWeight: FontWeight.w500,
+                              fontFamily: 'Inter',
+                              fontFeatures: [FontFeature.tabularFigures()],
+                              height: 1.2,
+                            ),
+                          ),
+                        ),
+                      ),
+                    // Triangle handle (12×8) just below the time badge, pointing down.
+                    Positioned(
+                      left: x - 6,
+                      top: compact ? 0 : 16,
+                      child: const CustomPaint(
+                        size: Size(12, 8),
+                        painter: _TriangleHandlePainter(
+                          color: AppTheme.playheadColor,
+                        ),
+                      ),
+                    ),
+                    // Wide invisible grab strip over the playhead line.
+                    Positioned(
+                      left: x - 16,
+                      top: 0,
+                      bottom: 0,
+                      width: 32,
+                      child: GestureDetector(
+                        behavior: HitTestBehavior.opaque,
+                        onHorizontalDragStart: (_) {
+                          _dragAccumX = 0;
+                          _dragStartMs = widget.currentTimeMs;
+                        },
+                        onHorizontalDragUpdate: (details) {
+                          _dragAccumX += details.delta.dx;
+                          final target =
+                              (_dragStartMs + _dragAccumX / pixelsPerMs)
+                                  .round()
+                                  .clamp(0, widget.durationMs);
+                          widget.onSeekToMs(target);
+                        },
+                        onHorizontalDragEnd: (_) => _dragAccumX = 0,
+                        onHorizontalDragCancel: () => _dragAccumX = 0,
+                      ),
+                    ),
+                  ],
+                );
+              },
+            ));
   }
 }
 
@@ -1553,8 +1589,9 @@ class _TrackHeaderItem extends StatelessWidget {
                   icon: track.visible ? AppIcons.visible : AppIcons.hidden,
                   tooltip: track.visible ? 'Hide track' : 'Show track',
                   size: 14,
-                  color:
-                      track.visible ? AppTheme.primary : AppTheme.textDisabled,
+                  color: track.visible
+                      ? AppTheme.primaryLight
+                      : AppTheme.textDisabled,
                   onTap: onToggleVisibility,
                 ),
                 _TimelineIconButton(
@@ -1704,7 +1741,8 @@ class _LabelToggleButton extends StatelessWidget {
               color: effectiveColor,
               fontSize: 10,
               fontWeight: FontWeight.w700,
-              fontFamily: 'monospace',
+              fontFamily: 'Inter',
+              fontFeatures: [FontFeature.tabularFigures()],
             ),
           ),
         ),

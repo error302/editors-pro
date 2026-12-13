@@ -9,7 +9,6 @@ import 'dart:typed_data' show ByteData, Endian, Uint8List;
 // Phase F.3 + F.4 + F.5: top-level FFI wrappers
 import 'package:editors_pro/src/rust/api/bridge_api.dart'
     show
-        computeScopes,
         applyEqToSamples,
         markersAdd,
         markersGet,
@@ -31,6 +30,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'package:image_picker/image_picker.dart';
 
+import '../../../core/services/gallery_picker.dart';
 import '../../../core/extensions/context_extensions.dart';
 import '../../../core/services/engine_service.dart';
 import '../../../core/theme/app_theme.dart';
@@ -275,9 +275,10 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
     final portraitPanelStrip =
         mobile && !sideBySide && !tabletToolRail && dock != null;
 
-    final effectsOpen = mobile &&
-        dock == _MobileEditorDock.tools &&
-        editorState.leftPanelTab == LeftPanelTab.effects;
+    final effectsOpen = mobile && (dock == _MobileEditorDock.transitions ||
+        (dock == _MobileEditorDock.tools && editorState.leftPanelTab == LeftPanelTab.effects));
+    final largePanel = effectsOpen || (dock == _MobileEditorDock.tools &&
+        editorState.leftPanelTab == LeftPanelTab.scopes);
     // Let the keyboard and results share the phone while typing. The editor
     // provider retains selection and playhead when the canvas is hidden.
     final keyboard = MediaQuery.viewInsetsOf(context).bottom;
@@ -502,7 +503,7 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
               else ...[
                 if (!effectsSearchFocus)
                   Expanded(
-                    flex: effectsOpen ? 2 : 1,
+                    flex: largePanel ? 2 : 1,
                     child: mobile
                         ? tabletToolRail && mobileTools != null
                             ? Row(
@@ -538,7 +539,7 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
                 if (mobile && !tabletToolRail && mobileTools != null)
                   Expanded(
                     key: const ValueKey('mobile-editor-tool-panel'),
-                    flex: effectsOpen ? 3 : 1,
+                    flex: largePanel ? 3 : 1,
                     child: mobileTools,
                   ),
                 // Portrait phones keep a bottom strip under the panel:
@@ -599,7 +600,7 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
             tooltip: 'Safe zones: ${state.safeZoneMode.name}',
             isSelected: state.showSafeZones,
             color: state.showSafeZones
-                ? StudioColors.blue
+                ? StudioColors.control
                 : StudioColors.textSecondary,
             onPressed: () =>
                 ref.read(editorProvider.notifier).cycleSafeZoneMode(),
@@ -609,7 +610,7 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
             tooltip: 'Audio meters',
             isSelected: state.showAudioMeterBridge,
             color: state.showAudioMeterBridge
-                ? StudioColors.blue
+                ? StudioColors.control
                 : StudioColors.textSecondary,
             onPressed: () =>
                 ref.read(editorProvider.notifier).toggleAudioMeterBridge(),
@@ -755,7 +756,7 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
                 action(MobileEditAction(
-                  icon: Icons.add_photo_alternate_outlined,
+                  icon: Icons.add_photo_alternate_rounded,
               label: 'Add media',
               onPressed: importing ? null : _importMedia,
               primary: true,
@@ -791,7 +792,7 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
                     },
             )),
             action(MobileEditAction(
-              icon: Icons.auto_fix_high_outlined,
+              icon: Icons.auto_awesome_rounded,
               label: 'Effects',
               onPressed: () => _openTools(LeftPanelTab.effects),
             )),
@@ -802,7 +803,7 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
               onPressed: () => _openTools(LeftPanelTab.text),
             )),
                 action(MobileEditAction(
-                  icon: Icons.view_agenda_outlined,
+                  icon: Icons.widgets_rounded,
                   label: 'Tools',
                   tooltip: 'All editor tools',
                   onPressed: _openAllTools,
@@ -856,12 +857,12 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
                 item(Icons.arrow_back, 'Back', _closeDock,
                     primary: true, tooltip: 'Back to tools'),
             if (isToolsDock) ...[
-              item(Icons.auto_fix_high_outlined, 'Effects',
+              item(Icons.auto_awesome_rounded, 'Effects',
                   () => _openTools(LeftPanelTab.effects),
                   primary: state.leftPanelTab == LeftPanelTab.effects),
               item(Icons.speed, 'Speed', () => _openTools(LeftPanelTab.speed),
                   primary: state.leftPanelTab == LeftPanelTab.speed),
-              item(Icons.analytics_outlined, 'Scopes',
+              item(Icons.graphic_eq_rounded, 'Scopes',
                   () => _openTools(LeftPanelTab.scopes),
                   primary: state.leftPanelTab == LeftPanelTab.scopes),
               item(Icons.palette_outlined, 'LUTs',
@@ -1293,16 +1294,18 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
   /// when playback pauses. Manual Refresh always measures immediately.
   Widget _buildScopesPanel(BuildContext context, EditorState state) {
     final key = _scopesKeyFor(state);
-    if (!state.isPlaying &&
-        _scopesAppliedKey != key &&
+    if (state.isPlaying) {
+      _scopesDebounceTimer?.cancel();
+      _scopesRequestedKey = null;
+    } else if (_scopesAppliedKey != key &&
         _scopesRequestedKey != key) {
       _scheduleScopesRefresh();
     }
     return ColorScopesPanel(
       scopes: _scopesData,
-      autoRefresh: true,
+      autoRefresh: false,
       isStale: _scopesData != null && _scopesAppliedKey != key,
-      onRequestRefresh: () => _refreshScopes(context, state),
+      onRequestRefresh: () => _refreshScopes(context),
     );
   }
 
@@ -1317,28 +1320,22 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
     _scopesDebounceTimer = Timer(const Duration(milliseconds: 350), () {
       if (!mounted) return;
       final current = ref.read(editorProvider);
-      if (current.isPlaying) return;
+      _scopesRequestedKey = null;
+      if (current.isPlaying || current.leftPanelTab != LeftPanelTab.scopes) return;
       if (_scopesAppliedKey == _scopesKeyFor(current)) return;
-      unawaited(_refreshScopes(context, current));
+      unawaited(_refreshScopes(context));
     });
   }
 
   /// Fetch the composed frame at the *current* playhead and compute
   /// scopes from it.
   ///
-  /// `getFrame` returns the engine's composed canvas as lossless PNG
-  /// (per-clip effects → transitions → text → active LUT, in
-  /// `engine.get_frame`), so the measurement matches the displayed
-  /// frame and the export composition — only the on-screen preview
-  /// differs, being a downscaled JPEG of the same composition.
-  /// `compute_scopes` decodes the PNG internally (width/height 0)
-  /// and stride-samples anything wider than 640 px.
-  ///
+  /// The native engine measures the composed RGBA canvas before JPEG encoding.
   /// A result whose playhead/revision moved on during the fetch is
   /// discarded (and re-measured, paused) rather than presented as
   /// current. Failures leave the previous scopes labelled STALE and
   /// never mark them applied.
-  Future<void> _refreshScopes(BuildContext context, EditorState state) async {
+  Future<void> _refreshScopes(BuildContext context) async {
     if (_scopesRefreshInFlight) return;
     if (!EngineService.instance.isInitialized) {
       if (!context.mounted) return;
@@ -1354,34 +1351,20 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
     // refresh closure was built.
     final snapshot = ref.read(editorProvider);
     final snapshotKey = _scopesKeyFor(snapshot);
+    _scopesDebounceTimer?.cancel();
     _scopesRequestedKey = snapshotKey;
     _scopesRefreshInFlight = true;
     try {
-      final frameBytes = await EngineService.instance.api.getFrame(
-        timeMs: BigInt.from(snapshot.currentTimeMs),
+      final result = await EngineService.instance.api.timelineScopes(
+        snapshot.durationMs > 0
+            ? snapshot.currentTimeMs.clamp(0, snapshot.durationMs - 1)
+            : snapshot.currentTimeMs,
       );
-      if (frameBytes.isEmpty) {
-        if (!context.mounted) return;
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(
-            content: Text('No frame available at the current playhead.'),
-            duration: Duration(seconds: 2),
-          ),
-        );
-        return;
-      }
-
-      final frameB64 = base64Encode(frameBytes);
-      final result = await computeScopes(
-        frameBase64: frameB64,
-      );
-
       if (!context.mounted || !mounted) return;
       final current = ref.read(editorProvider);
       if (_scopesKeyFor(current) != snapshotKey) {
         // The frame on screen changed while measuring: discard this
         // result instead of presenting it as current.
-        if (!current.isPlaying) _scheduleScopesRefresh();
         return;
       }
 
@@ -1403,6 +1386,16 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
       );
     } finally {
       _scopesRefreshInFlight = false;
+      if (mounted) {
+        final latest = ref.read(editorProvider);
+        if (!latest.isPlaying && latest.leftPanelTab == LeftPanelTab.scopes &&
+            _scopesKeyFor(latest) != snapshotKey &&
+            _scopesAppliedKey != _scopesKeyFor(latest)) {
+          _scheduleScopesRefresh();
+        } else if (_scopesRequestedKey == snapshotKey) {
+          _scopesRequestedKey = null;
+        }
+      }
     }
   }
 
@@ -2536,6 +2529,10 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
               jpegBytes: tileBytes,
             );
           }
+          if (mounted && tileCount > 0) {
+            filmstripReady.value = job.asset.id;
+            filmstripReady.value = null;
+          }
         } catch (error) {
           developer.log(
             'Thumbnail generation failed for ${job.asset.fileName}: $error',
@@ -2730,7 +2727,7 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
                   ),
                 ];
         }
-        final file = await ImagePicker().pickMedia();
+        final file = (await pickGallery(multiple: false)).singleOrNull;
         return file == null
             ? []
             : [_PickedMedia(path: file.path, name: file.name)];
@@ -2763,7 +2760,7 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
 
   Future<void> _pickVisualMedia({bool asOverlay = false}) async {
     await _runMediaImport(() async {
-      final files = await ImagePicker().pickMultipleMedia(limit: 20);
+      final files = await pickGallery();
       return _fromImagePicker(files);
     }, asOverlay: asOverlay);
   }

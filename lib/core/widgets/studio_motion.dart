@@ -127,7 +127,7 @@ class StudioSegmented extends StatelessWidget {
                 heightFactor: 1,
                 child: Container(
                   decoration: BoxDecoration(
-                    color: StudioColors.blue,
+                    color: StudioColors.control,
                     borderRadius: BorderRadius.circular(8),
                   ),
                 ),
@@ -157,7 +157,7 @@ class StudioSegmented extends StatelessWidget {
                                 ? FontWeight.w700
                                 : FontWeight.w500,
                             color: i == index
-                                ? Colors.white
+                                ? StudioColors.canvas
                                 : StudioColors.textSecondary,
                           ),
                           child: Text(

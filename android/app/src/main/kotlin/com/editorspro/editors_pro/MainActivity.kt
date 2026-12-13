@@ -208,6 +208,14 @@ class MainActivity : FlutterActivity() {
             .setMethodCallHandler { call, result ->
                 when (call.method) {
                     "getAndroidSdkVersion" -> result.success(Build.VERSION.SDK_INT)
+                    "decodeGalleryPhoto" -> {
+                        try {
+                            val path = requireNotNull(call.argument<String>("path"))
+                            result.success(StorageIntegration.decodeGalleryPhoto(this, path))
+                        } catch (e: Exception) {
+                            result.error("PHOTO_DECODE", e.message, null)
+                        }
+                    }
                     "copyContentUriToTempFile" -> {
                         val uriString = call.argument<String>("uri")
                         if (uriString != null) {

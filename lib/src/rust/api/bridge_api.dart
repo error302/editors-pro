@@ -1593,7 +1593,18 @@ class EditorsProEngineApi {
 
   // ─── Preview ─────────────────────────────────────────────────────
 
-  /// Render a single preview frame at the given timestamp.
+  /// Render a matched pair without toggling the project's effect stack.
+  Future<List<typed_data.Uint8List>> compareClipEffects(String clipId, int timeMs) async {
+    final frames = await _call<List<dynamic>>('compare_clip_effects', {
+      'clip_id': clipId, 'time_ms': timeMs,
+    });
+    if (frames.length != 2) throw const FormatException('Incomplete comparison');
+    return frames.cast<String>().map(base64Decode).toList();
+  }
+
+  Future<Map<String, dynamic>> timelineScopes(int timeMs) =>
+      _call<Map<String, dynamic>>('timeline_scopes', {'time_ms': timeMs});
+
   Future<typed_data.Uint8List> getFrame({required BigInt timeMs}) async {
     final result = await _call<dynamic>('get_frame', {
       'time_ms': timeMs.toString(),
@@ -1928,10 +1939,12 @@ class EditorsProEngineApi {
   Future<EffectInfo> addEffect({
     required String clipId,
     required String filterTypeName,
+    double? amount,
   }) async {
     final result = await _call<dynamic>('add_effect', {
       'clip_id': clipId,
       'filter_type_name': filterTypeName,
+      if (amount != null) 'amount': amount,
     });
     return EffectInfo.fromJson(result as Map<String, dynamic>);
   }

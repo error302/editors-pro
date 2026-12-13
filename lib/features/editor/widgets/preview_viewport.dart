@@ -394,7 +394,7 @@ class _PreviewViewportState extends ConsumerState<PreviewViewport> {
                                 width: 64,
                                 height: 64,
                                 decoration: BoxDecoration(
-                                  color: StudioColors.blue,
+                                  color: StudioColors.control,
                                   shape: BoxShape.circle,
                                   border: Border.all(
                                     color: Colors.white.withValues(alpha: 0.28),
@@ -411,7 +411,7 @@ class _PreviewViewportState extends ConsumerState<PreviewViewport> {
                                 ),
                                 child: const Icon(
                                   Icons.play_arrow,
-                                  color: Colors.white,
+                                  color: StudioColors.canvas,
                                   size: 36,
                                 ),
                               ),
@@ -459,7 +459,7 @@ class _PreviewViewportState extends ConsumerState<PreviewViewport> {
                             height: 14,
                             child: CircularProgressIndicator(
                               strokeWidth: 2,
-                              color: StudioColors.blue,
+                              color: StudioColors.control,
                             ),
                           ),
                         ),
@@ -532,8 +532,8 @@ class _PreviewViewportState extends ConsumerState<PreviewViewport> {
                 padding: EdgeInsets.zero,
                 constraints: const BoxConstraints(minWidth: 40, minHeight: 36),
                 style: IconButton.styleFrom(
-                  backgroundColor: StudioColors.blue,
-                  foregroundColor: Colors.white,
+                  backgroundColor: StudioColors.control,
+                  foregroundColor: StudioColors.canvas,
                   disabledBackgroundColor: StudioColors.elevated,
                   disabledForegroundColor: StudioColors.textTertiary,
                 ),
@@ -569,7 +569,7 @@ class _PreviewViewportState extends ConsumerState<PreviewViewport> {
                   tooltip: 'Safe zones',
                   isSelected: _showSafeZones,
                   color: _showSafeZones
-                      ? StudioColors.blue
+                      ? StudioColors.control
                       : StudioColors.textSecondary,
                   padding: EdgeInsets.zero,
                   constraints:
@@ -586,7 +586,7 @@ class _PreviewViewportState extends ConsumerState<PreviewViewport> {
                 tooltip: 'Audio meters',
                 isSelected: state.showAudioMeterBridge,
                 color: state.showAudioMeterBridge
-                    ? StudioColors.blue
+                    ? StudioColors.control
                     : StudioColors.textSecondary,
                 padding: EdgeInsets.zero,
                 constraints: const BoxConstraints(minWidth: 36, minHeight: 36),
@@ -685,9 +685,9 @@ class _PreviewViewportState extends ConsumerState<PreviewViewport> {
               padding: const EdgeInsets.symmetric(
                   horizontal: StudioSpace.x2, vertical: 3),
               decoration: BoxDecoration(
-                color: StudioColors.blueSoft,
+                color: StudioColors.controlSoft,
                 borderRadius: BorderRadius.circular(StudioRadius.capsule),
-                border: Border.all(color: StudioColors.blueBorder, width: 1),
+                border: Border.all(color: StudioColors.controlBorder, width: 1),
               ),
               child: Text(
                 [
@@ -695,7 +695,7 @@ class _PreviewViewportState extends ConsumerState<PreviewViewport> {
                   if (_showPerformanceOverlay) 'PERF',
                 ].join(' + '),
                 style: const TextStyle(
-                  color: StudioColors.blue,
+                  color: StudioColors.control,
                   fontSize: 9,
                   fontWeight: FontWeight.w700,
                   letterSpacing: 0.6,
@@ -744,7 +744,7 @@ class _PreviewViewportState extends ConsumerState<PreviewViewport> {
                         fontSize: 10,
                       ),
                     ),
-                    activeColor: StudioColors.blue,
+                    activeColor: StudioColors.control,
                     contentPadding: EdgeInsets.zero,
                     controlAffinity: ListTileControlAffinity.leading,
                     onChanged: (checked) {
@@ -1029,7 +1029,7 @@ class _PreviewViewportState extends ConsumerState<PreviewViewport> {
           Expanded(
             child: SliderTheme(
               data: const SliderThemeData(
-                activeTrackColor: StudioColors.blue,
+                activeTrackColor: StudioColors.control,
                 thumbColor: Colors.white,
                 inactiveTrackColor: StudioColors.elevatedHigh,
                 trackHeight: 2,
@@ -1237,7 +1237,7 @@ class _OverlayToggleButton extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final foreground =
-        isActive ? StudioColors.blue : StudioColors.textSecondary;
+        isActive ? StudioColors.control : StudioColors.textSecondary;
     return StudioPressable(
       scale: 0.97,
       haptic: false,
@@ -1249,10 +1249,10 @@ class _OverlayToggleButton extends StatelessWidget {
         padding: const EdgeInsets.symmetric(
             horizontal: StudioSpace.x2, vertical: StudioSpace.x1),
         decoration: BoxDecoration(
-          color: isActive ? StudioColors.blueSoft : Colors.transparent,
+          color: isActive ? StudioColors.controlSoft : Colors.transparent,
           borderRadius: BorderRadius.circular(StudioRadius.capsule),
           border: Border.all(
-            color: isActive ? StudioColors.blueBorder : Colors.transparent,
+            color: isActive ? StudioColors.controlBorder : Colors.transparent,
             width: 1,
           ),
         ),

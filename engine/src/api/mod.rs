@@ -742,7 +742,7 @@ impl EditorsProEngine {
     /// RGBA pixel data. Callers that only need the bytes can destructure
     /// the result.
     pub fn get_frame(&mut self, time_ms: u64) -> Result<crate::decoder::FrameData, EngineError> {
-        self.get_frame_internal(time_ms, true, true)
+        self.get_frame_internal(time_ms, true, true, None)
     }
 
     /// Render a frame with an explicit source policy. Preview may use a ready
@@ -754,6 +754,7 @@ impl EditorsProEngine {
         time_ms: u64,
         use_proxies: bool,
         cache_frames: bool,
+        bypass_clip: Option<&str>,
     ) -> Result<crate::decoder::FrameData, EngineError> {
         if !self.initialized {
             return Err(EngineError::InvalidState(
@@ -776,8 +777,12 @@ impl EditorsProEngine {
             let request = |clip: &Clip, sample_time: u64| -> Result<VideoFrameRequest, EngineError> {
                 let asset = project.find_media_asset(&clip.asset_id).ok_or_else(||
                     EngineError::DecoderError(format!("Missing media for clip {}", clip.id)))?;
+                let mut clip = clip.clone();
+                if bypass_clip == Some(clip.id.as_str()) {
+                    clip.effects.clear();
+                }
                 Ok(VideoFrameRequest {
-                    clip: clip.clone(),
+                    clip,
                     path: self.resolve_asset_path(asset, use_proxies),
                     media_type: asset.media_type,
                     time_ms: sample_time,
@@ -1527,7 +1532,7 @@ impl EditorsProEngine {
     /// RGBA data without PNG encoding, which is what the encoder needs.
     fn render_export_frame(&mut self, time_ms: u64) -> Result<crate::decoder::FrameData, String> {
         // Export always decodes originals, even when a preview proxy is ready.
-        self.get_frame_internal(time_ms, false, false)
+        self.get_frame_internal(time_ms, false, false, None)
             .map_err(|error| error.to_string())
     }
 
@@ -1654,6 +1659,12 @@ impl EditorsProEngine {
         clip_id: &str,
         filter_type_name: &str,
     ) -> Result<EffectInfo, String> {
+        self.add_effect_with_amount(clip_id, filter_type_name, None)
+    }
+
+    pub fn add_effect_with_amount(
+        &mut self, clip_id: &str, filter_type_name: &str, amount: Option<f32>,
+    ) -> Result<EffectInfo, String> {
         let project = self.project.as_mut().ok_or("No project open")?;
 
         // Create the effect based on the type name
@@ -1685,7 +1696,7 @@ impl EditorsProEngine {
                 .find(|ft| ft.display_name().eq_ignore_ascii_case(filter_type_name))
                 .ok_or_else(|| format!("Unknown filter type: {}", filter_type_name))?
                 .clone();
-            filter_type.to_effect()
+            amount.map_or_else(|| filter_type.to_effect(), |t| filter_type.library_effect(t))
         };
         // Assign the next order number
         let (_, clip) = project
@@ -2088,7 +2099,7 @@ impl EditorsProEngine {
                     .find(|ft| ft.display_name().eq_ignore_ascii_case(effect_name))
                     .ok_or_else(|| format!("Unknown filter type: {}", effect_name))?
                     .clone()
-                    .to_effect()
+                    .library_effect(intensity)
             };
             vec![effect]
         } else {
@@ -2114,11 +2125,11 @@ impl EditorsProEngine {
                     .cloned()
                     .collect()
             };
-            let insertion = previous
+            let insertion = if preset_id.is_empty() { effects.len() } else { previous
                 .iter()
                 .position(crate::effects::filters::is_look_effect)
                 .unwrap_or(effects.len())
-                .min(effects.len());
+                .min(effects.len()) };
             effects.splice(insertion..insertion, generated.into_iter());
             for (index, effect) in effects.iter_mut().enumerate() {
                 effect.order = index as u32;

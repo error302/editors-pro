@@ -119,13 +119,13 @@ class AiConnectionsScreen extends ConsumerWidget {
                 padding:
                     const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
                 decoration: BoxDecoration(
-                  color: StudioColors.blueSoft,
+                  color: StudioColors.controlSoft,
                   borderRadius: BorderRadius.circular(StudioRadius.capsule),
                 ),
                 child: const Text('Default',
                     style: TextStyle(
                         fontSize: 10,
-                        color: StudioColors.blue,
+                        color: StudioColors.control,
                         fontWeight: FontWeight.w600)),
               ),
           ],
@@ -205,7 +205,7 @@ class AiConnectionsScreen extends ConsumerWidget {
           fontSize: 11.5,
           color: assigned == null
               ? StudioColors.textSecondary
-              : StudioColors.blue,
+              : StudioColors.control,
         ),
       ),
       trailing: const Icon(Icons.chevron_right, size: 18),

@@ -1131,8 +1131,7 @@ class EditorNotifier extends StateNotifier<EditorState> {
     final project = _ref.read(currentProjectProvider);
     final videoTracks = [
       for (final track in project?.tracks ?? const <TrackModel>[])
-        if (track.trackType == TrackType.video && track.clips.isNotEmpty)
-          track,
+        if (track.trackType == TrackType.video && track.clips.isNotEmpty) track,
     ];
     if (!videoTracks.any((track) => track.id == trackId)) {
       state = state.copyWith(
@@ -1268,11 +1267,17 @@ class EditorNotifier extends StateNotifier<EditorState> {
     _syncDurationFromProjectClips();
   }
 
-  Future<String?> addEffect(String filterTypeName) async {
+  Future<String?> addEffect(String filterTypeName) =>
+      addEffectAtStrength(filterTypeName, .75);
+
+  Future<String?> addEffectAtStrength(
+      String filterTypeName, double amount) async {
     if (!_engineReady || state.selectedClipId == null) return null;
     try {
       final effect = await _api.addEffect(
-          clipId: state.selectedClipId!, filterTypeName: filterTypeName);
+          clipId: state.selectedClipId!,
+          filterTypeName: filterTypeName,
+          amount: amount);
       await _effectsChanged();
       return effect.id;
     } catch (e) {
@@ -1872,8 +1877,7 @@ class EditorNotifier extends StateNotifier<EditorState> {
     try {
       final info = await _api.getProjectInfo();
       if (info != null) {
-        state = state.copyWith(
-            masterVolume: info.masterVolume.clamp(0.0, 1.0));
+        state = state.copyWith(masterVolume: info.masterVolume.clamp(0.0, 1.0));
       }
     } catch (e) {
       developer.log('syncMasterVolume failed: $e', name: 'EditorNotifier');

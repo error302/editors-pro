@@ -14,7 +14,7 @@ fn patches() -> Vec<u8> {
 fn every_native_look_changes_pixels_and_zero_or_bypass_is_exact_identity() {
     let original = patches();
     let recipes = FilterPreset::built_in_presets();
-    assert_eq!(recipes.len(), 28);
+    assert_eq!(recipes.len(), 36);
     for recipe in recipes {
         let mut full = original.clone();
         EffectsPipeline::new(recipe.to_effects()).apply(&mut full, 2, 2);
@@ -122,8 +122,35 @@ fn look_recipe_metadata_and_pixels_survive_real_project_save_reload() {
     engine.load_project(project.to_str().unwrap()).unwrap();
     assert_eq!(serde_json::to_value(engine.get_clip_effects(&clip.id).unwrap()).unwrap(), effects);
     assert_eq!(engine.get_frame(500).unwrap().data, before.data);
-    let encoded = serde_json::to_string(&FilterPreset::built_in_presets()[0].to_effects()).unwrap();
+    let clean = FilterPreset::built_in_presets().into_iter().find(|look| look.id == "clean").unwrap();
+    let encoded = serde_json::to_string(&clean.to_effects()).unwrap();
     let decoded: Vec<Effect> = serde_json::from_str(&encoded).unwrap();
     assert!(decoded[0].id.starts_with("look:clean:"));
     assert_eq!(decoded[0].get_parameter("__look_version"), Some(1.0));
+}
+
+#[test]
+fn compare_keeps_edits_and_undo_history_intact() {
+    use editors_pro_engine::api::bridge_api::{BridgeProjectSettings, EditorsProEngineApi};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("warm.png");
+    RgbaImage::from_pixel(32, 32, Rgba([190, 80, 20, 255])).save(&path).unwrap();
+    let api = EditorsProEngineApi::new();
+    api.initialize().unwrap();
+    api.create_project("Compare".into(), Some(BridgeProjectSettings {
+        width: 32, height: 32, fps: 30.0,
+    })).unwrap();
+    let track = api.add_track("Video".into(), None).unwrap();
+    let asset = api.import_media(path.to_str().unwrap().into()).unwrap();
+    let clip = api.add_clip(track.id, asset.id, 0, 1000).unwrap();
+    let original = api.get_frame_preview(999, 1600).unwrap();
+    api.set_filter_look(clip.id.clone(), "noir".into(), 1.0, true).unwrap();
+    let graded = api.get_frame_preview(999, 1600).unwrap();
+    assert_ne!(original, graded);
+    let [before, after] = api.compare_clip_effects(&clip.id, 2000).unwrap();
+    assert_eq!(before, original);
+    assert_eq!(after, graded);
+    assert_eq!(api.get_frame_preview(999, 1600).unwrap(), graded);
+    api.undo().unwrap();
+    assert_eq!(api.get_frame_preview(999, 1600).unwrap(), original);
 }

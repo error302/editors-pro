@@ -430,6 +430,21 @@ void main() {
     expect(find.text('My warm evening'), findsNothing);
   });
 
+  testWidgets('preview can be dismissed without adding an effect',
+      (tester) async {
+    final notifier = await pump(tester);
+    await tester.tap(find.text('FX'));
+    await tester.pumpAndSettle();
+    final tile = find.byKey(const ValueKey('fx-Hue'));
+    await tester.ensureVisible(tile);
+    await tester.tap(tile);
+    await tester.pumpAndSettle();
+    expect(find.text('Apply effect'), findsOneWidget);
+    await tester.tap(find.byType(CloseButton).last);
+    await tester.pumpAndSettle();
+    expect(notifier.added, isEmpty);
+  });
+
   testWidgets('adding an effect records it in recently used', (tester) async {
     await pump(tester);
     await tester.tap(find.text('FX'));
