@@ -439,3 +439,12 @@ Without a device: replace the simulated gain-reduction readout in
 `audio_eq_panel.dart` with measured compressor reduction from the native path,
 then keep closing simulated surfaces listed in
 [FEATURE_MATRIX.md](FEATURE_MATRIX.md).
+
+## PhotoLab polish + app-wide honesty fixes - 14 December 2026
+
+- The PhotoLab library is now a thumbnail grid (engine-rendered 512 px tiles cached per project revision) with search, All/Edited/RAW filters, grid/list toggle, Edited/RAW badges, selection badges for batch mode and designed empty states. List mode keeps checkbox rows; both modes share select-all.
+- Editor: Auto tone measures the original photo's luma histogram (robust black/mid/white points, clipping fractions) and applies one undoable correction. Built-in presets are preview cards rendered from your own photo, and the Presets panel rings the look you actually applied until the next edit.
+- Presets now capture white balance, detail, B&W mix and grading through a new `PhotoFinish`, and batch "Apply preset" applies the whole look instead of four sliders. Legacy presets import unchanged and reset those parts to neutral.
+- AI Connections shows loading/error with Retry and confirms before deleting a key; project archive import is guarded, shows progress and reports failures; Settings sign-out confirms before disconnecting.
+- Verification: Flutter **747 passed** (photo_lab suite 69); analyzer 0 errors/warnings on changed files. Rebuilt and installed on the S22: `app-release.apk` 121,310,602 bytes, SHA-256 `5B45640C9BE204E71958FDC8BF6D1FE4C80E1A994E647C34EE276BD08F4FCEF7` (send-ready copy at `Desktop\EditorsPro-latest.apk`).
+- Competitive analyses from the same session: [PHOTOLAB_GAP.md](PHOTOLAB_GAP.md), [VIDEO_GAP.md](VIDEO_GAP.md).
