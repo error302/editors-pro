@@ -13,6 +13,7 @@ import 'package:go_router/go_router.dart';
 import '../../../core/theme/studio_tokens.dart';
 import '../../../core/widgets/studio_motion.dart';
 import '../data/openai_photo_suggestions.dart';
+import '../data/photo_auto_tone.dart';
 import '../data/photo_edit_plan.dart';
 import '../data/photo_histogram.dart';
 import '../data/photo_look_store.dart';
@@ -83,6 +84,10 @@ class _PhotoWorkspaceState extends ConsumerState<_PhotoWorkspace> {
   PhotoCurveChannel _curveChannel = PhotoCurveChannel.master;
   int _curvePointIndex = 1;
   int _hslBand = 0;
+
+  /// Preset preview thumbnails keyed by `projectId:lookId`: rendered once
+  /// from the saved photo, so dragging sliders never re-renders them.
+  final _lookPreviews = <String, Future<Uint8List?>>{};
 
   int get _activeMaskIndex => _recipe.masks.isEmpty
       ? 0
@@ -177,7 +182,14 @@ class _PhotoWorkspaceState extends ConsumerState<_PhotoWorkspace> {
   }
 
   Future<void> _computeHistogram(Uint8List bytes, int request) async {
-    PhotoHistogram? histogram;
+    final histogram = await _decodeHistogram(bytes);
+    if (!mounted || request != _histogramRequest) return;
+    setState(() => _histogram = histogram);
+  }
+
+  /// Decodes preview bytes to a histogram, or null when the bytes cannot
+  /// be decoded (the UI then shows no histogram rather than a stale one).
+  Future<PhotoHistogram?> _decodeHistogram(Uint8List bytes) async {
     try {
       final codec = await ui.instantiateImageCodec(bytes);
       try {
@@ -186,13 +198,12 @@ class _PhotoWorkspaceState extends ConsumerState<_PhotoWorkspace> {
         try {
           final data =
               await image.toByteData(format: ui.ImageByteFormat.rawRgba);
-          if (data != null) {
-            histogram = computePhotoHistogram(
-              data.buffer.asUint8List(data.offsetInBytes, data.lengthInBytes),
-              width: image.width,
-              height: image.height,
-            );
-          }
+          if (data == null) return null;
+          return computePhotoHistogram(
+            data.buffer.asUint8List(data.offsetInBytes, data.lengthInBytes),
+            width: image.width,
+            height: image.height,
+          );
         } finally {
           image.dispose();
         }
@@ -200,10 +211,44 @@ class _PhotoWorkspaceState extends ConsumerState<_PhotoWorkspace> {
         codec.dispose();
       }
     } catch (_) {
-      histogram = null;
+      return null;
     }
-    if (!mounted || request != _histogramRequest) return;
-    setState(() => _histogram = histogram);
+  }
+
+  /// Measures the *original* photo (not the current edit) and applies the
+  /// smallest tone correction that uses its range. One undoable step; the
+  /// photo's geometry, masks, retouching, colour grade and detail stay
+  /// untouched (see [PhotoAutoTone.applyTo]).
+  Future<void> _autoTone() async {
+    if (_busy) return;
+    setState(() => _busy = true);
+    PhotoHistogram? histogram;
+    try {
+      final pixels = _original ??
+          await ref
+              .read(photoRendererProvider)
+              .preview(widget.project, const PhotoRecipe());
+      _original = pixels;
+      histogram = await _decodeHistogram(pixels);
+    } catch (_) {
+      histogram = null;
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+    if (!mounted) return;
+    if (histogram == null) {
+      _message('Could not measure this photo for auto tone.');
+      return;
+    }
+    final tone = computePhotoAutoTone(histogram);
+    if (tone.isNeutral) {
+      _message('Auto tone found nothing to correct.');
+      return;
+    }
+    _edit(tone.applyTo(_recipe));
+    _message(
+        'Auto tone applied · ${tone.exposure >= 0 ? '+' : ''}'
+        '${tone.exposure.toStringAsFixed(2)} EV');
   }
 
   void _remember(PhotoRecipe recipe) {
@@ -816,6 +861,16 @@ class _PhotoWorkspaceState extends ConsumerState<_PhotoWorkspace> {
                           icon: Icons.tune_rounded,
                           title: 'Tone',
                           children: [
+                            Align(
+                              alignment: Alignment.centerLeft,
+                              child: OutlinedButton.icon(
+                                onPressed: _busy ? null : _autoTone,
+                                icon: const Icon(Icons.auto_fix_high,
+                                    size: 18),
+                                label: const Text('Auto tone'),
+                              ),
+                            ),
+                            const SizedBox(height: StudioSpace.x2),
                             _slider('Exposure', _recipe.exposure, -3, 3,
                                 (value) => _recipe.copyWith(exposure: value)),
                             _slider('Contrast', _recipe.contrast, -1, 1,
@@ -1628,29 +1683,48 @@ class _PhotoWorkspaceState extends ConsumerState<_PhotoWorkspace> {
             style: Theme.of(context).textTheme.bodySmall,
           ),
         ),
-        Wrap(
-          spacing: 8,
-          runSpacing: 4,
-          children: [
-            for (final look in PhotoLook.builtIn)
-              ChoiceChip(
-                label: Text(look.name),
-                selected: look.adjustments.values.entries.every(
-                        (entry) => entry.key.read(_recipe) == entry.value) &&
-                    _recipe.curves.isIdentity &&
-                    _recipe.hsl.isNeutral,
-                onSelected: _busy
-                    ? null
-                    : (selected) {
-                        if (!selected) return;
-                        _edit(look.applyTo(_recipe));
-                      },
-              ),
-          ],
+        SizedBox(
+          height: 108,
+          child: SingleChildScrollView(
+            scrollDirection: Axis.horizontal,
+            child: Row(
+              children: [
+                for (final (index, look) in PhotoLook.builtIn.indexed) ...[
+                  if (index > 0) const SizedBox(width: 8),
+                  _LookCard(
+                    name: look.name,
+                    preview: _lookPreview(look),
+                    selected: look.adjustments.values.entries.every((entry) =>
+                            entry.key.read(_recipe) == entry.value) &&
+                        _recipe.curves.isIdentity &&
+                        _recipe.hsl.isNeutral,
+                    onTap: _busy ? null : () => _edit(look.applyTo(_recipe)),
+                  ),
+                ],
+              ],
+            ),
+          ),
         ),
         const Divider(),
         ..._savedPresetTools(),
       ];
+
+  /// Renders (once) a small preview of [look] applied to this project's
+  /// saved photo. Failures keep an honest placeholder tile.
+  Future<Uint8List?> _lookPreview(PhotoLook look) {
+    final key = '${widget.project.id}:${look.id}';
+    return _lookPreviews.putIfAbsent(key, () async {
+      try {
+        return await ref.read(photoRendererProvider).thumbnail(
+              widget.project,
+              look.applyTo(widget.project.recipe),
+              size: 192,
+            );
+      } catch (_) {
+        return null;
+      }
+    });
+  }
 
   List<Widget> _savedPresetTools() => [
         Wrap(
@@ -2150,4 +2224,89 @@ class _PhotoHistogramPainter extends CustomPainter {
   @override
   bool shouldRepaint(_PhotoHistogramPainter oldDelegate) =>
       oldDelegate.histogram != histogram;
+}
+
+/// A preset preview card: the look rendered on this photo, its name
+/// below, and a blue ring when the look is fully applied. The preview
+/// future is owned (and cached) by the editor, so rebuilds never
+/// re-render.
+class _LookCard extends StatelessWidget {
+  const _LookCard({
+    required this.name,
+    required this.preview,
+    required this.selected,
+    required this.onTap,
+  });
+
+  final String name;
+  final Future<Uint8List?> preview;
+  final bool selected;
+  final VoidCallback? onTap;
+
+  @override
+  Widget build(BuildContext context) => SizedBox(
+        width: 84,
+        child: Semantics(
+          selected: selected,
+          button: true,
+          label: name,
+          child: StudioPressable(
+            onTap: onTap,
+            enabled: onTap != null,
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Expanded(
+                  child: Container(
+                    clipBehavior: Clip.antiAlias,
+                    decoration: BoxDecoration(
+                      borderRadius:
+                          BorderRadius.circular(StudioRadius.control),
+                      border: Border.all(
+                        color: selected
+                            ? StudioColors.control
+                            : StudioColors.hairline,
+                        width: selected ? 2 : 1,
+                      ),
+                    ),
+                    child: FutureBuilder<Uint8List?>(
+                      future: preview,
+                      builder: (_, snapshot) {
+                        final bytes = snapshot.data;
+                        if (bytes == null) {
+                          return const ColoredBox(
+                            color: StudioColors.elevated,
+                            child: Center(
+                              child: Icon(Icons.palette_outlined,
+                                  size: 20,
+                                  color: StudioColors.textTertiary),
+                            ),
+                          );
+                        }
+                        return Image.memory(bytes,
+                            fit: BoxFit.cover, gaplessPlayback: true);
+                      },
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 4),
+                Text(
+                  name,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  textAlign: TextAlign.center,
+                  style: TextStyle(
+                    fontSize: 10.5,
+                    fontWeight:
+                        selected ? FontWeight.w700 : FontWeight.w500,
+                    color: selected
+                        ? StudioColors.textPrimary
+                        : StudioColors.textSecondary,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
 }

@@ -47,6 +47,22 @@ class PhotoRenderService {
         publish: (file, _, __) => file.readAsBytes(),
       );
 
+  /// Small JPEG for library tiles and preset previews. JPEG keeps the
+  /// cache files small; [size] is the long-edge cap (the engine clamps
+  /// preview renders to 32..2048 pixels).
+  Future<Uint8List> thumbnail(
+    PhotoProject project,
+    PhotoRecipe recipe, {
+    int size = 512,
+  }) =>
+      _render(
+        project,
+        recipe,
+        PhotoExportFormat.jpeg,
+        previewSize: size.clamp(32, 2048),
+        publish: (file, _, __) => file.readAsBytes(),
+      );
+
   Future<(int, int)> export(
     PhotoProject project,
     PhotoRecipe recipe,

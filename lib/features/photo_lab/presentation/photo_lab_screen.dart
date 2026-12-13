@@ -1,11 +1,17 @@
+import 'dart:typed_data';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
 import '../../../core/services/gallery_picker.dart';
+import '../../../core/theme/studio_tokens.dart';
 import '../data/photo_look_store.dart';
 import '../data/photo_project_repository.dart';
+import '../data/photo_recipe.dart';
 import '../data/photo_render_service.dart';
+
+enum _LibraryFilter { all, edited, raw }
 
 class PhotoLabScreen extends ConsumerStatefulWidget {
   const PhotoLabScreen({super.key});
@@ -24,8 +30,92 @@ class _PhotoLabScreenState extends ConsumerState<PhotoLabScreen> {
   double? _syncProgress;
   bool _openingEditor = false;
   Set<String>? _selected;
+  bool _grid = true;
+  _LibraryFilter _filter = _LibraryFilter.all;
+  String _query = '';
+  final _search = TextEditingController();
+
+  /// Rendered library thumbnails keyed by `projectId:updatedAt`, so a
+  /// saved edit (new updatedAt) re-renders while scrolling never
+  /// re-renders the same project. Oldest entries are evicted past the
+  /// cap; in-flight renders finish independently.
+  final _thumbnails = <String, Future<Uint8List?>>{};
+  static const _thumbnailLimit = 60;
+
   bool get _busy =>
       _importing || _deleting || _applyingPreset || _syncingAdjustments;
+
+  @override
+  void dispose() {
+    _search.dispose();
+    super.dispose();
+  }
+
+  Future<Uint8List?> _thumbnail(PhotoProject project) {
+    final key = '${project.id}:${project.updatedAt}';
+    final cached = _thumbnails[key];
+    if (cached != null) return cached;
+    final future = () async {
+      try {
+        return await ref
+            .read(photoRendererProvider)
+            .thumbnail(project, project.recipe);
+      } catch (_) {
+        // A tile that cannot render keeps an honest placeholder.
+        return null;
+      }
+    }();
+    _thumbnails[key] = future;
+    while (_thumbnails.length > _thumbnailLimit) {
+      _thumbnails.remove(_thumbnails.keys.first);
+    }
+    return future;
+  }
+
+  List<PhotoProject> _filtered(List<PhotoProject> projects) {
+    final query = _query.trim().toLowerCase();
+    return [
+      for (final project in projects)
+        if ((query.isEmpty || project.name.toLowerCase().contains(query)) &&
+            switch (_filter) {
+              _LibraryFilter.all => true,
+              _LibraryFilter.edited => project.recipe.hasEdits,
+              _LibraryFilter.raw => project.isRawPreview,
+            })
+          project,
+    ];
+  }
+
+  void _tapTile(PhotoProject project) {
+    final selected = _selected;
+    if (selected == null) {
+      _open(project);
+      return;
+    }
+    setState(() {
+      if (!selected.remove(project.id)) selected.add(project.id);
+    });
+  }
+
+  Future<void> _toggleSelectAll() async {
+    List<PhotoProject> projects;
+    try {
+      projects = _filtered(await _projects);
+    } catch (_) {
+      return;
+    }
+    if (!mounted) return;
+    final ids = projects.map((project) => project.id).toSet();
+    setState(() {
+      final selected = _selected;
+      if (selected == null) return;
+      if (ids.isNotEmpty && selected.containsAll(ids)) {
+        selected.removeAll(ids);
+      } else {
+        selected.addAll(ids);
+      }
+    });
+  }
 
   Future<void> _batchPreset() async {
     final ids = _selected?.toSet();
@@ -136,9 +226,9 @@ class _PhotoLabScreenState extends ConsumerState<PhotoLabScreen> {
         children: [
           const ListTile(
             title: Text('Sync adjustments from…'),
-            subtitle: Text(
-                'Copies color and detail settings only. Crop, rotation, '
-                'masks and retouching stay on each photo.'),
+            subtitle:
+                Text('Copies color and detail settings only. Crop, rotation, '
+                    'masks and retouching stay on each photo.'),
           ),
           for (final project in projects)
             ListTile(
@@ -279,8 +369,13 @@ class _PhotoLabScreenState extends ConsumerState<PhotoLabScreen> {
       );
       if (!mounted || confirmed != true) return;
       await ref.read(photoProjectsProvider).delete(project.id);
-      if (mounted)
-        setState(() => _projects = ref.read(photoProjectsProvider).list());
+      _thumbnails.removeWhere((key, _) => key.startsWith('${project.id}:'));
+      if (mounted) {
+        setState(() {
+          _selected?.remove(project.id);
+          _projects = ref.read(photoProjectsProvider).list();
+        });
+      }
     } catch (_) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
@@ -318,6 +413,12 @@ class _PhotoLabScreenState extends ConsumerState<PhotoLabScreen> {
                     ? null
                     : () => setState(() => _selected = {}),
               ),
+            )
+          else
+            IconButton(
+              tooltip: 'Select all shown photos',
+              icon: const Icon(Icons.select_all),
+              onPressed: _busy ? null : _toggleSelectAll,
             ),
         ],
       ),
@@ -326,6 +427,7 @@ class _PhotoLabScreenState extends ConsumerState<PhotoLabScreen> {
           children: [
             if (_importing || _applyingPreset || _syncingAdjustments)
               LinearProgressIndicator(value: _syncProgress),
+            if (selected == null) _libraryHeader(),
             Expanded(
               child: FutureBuilder<List<PhotoProject>>(
                 future: _projects,
@@ -341,58 +443,40 @@ class _PhotoLabScreenState extends ConsumerState<PhotoLabScreen> {
                   final projects = snapshot.data;
                   if (projects == null)
                     return const Center(child: CircularProgressIndicator());
-                  if (projects.isEmpty) {
+                  if (projects.isEmpty) return _emptyLibrary();
+                  final visible = _filtered(projects);
+                  if (visible.isEmpty) {
                     return Center(
-                      child: OutlinedButton.icon(
-                        onPressed: _importing ? null : _import,
-                        icon: const Icon(Icons.add_photo_alternate_outlined),
-                        label: const Text('Import your first photo'),
+                      child: Padding(
+                        padding: const EdgeInsets.all(24),
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            const Icon(Icons.filter_alt_off_outlined,
+                                size: 30, color: StudioColors.textTertiary),
+                            const SizedBox(height: StudioSpace.x3),
+                            const Text('No photos match',
+                                style: TextStyle(
+                                    fontSize: 14.5,
+                                    fontWeight: FontWeight.w600,
+                                    color: StudioColors.textPrimary)),
+                            const SizedBox(height: StudioSpace.x1),
+                            TextButton(
+                              onPressed: () {
+                                _search.clear();
+                                setState(() {
+                                  _query = '';
+                                  _filter = _LibraryFilter.all;
+                                });
+                              },
+                              child: const Text('Clear search and filters'),
+                            ),
+                          ],
+                        ),
                       ),
                     );
                   }
-                  return ListView.separated(
-                    padding: const EdgeInsets.fromLTRB(12, 4, 12, 88),
-                    itemCount: projects.length,
-                    separatorBuilder: (_, __) => const Divider(height: 1),
-                    itemBuilder: (_, index) {
-                      final project = projects[index];
-                      if (selected != null) {
-                        return CheckboxListTile(
-                          value: selected.contains(project.id),
-                          title: Text(project.name,
-                              maxLines: 1, overflow: TextOverflow.ellipsis),
-                          onChanged: _busy
-                              ? null
-                              : (checked) => setState(() {
-                                    if (checked == true) {
-                                      selected.add(project.id);
-                                    } else {
-                                      selected.remove(project.id);
-                                    }
-                                  }),
-                        );
-                      }
-                      return ListTile(
-                        leading: const Icon(Icons.photo_outlined),
-                        title: Text(project.name,
-                            maxLines: 1, overflow: TextOverflow.ellipsis),
-                        subtitle: Text(
-                            '${project.width} × ${project.height}'
-                            '${project.isRawPreview ? ' · RAW preview${project.rawFormat == null ? '' : ' (${project.rawFormat})'}' : ''}'),
-                        trailing: PopupMenuButton<String>(
-                          tooltip: 'Photo project options',
-                          enabled: !_busy,
-                          onSelected: (_) => _delete(project),
-                          itemBuilder: (_) => const [
-                            PopupMenuItem(
-                                value: 'delete',
-                                child: Text('Delete photo project')),
-                          ],
-                        ),
-                        onTap: _busy ? null : () => _open(project),
-                      );
-                    },
-                  );
+                  return _grid ? _gridView(visible) : _listView(visible);
                 },
               ),
             ),
@@ -424,4 +508,473 @@ class _PhotoLabScreenState extends ConsumerState<PhotoLabScreen> {
             ),
     );
   }
+
+  Widget _libraryHeader() => Padding(
+        padding: const EdgeInsets.fromLTRB(12, 8, 12, 2),
+        child: Column(
+          children: [
+            TextField(
+              controller: _search,
+              onChanged: (value) => setState(() => _query = value),
+              textInputAction: TextInputAction.search,
+              decoration: InputDecoration(
+                isDense: true,
+                hintText: 'Search photos',
+                hintStyle: const TextStyle(
+                    fontSize: 13, color: StudioColors.textTertiary),
+                prefixIcon: const Icon(Icons.search,
+                    size: 20, color: StudioColors.textSecondary),
+                suffixIcon: _query.isEmpty
+                    ? null
+                    : IconButton(
+                        tooltip: 'Clear search',
+                        icon: const Icon(Icons.close, size: 18),
+                        onPressed: () {
+                          _search.clear();
+                          setState(() => _query = '');
+                        },
+                      ),
+                filled: true,
+                fillColor: StudioColors.surface,
+                contentPadding: const EdgeInsets.symmetric(vertical: 10),
+                border: OutlineInputBorder(
+                  borderRadius: BorderRadius.circular(StudioRadius.control),
+                  borderSide: const BorderSide(color: StudioColors.hairline),
+                ),
+                enabledBorder: OutlineInputBorder(
+                  borderRadius: BorderRadius.circular(StudioRadius.control),
+                  borderSide: const BorderSide(color: StudioColors.hairline),
+                ),
+                focusedBorder: OutlineInputBorder(
+                  borderRadius: BorderRadius.circular(StudioRadius.control),
+                  borderSide:
+                      const BorderSide(color: StudioColors.controlBorder),
+                ),
+              ),
+            ),
+            Row(
+              children: [
+                Expanded(
+                  child: SingleChildScrollView(
+                    scrollDirection: Axis.horizontal,
+                    child: Row(
+                      children: [
+                        for (final (filter, label, icon) in [
+                          (
+                            _LibraryFilter.all,
+                            'All',
+                            Icons.photo_library_outlined
+                          ),
+                          (
+                            _LibraryFilter.edited,
+                            'Edited',
+                            Icons.auto_fix_high
+                          ),
+                          (_LibraryFilter.raw, 'RAW', Icons.camera_outlined),
+                        ]) ...[
+                          if (filter != _LibraryFilter.all)
+                            const SizedBox(width: 6),
+                          FilterChip(
+                            showCheckmark: false,
+                            avatar: Icon(icon,
+                                size: 15,
+                                color: _filter == filter
+                                    ? StudioColors.control
+                                    : StudioColors.textSecondary),
+                            label: Text(label),
+                            selected: _filter == filter,
+                            onSelected: (_) => setState(() => _filter = filter),
+                          ),
+                        ],
+                      ],
+                    ),
+                  ),
+                ),
+                IconButton(
+                  tooltip: _grid ? 'Show as list' : 'Show as grid',
+                  onPressed: () => setState(() => _grid = !_grid),
+                  icon: Icon(
+                      _grid
+                          ? Icons.view_list_outlined
+                          : Icons.grid_view_outlined,
+                      color: StudioColors.textSecondary),
+                ),
+              ],
+            ),
+          ],
+        ),
+      );
+
+  Widget _emptyLibrary() => Center(
+        child: SingleChildScrollView(
+          padding: const EdgeInsets.all(24),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Container(
+                width: 76,
+                height: 76,
+                decoration: BoxDecoration(
+                  shape: BoxShape.circle,
+                  color: StudioColors.controlSoft,
+                  border: Border.all(color: StudioColors.controlBorder),
+                ),
+                child: const Icon(Icons.photo_camera_back_outlined,
+                    size: 34, color: StudioColors.control),
+              ),
+              const SizedBox(height: StudioSpace.x4),
+              const Text('Start your first edit',
+                  style: TextStyle(
+                      fontSize: 17,
+                      fontWeight: FontWeight.w600,
+                      color: StudioColors.textPrimary)),
+              const SizedBox(height: StudioSpace.x2),
+              const Text(
+                'Import a JPEG, PNG, WebP, BMP or camera RAW photo. '
+                'Every edit stays on this device.',
+                textAlign: TextAlign.center,
+                style: TextStyle(
+                    fontSize: 12.5,
+                    height: 1.4,
+                    color: StudioColors.textSecondary),
+              ),
+              const SizedBox(height: StudioSpace.x4),
+              FilledButton.icon(
+                onPressed: _importing ? null : _import,
+                icon: const Icon(Icons.add_photo_alternate_outlined),
+                label: const Text('Import your first photo'),
+              ),
+            ],
+          ),
+        ),
+      );
+
+  Widget _gridView(List<PhotoProject> projects) =>
+      LayoutBuilder(builder: (context, constraints) {
+        final columns = constraints.maxWidth >= 840
+            ? 4
+            : constraints.maxWidth >= 560
+                ? 3
+                : 2;
+        return GridView.builder(
+          padding: const EdgeInsets.fromLTRB(12, 6, 12, 96),
+          gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+            crossAxisCount: columns,
+            mainAxisSpacing: 10,
+            crossAxisSpacing: 10,
+            childAspectRatio: 0.78,
+          ),
+          itemCount: projects.length,
+          itemBuilder: (_, index) {
+            final project = projects[index];
+            return _PhotoTile(
+              project: project,
+              thumbnail: _thumbnail(project),
+              selecting: _selected != null,
+              selected: _selected?.contains(project.id) == true,
+              onTap: () => _tapTile(project),
+              onLongPress: _selected == null && !_busy
+                  ? () => setState(() => _selected = {project.id})
+                  : null,
+              onDelete: () => _delete(project),
+            );
+          },
+        );
+      });
+
+  Widget _listView(List<PhotoProject> projects) {
+    final selected = _selected;
+    if (selected != null) {
+      return ListView.builder(
+        padding: const EdgeInsets.fromLTRB(0, 4, 0, 96),
+        itemCount: projects.length,
+        itemBuilder: (_, index) {
+          final project = projects[index];
+          return CheckboxListTile(
+            value: selected.contains(project.id),
+            secondary: _ListThumbnail(
+                thumbnail: _thumbnail(project), raw: project.isRawPreview),
+            title: Text(project.name,
+                maxLines: 1, overflow: TextOverflow.ellipsis),
+            subtitle: Text(_subtitle(project)),
+            onChanged: _busy
+                ? null
+                : (checked) => setState(() {
+                      if (checked == true) {
+                        selected.add(project.id);
+                      } else {
+                        selected.remove(project.id);
+                      }
+                    }),
+          );
+        },
+      );
+    }
+    return ListView.separated(
+      padding: const EdgeInsets.fromLTRB(12, 4, 12, 96),
+      itemCount: projects.length,
+      separatorBuilder: (_, __) => const Divider(height: 1),
+      itemBuilder: (_, index) {
+        final project = projects[index];
+        return ListTile(
+          leading: _ListThumbnail(
+              thumbnail: _thumbnail(project), raw: project.isRawPreview),
+          title:
+              Text(project.name, maxLines: 1, overflow: TextOverflow.ellipsis),
+          subtitle: Text(_subtitle(project)),
+          trailing: PopupMenuButton<String>(
+            tooltip: 'Photo project options',
+            enabled: !_busy,
+            onSelected: (_) => _delete(project),
+            itemBuilder: (_) => const [
+              PopupMenuItem(
+                  value: 'delete', child: Text('Delete photo project')),
+            ],
+          ),
+          onTap: _busy ? null : () => _open(project),
+        );
+      },
+    );
+  }
+
+  static String _subtitle(PhotoProject project) =>
+      '${project.width} × ${project.height}'
+      '${project.isRawPreview ? ' · RAW preview${project.rawFormat == null ? '' : ' (${project.rawFormat})'}' : ''}'
+      '${project.recipe.hasEdits ? ' · Edited' : ''}';
+}
+
+class _PhotoTile extends StatelessWidget {
+  const _PhotoTile({
+    required this.project,
+    required this.thumbnail,
+    required this.selecting,
+    required this.selected,
+    required this.onTap,
+    required this.onDelete,
+    this.onLongPress,
+  });
+
+  final PhotoProject project;
+  final Future<Uint8List?> thumbnail;
+  final bool selecting;
+  final bool selected;
+  final VoidCallback onTap;
+  final VoidCallback onDelete;
+  final VoidCallback? onLongPress;
+
+  @override
+  Widget build(BuildContext context) {
+    return Material(
+      color: StudioColors.surface,
+      borderRadius: BorderRadius.circular(StudioRadius.card),
+      clipBehavior: Clip.antiAlias,
+      child: InkWell(
+        onTap: onTap,
+        onLongPress: onLongPress,
+        child: Container(
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(StudioRadius.card),
+            border: Border.all(
+                color: selected ? StudioColors.control : StudioColors.hairline,
+                width: selected ? 1.5 : 1),
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Expanded(
+                child: Stack(
+                  fit: StackFit.expand,
+                  children: [
+                    FutureBuilder<Uint8List?>(
+                      future: thumbnail,
+                      builder: (_, snapshot) {
+                        final bytes = snapshot.data;
+                        if (bytes == null) {
+                          return Container(
+                            decoration: const BoxDecoration(
+                              gradient: LinearGradient(
+                                begin: Alignment.topLeft,
+                                end: Alignment.bottomRight,
+                                colors: [
+                                  StudioColors.elevated,
+                                  StudioColors.surface
+                                ],
+                              ),
+                            ),
+                            child: const Center(
+                                child: Icon(Icons.image_outlined,
+                                    size: 28,
+                                    color: StudioColors.textTertiary)),
+                          );
+                        }
+                        return Image.memory(
+                          bytes,
+                          fit: BoxFit.cover,
+                          gaplessPlayback: true,
+                          filterQuality: FilterQuality.medium,
+                          errorBuilder: (_, __, ___) => const Center(
+                              child: Icon(Icons.broken_image_outlined,
+                                  size: 26, color: StudioColors.textTertiary)),
+                        );
+                      },
+                    ),
+                    if (project.isRawPreview)
+                      const Positioned(
+                          left: 6, top: 6, child: _TileBadge('RAW')),
+                    if (project.recipe.hasEdits)
+                      const Positioned(
+                          left: 6, bottom: 6, child: _TileBadge('Edited')),
+                    if (!selecting)
+                      Positioned(
+                        right: 0,
+                        top: 0,
+                        child: PopupMenuButton<String>(
+                          tooltip: 'Photo project options',
+                          icon: const Icon(Icons.more_horiz,
+                              size: 18, color: Colors.white),
+                          padding: EdgeInsets.zero,
+                          onSelected: (_) => onDelete(),
+                          itemBuilder: (_) => const [
+                            PopupMenuItem(
+                                value: 'delete',
+                                child: Text('Delete photo project')),
+                          ],
+                        ),
+                      ),
+                    if (selecting)
+                      Positioned(
+                        right: 6,
+                        top: 6,
+                        child: _SelectionBadge(selected: selected),
+                      ),
+                  ],
+                ),
+              ),
+              Padding(
+                padding: const EdgeInsets.fromLTRB(8, 6, 8, 8),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      project.name,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                          fontSize: 12.5,
+                          fontWeight: FontWeight.w600,
+                          color: StudioColors.textPrimary),
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      '${project.width} × ${project.height}'
+                      '${project.isRawPreview ? ' · ${project.rawFormat ?? 'RAW'}' : ''}',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                          fontSize: 10.5,
+                          color: StudioColors.textSecondary,
+                          fontFeatures: StudioText.tabular),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _TileBadge extends StatelessWidget {
+  const _TileBadge(this.label);
+
+  final String label;
+
+  @override
+  Widget build(BuildContext context) => Container(
+        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+        decoration: BoxDecoration(
+          color: Colors.black.withValues(alpha: 0.6),
+          borderRadius: BorderRadius.circular(StudioRadius.capsule),
+        ),
+        child: Text(
+          label,
+          style: const TextStyle(
+              fontSize: 9.5,
+              fontWeight: FontWeight.w600,
+              color: Colors.white,
+              letterSpacing: 0.2),
+        ),
+      );
+}
+
+class _SelectionBadge extends StatelessWidget {
+  const _SelectionBadge({required this.selected});
+
+  final bool selected;
+
+  @override
+  Widget build(BuildContext context) => Container(
+        width: 22,
+        height: 22,
+        decoration: BoxDecoration(
+          shape: BoxShape.circle,
+          color: selected ? StudioColors.control : Colors.black54,
+          border: Border.all(color: Colors.white70),
+        ),
+        child: selected
+            ? const Icon(Icons.check, size: 15, color: StudioColors.canvas)
+            : null,
+      );
+}
+
+class _ListThumbnail extends StatelessWidget {
+  const _ListThumbnail({required this.thumbnail, required this.raw});
+
+  final Future<Uint8List?> thumbnail;
+  final bool raw;
+
+  @override
+  Widget build(BuildContext context) => ClipRRect(
+        borderRadius: BorderRadius.circular(7),
+        child: SizedBox(
+          width: 44,
+          height: 44,
+          child: Stack(
+            fit: StackFit.expand,
+            children: [
+              FutureBuilder<Uint8List?>(
+                future: thumbnail,
+                builder: (_, snapshot) {
+                  final bytes = snapshot.data;
+                  if (bytes == null) {
+                    return const ColoredBox(
+                      color: StudioColors.elevated,
+                      child: Icon(Icons.image_outlined,
+                          size: 18, color: StudioColors.textTertiary),
+                    );
+                  }
+                  return Image.memory(bytes,
+                      fit: BoxFit.cover, gaplessPlayback: true);
+                },
+              ),
+              if (raw)
+                Align(
+                  alignment: Alignment.bottomCenter,
+                  child: Container(
+                    width: double.infinity,
+                    color: Colors.black54,
+                    child: const Text('RAW',
+                        textAlign: TextAlign.center,
+                        style: TextStyle(
+                            fontSize: 7.5,
+                            fontWeight: FontWeight.w700,
+                            color: Colors.white)),
+                  ),
+                ),
+            ],
+          ),
+        ),
+      );
 }

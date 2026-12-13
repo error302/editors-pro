@@ -63,12 +63,8 @@ void main() {
           isFalse);
       await tester.tap(find.text('Presets').hitTestable());
       await tester.pumpAndSettle();
-      final monochrome = find.widgetWithText(ChoiceChip, 'Black & white');
-      await tester.scrollUntilVisible(
-        monochrome,
-        40,
-        scrollable: find.byType(Scrollable).first,
-      );
+      final monochrome = find.text('Black & white');
+      await tester.ensureVisible(monochrome);
       await tester.pumpAndSettle();
       await tester.tap(monochrome.hitTestable());
       await tester.pump(const Duration(milliseconds: 150));
@@ -425,6 +421,63 @@ void main() {
     expect(tester.takeException(), isNull);
     await tester.pumpWidget(const SizedBox.shrink());
   });
+
+  testWidgets('PhotoLab auto tone measures the photo and is one undo step',
+      (tester) async {
+    tester.view.physicalSize = const Size(1000, 700);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    final repository = _Projects();
+    final renderer = _Render();
+    SharedPreferences.setMockInitialValues({});
+    final prefs = await SharedPreferences.getInstance();
+    await tester.pumpWidget(ProviderScope(
+      overrides: [
+        sharedPreferencesProvider.overrideWithValue(prefs),
+        photoProjectsProvider.overrideWithValue(repository),
+        photoRendererProvider.overrideWithValue(renderer),
+        photoLookStoreProvider.overrideWithValue(PhotoLookStore(prefs)),
+      ],
+      child: const MaterialApp(home: PhotoEditorScreen(id: 'test')),
+    ));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 150));
+    await tester.pumpAndSettle();
+
+    // The fake preview is a 1x1 PNG: auto tone still measures a real
+    // histogram from the original render and proposes a change. The
+    // decode is real async work, so let it run outside fake time; the
+    // preview image itself is pre-cached so no image decode is pending
+    // across the zone switch.
+    await tester.runAsync(() => precacheImage(
+        MemoryImage(_Render.previewPng),
+        tester.element(find.byType(MaterialApp))));
+    await tester.tap(find.text('Auto tone').hitTestable());
+    await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 200)));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 150));
+    await tester.pumpAndSettle();
+    final toned = renderer.previewedRecipe!;
+    final magnitude = toned.exposure.abs() +
+        toned.contrast.abs() +
+        toned.highlights.abs() +
+        toned.shadows.abs() +
+        toned.whites.abs() +
+        toned.blacks.abs();
+    expect(magnitude, greaterThan(0));
+
+    // One undo returns to the untouched recipe.
+    await tester.tap(find.byTooltip('Undo photo edit'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 150));
+    await tester.pumpAndSettle();
+    expect(renderer.previewedRecipe!.exposure, 0);
+    expect(renderer.previewedRecipe!.contrast, 0);
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
 }
 
 class _Projects extends PhotoProjectRepository {
@@ -450,13 +503,17 @@ class _Render extends PhotoRenderService {
   PhotoRecipe? previewedRecipe;
   PhotoRecipe? exportedRecipe;
 
+  /// A 1x1 PNG Flutter's test codec decodes (shared with the
+  /// pre-cached copy in the auto-tone test).
+  static final previewPng = base64Decode(
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6'
+    'kgAAAABJRU5ErkJggg==',
+  );
+
   @override
   Future<Uint8List> preview(PhotoProject project, PhotoRecipe recipe) async {
     previewedRecipe = recipe;
-    return base64Decode(
-      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAACklEQVR4nGNgAAIAAAUAAaX4'
-      'hQAAAAAASUVORK5CYII=',
-    );
+    return previewPng;
   }
 
   @override

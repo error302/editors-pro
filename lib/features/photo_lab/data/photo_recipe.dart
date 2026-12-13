@@ -930,6 +930,48 @@ class PhotoRecipe {
   bool get _monoWeightsAreNeutral =>
       monoWeights.every((value) => value == 0);
 
+  /// True when this recipe changes the photo at all. Drives the
+  /// "Edited" badge in the PhotoLab library so a saved project never
+  /// claims an edit it does not have (and vice versa).
+  bool get hasEdits =>
+      crop.left != 0 ||
+      crop.top != 0 ||
+      crop.width != 1 ||
+      crop.height != 1 ||
+      quarterTurns != 0 ||
+      flipHorizontal ||
+      flipVertical ||
+      exposure != 0 ||
+      contrast != 0 ||
+      saturation != 0 ||
+      warmth != 0 ||
+      highlights != 0 ||
+      shadows != 0 ||
+      whites != 0 ||
+      blacks != 0 ||
+      vibrance != 0 ||
+      clarity != 0 ||
+      texture != 0 ||
+      vignette != 0 ||
+      grain != 0 ||
+      masks.isNotEmpty ||
+      cloneSpots.isNotEmpty ||
+      !curves.isIdentity ||
+      !hsl.isNeutral ||
+      fineRotate != 0 ||
+      perspectiveVertical != 0 ||
+      perspectiveHorizontal != 0 ||
+      temp != 0 ||
+      tint != 0 ||
+      sharpenAmount != 0 ||
+      sharpenRadius != 0 ||
+      sharpenThreshold != 0 ||
+      luminanceNr != 0 ||
+      colorNr != 0 ||
+      monoEnabled ||
+      !_monoWeightsAreNeutral ||
+      !_gradingIsNeutral;
+
   /// Returns a copy carrying [source]'s adjustments (exposure/WB,
   /// tone, detail, B&W, grading, curves, HSL) on this recipe's
   /// image-specific geometry: crop, quarter turns, flips, fine
