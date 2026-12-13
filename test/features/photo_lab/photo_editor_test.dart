@@ -478,6 +478,56 @@ void main() {
     expect(tester.takeException(), isNull);
     await tester.pumpWidget(const SizedBox.shrink());
   });
+
+  testWidgets('PhotoLab lens correction sliders reach the previewed recipe',
+      (tester) async {
+    tester.view.physicalSize = const Size(1000, 700);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    final repository = _Projects();
+    final renderer = _Render();
+    SharedPreferences.setMockInitialValues({});
+    final prefs = await SharedPreferences.getInstance();
+    await tester.pumpWidget(ProviderScope(
+      overrides: [
+        sharedPreferencesProvider.overrideWithValue(prefs),
+        photoProjectsProvider.overrideWithValue(repository),
+        photoRendererProvider.overrideWithValue(renderer),
+        photoLookStoreProvider.overrideWithValue(PhotoLookStore(prefs)),
+      ],
+      child: const MaterialApp(home: PhotoEditorScreen(id: 'test')),
+    ));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 150));
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.text('Crop').hitTestable());
+    await tester.pumpAndSettle();
+    final distortion = find.descendant(
+      of: find.byWidgetPredicate((widget) =>
+          widget is Semantics &&
+          widget.properties.label == 'Lens distortion'),
+      matching: find.byType(Slider),
+    );
+    await tester.scrollUntilVisible(distortion, 60,
+        scrollable: find.byType(Scrollable).first);
+    await tester.pumpAndSettle();
+    final slider = tester.widget<Slider>(distortion);
+    slider.onChangeStart!(0);
+    slider.onChanged!(50);
+    slider.onChangeEnd!(50);
+    await tester.pump(const Duration(milliseconds: 150));
+    await tester.pumpAndSettle();
+    final previewed = renderer.previewedRecipe!;
+    expect(previewed.lensDistortion, 0.5);
+    // Persists through the recipe JSON and counts as a real edit.
+    final reopened = PhotoRecipe.fromJson(previewed.toJson());
+    expect(reopened.lensDistortion, 0.5);
+    expect(reopened.hasEdits, isTrue);
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
 }
 
 class _Projects extends PhotoProjectRepository {

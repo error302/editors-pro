@@ -1005,6 +1005,8 @@ class PhotoRecipe {
     this.gradingShadows = const [0, 0, 0],
     this.gradingMidtones = const [0, 0, 0],
     this.gradingHighlights = const [0, 0, 0],
+    this.lensDistortion = 0,
+    this.lensCa = 0,
   });
 
   static const maxMasks = 8;
@@ -1066,10 +1068,22 @@ class PhotoRecipe {
   final List<double> gradingMidtones;
   final List<double> gradingHighlights;
 
+  /// Lens correction applied before geometry (see the native
+  /// `photo_lab.rs` render): radial distortion -1..1 (negative pulls edge
+  /// samples inward for barrel, positive pushes out for pincushion) and
+  /// lateral chromatic aberration 0..1.
+  final double lensDistortion;
+  final double lensCa;
+
   static const monoWeightNames = ['R', 'G', 'B', 'Y', 'C', 'M'];
   static const gradingZoneNames = ['Shadows', 'Midtones', 'Highlights'];
 
   bool get isValid =>
+      lensDistortion.isFinite &&
+      lensDistortion.abs() <= 1 &&
+      lensCa.isFinite &&
+      lensCa >= 0 &&
+      lensCa <= 1 &&
       crop.isValid &&
       quarterTurns >= 0 &&
       quarterTurns < 4 &&
@@ -1164,7 +1178,9 @@ class PhotoRecipe {
       colorNr != 0 ||
       monoEnabled ||
       !_monoWeightsAreNeutral ||
-      !_gradingIsNeutral;
+      !_gradingIsNeutral ||
+      lensDistortion != 0 ||
+      lensCa != 0;
 
   /// Returns a copy carrying [source]'s adjustments (exposure/WB,
   /// tone, detail, B&W, grading, curves, HSL) on this recipe's
@@ -1238,6 +1254,8 @@ class PhotoRecipe {
     List<double>? gradingShadows,
     List<double>? gradingMidtones,
     List<double>? gradingHighlights,
+    double? lensDistortion,
+    double? lensCa,
   }) =>
       PhotoRecipe(
         crop: crop ?? this.crop,
@@ -1288,6 +1306,8 @@ class PhotoRecipe {
         gradingHighlights: gradingHighlights == null
             ? this.gradingHighlights
             : List.unmodifiable(gradingHighlights),
+        lensDistortion: lensDistortion ?? this.lensDistortion,
+        lensCa: lensCa ?? this.lensCa,
       );
 
   Map<String, Object> toJson() => {
@@ -1337,6 +1357,8 @@ class PhotoRecipe {
             if (gradingHighlights.any((value) => value != 0))
               'highlights': gradingHighlights,
           },
+        if (lensDistortion != 0) 'lens_distortion': lensDistortion,
+        if (lensCa != 0) 'lens_ca': lensCa,
       };
 
   factory PhotoRecipe.fromJson(Map<String, dynamic> json) {
@@ -1438,6 +1460,8 @@ class PhotoRecipe {
       gradingShadows: gradingShadows,
       gradingMidtones: gradingMidtones,
       gradingHighlights: gradingHighlights,
+      lensDistortion: toneValue('lens_distortion'),
+      lensCa: toneValue('lens_ca'),
     );
     if (!recipe.isValid)
       throw const FormatException('Invalid photo edit recipe');

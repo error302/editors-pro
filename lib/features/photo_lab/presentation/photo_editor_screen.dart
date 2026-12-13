@@ -1999,6 +1999,20 @@ class _PhotoWorkspaceState extends ConsumerState<_PhotoWorkspace> {
           (value) =>
               _recipe.copyWith(perspectiveHorizontal: value / 100)),
       const Divider(height: 32),
+      const Text('Lens correction'),
+      _slider(
+          'Lens distortion',
+          _recipe.lensDistortion * 100,
+          -100,
+          100,
+          (value) => _recipe.copyWith(lensDistortion: value / 100)),
+      _slider(
+          'Chromatic aberration',
+          _recipe.lensCa * 100,
+          0,
+          100,
+          (value) => _recipe.copyWith(lensCa: value / 100)),
+      const Divider(height: 32),
       const Text('Freeform size'),
       _slider(
           'Crop width',

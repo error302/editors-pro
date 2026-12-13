@@ -838,6 +838,16 @@ pub struct PhotoRecipe {
     /// Shadows/midtones/highlights colour-grading tints.
     #[serde(default)]
     pub grading: PhotoGrading,
+    /// Lens correction on the full source before geometry: Brown-Conrady
+    /// radial coefficient (-1..=1, fed as k1 * 0.3; negative pulls edge
+    /// samples inward to correct barrel, positive pushes outward for
+    /// pincushion) and lateral chromatic aberration amount (0..=1, splits
+    /// the red/blue samples radially by up to 4 px per 1000 px). Neutral 0
+    /// skips the stage so legacy recipes keep their exact pixels.
+    #[serde(default)]
+    pub lens_distortion: f32,
+    #[serde(default)]
+    pub lens_ca: f32,
 }
 
 impl PhotoRecipe {
@@ -898,6 +908,8 @@ impl PhotoRecipe {
                 .iter()
                 .any(|value| !(-1.0..=1.0).contains(value))
             || !self.grading.is_valid()
+            || !(-1.0..=1.0).contains(&self.lens_distortion)
+            || !(0.0..=1.0).contains(&self.lens_ca)
         {
             return Err("Invalid photo edit recipe".into());
         }
@@ -1050,6 +1062,39 @@ pub fn render(
         let mut pixels = image.into_rgba16();
         apply_clone_spots(&mut pixels, &recipe.clone_spots);
         image = image::DynamicImage::ImageRgba16(pixels);
+    }
+    // Lens correction (radial distortion + lateral CA) runs on the full
+    // source before any geometry, exactly where a lens profile would be
+    // applied in a RAW editor: the crop and straighten then operate on
+    // the corrected frame. Skipped when neutral so legacy recipes keep
+    // their exact pixels.
+    if recipe.lens_distortion != 0.0 || recipe.lens_ca != 0.0 {
+        use crate::effects::lens_correction::{
+            apply_lens_correction, ChromaticAberrationParams, LensCorrectionConfig,
+            LensDistortionParams, VignetteParams,
+        };
+        let (lens_width, lens_height) = (image.width(), image.height());
+        let mut pixels = image.into_rgba8().into_raw();
+        let config = LensCorrectionConfig {
+            enabled: true,
+            distortion: LensDistortionParams {
+                k1: f64::from(recipe.lens_distortion) * 0.3,
+                ..Default::default()
+            },
+            ca: ChromaticAberrationParams {
+                red_offset_x: recipe.lens_ca * 4.0,
+                blue_offset_x: -recipe.lens_ca * 4.0,
+                ..Default::default()
+            },
+            vignette: VignetteParams::default(),
+            selected_profile: None,
+            crop_to_original: false,
+        };
+        apply_lens_correction(&mut pixels, lens_width, lens_height, &config);
+        image = image::DynamicImage::ImageRgba8(
+            image::ImageBuffer::from_raw(lens_width, lens_height, pixels)
+                .ok_or("Invalid lens-corrected photo size")?,
+        );
     }
     // Geometric stage (fine straighten + keystone perspective) runs
     // before the crop rectangle, on the full clone-retouched source,

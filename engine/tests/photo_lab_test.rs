@@ -45,6 +45,8 @@ fn recipe() -> PhotoRecipe {
         mono_enabled: false,
         mono_weights: [0.0; 6],
         grading: Default::default(),
+        lens_distortion: 0.0,
+        lens_ca: 0.0,
     }
 }
 
@@ -840,6 +842,78 @@ fn mask_contrast_and_warmth_apply_inside_the_mask_only() {
     let inside = warmed.get_pixel(25, 50).0;
     assert!(inside[0] > inside[2] + 5, "{inside:?}");
     assert_eq!(warmed.get_pixel(85, 50), neutral.get_pixel(85, 50));
+}
+
+#[test]
+fn lens_correction_is_neutral_by_default_and_moves_only_edges() {
+    let dir = tempfile::tempdir().unwrap();
+    let image = RgbaImage::from_fn(480, 360, |x, y| {
+        Rgba([x as u8, y as u8, ((x + y) % 255) as u8, 255])
+    });
+    let neutral =
+        render_adjusted(dir.path(), "lens_src.png", &image, "lens_neutral.png", |r| r);
+    // A neutral recipe renders the source unchanged (PNG is lossless).
+    assert_eq!(neutral, image);
+
+    let corrected = render_adjusted(
+        dir.path(),
+        "lens_src.png",
+        &image,
+        "lens_corrected.png",
+        |r| PhotoRecipe {
+            lens_distortion: -0.3,
+            ..r
+        },
+    );
+    // The radial model pins the centre and moves the corner samples.
+    assert_eq!(neutral.get_pixel(240, 180), corrected.get_pixel(240, 180));
+    assert_ne!(neutral.get_pixel(10, 10), corrected.get_pixel(10, 10));
+
+    // At full strength the red/blue samples shift by about a pixel near
+    // the edge, while green keeps the centre sample.
+    let ca = render_adjusted(
+        dir.path(),
+        "lens_src.png",
+        &image,
+        "lens_ca.png",
+        |r| PhotoRecipe {
+            lens_ca: 1.0,
+            ..r
+        },
+    );
+    let (edge, ca_edge) = (neutral.get_pixel(470, 40), ca.get_pixel(470, 40));
+    assert_eq!(neutral.get_pixel(240, 180), ca.get_pixel(240, 180));
+    assert_eq!(edge[1], ca_edge[1]);
+    assert_ne!(edge[0], ca_edge[0]);
+}
+
+#[test]
+fn rejects_out_of_range_lens_correction() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("source.png");
+    RgbaImage::from_pixel(8, 8, Rgba([10, 20, 30, 255]))
+        .save(&source)
+        .unwrap();
+    for recipe in [
+        PhotoRecipe {
+            lens_distortion: 1.5,
+            ..recipe()
+        },
+        PhotoRecipe {
+            lens_ca: -0.1,
+            ..recipe()
+        },
+    ] {
+        let error = photo_lab::render(
+            source.to_str().unwrap(),
+            dir.path().join("out.png").to_str().unwrap(),
+            recipe,
+            PhotoFormat::Png,
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(error, "Invalid photo edit recipe");
+    }
 }
 
 #[test]
