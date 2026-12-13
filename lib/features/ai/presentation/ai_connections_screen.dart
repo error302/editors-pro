@@ -20,7 +20,11 @@ class AiConnectionsScreen extends ConsumerWidget {
     final connected = state.connections.keys.toSet();
     return Scaffold(
       appBar: AppBar(title: const Text('AI Connections')),
-      body: ListView(
+      body: state.isLoading
+          ? const Center(child: CircularProgressIndicator())
+          : state.loadError != null
+              ? _loadErrorState(ref, state.loadError!)
+              : ListView(
         padding: const EdgeInsets.fromLTRB(16, 8, 16, 32),
         children: [
           const _SectionLabel('Processing preference'),
@@ -97,6 +101,34 @@ class AiConnectionsScreen extends ConsumerWidget {
           'Connect a provider to browse compatible models. '
           'Local tools are available in the editor.',
           style: TextStyle(fontSize: 12.5),
+        ),
+      );
+
+  Widget _loadErrorState(WidgetRef ref, String message) => Center(
+        child: Padding(
+          padding: const EdgeInsets.all(24),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const Icon(
+                Icons.cloud_off_outlined,
+                size: 32,
+                color: StudioColors.textSecondary,
+              ),
+              const SizedBox(height: 12),
+              Text(
+                message,
+                textAlign: TextAlign.center,
+                style: const TextStyle(fontSize: 13),
+              ),
+              const SizedBox(height: 12),
+              FilledButton(
+                onPressed: () =>
+                    ref.read(aiConnectionsProvider.notifier).reload(),
+                child: const Text('Retry'),
+              ),
+            ],
+          ),
         ),
       );
 
@@ -407,7 +439,29 @@ class _ProviderSheetState extends ConsumerState<_ProviderSheet> {
   }
 
   Future<void> _disconnect() async {
-    await ref.read(aiConnectionsProvider.notifier).remove(widget.provider);
+    final provider = widget.provider;
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: Text('Disconnect ${provider.label}?'),
+        content: const Text(
+          'This deletes the saved API key from this device. '
+          'You can reconnect later by adding the provider again.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext, false),
+            child: const Text('Cancel'),
+          ),
+          ElevatedButton(
+            onPressed: () => Navigator.pop(dialogContext, true),
+            child: const Text('Disconnect and delete key'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+    await ref.read(aiConnectionsProvider.notifier).remove(provider);
     if (mounted) Navigator.pop(context);
   }
 

@@ -103,6 +103,30 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
     }
   }
 
+  Future<void> _signOut(CloudSyncNotifier notifier) async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('Sign Out?'),
+        content: Text(
+          'This will disconnect your ${notifier.currentState.providerName} account. '
+          'Your local projects will not be affected.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext, false),
+            child: const Text('Cancel'),
+          ),
+          ElevatedButton(
+            onPressed: () => Navigator.pop(dialogContext, true),
+            child: const Text('Sign Out'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed == true) await notifier.signOut();
+  }
+
   @override
   Widget build(BuildContext context) {
     final settings = ref.watch(settingsProvider);
@@ -359,9 +383,13 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                                   : null,
                               trailing: syncState.isAuthenticated
                                   ? TextButton(
-                                      onPressed: () => ref
-                                          .read(cloudSyncProvider.notifier)
-                                          .signOut(),
+                                      onPressed: () => unawaited(
+                                        _signOut(
+                                          ref.read(
+                                            cloudSyncProvider.notifier,
+                                          ),
+                                        ),
+                                      ),
                                       child: const Text('Sign Out'),
                                     )
                                   : ElevatedButton(

@@ -264,6 +264,44 @@ void main() {
     expect(find.text('Open Source Notices'), findsOneWidget);
     expect(tester.takeException(), isNull);
   });
+
+  testWidgets('sign out asks for confirmation before disconnecting',
+      (tester) async {
+    late _FakeCloudNotifier cloud;
+    await pumpSettings(
+      tester,
+      values: {'settings_experimental_cloud_sync': true},
+      extraOverrides: [
+        cloudSyncProvider.overrideWith((ref) => cloud = _FakeCloudNotifier()),
+      ],
+    );
+
+    await tester.scrollUntilVisible(find.text('Sign Out'), 300);
+    await tester.tap(find.text('Sign Out'));
+    await tester.pumpAndSettle();
+    expect(find.text('Sign Out?'), findsOneWidget);
+    expect(
+      find.textContaining('disconnect your Google Drive account'),
+      findsOneWidget,
+    );
+
+    await tester.tap(find.text('Cancel'));
+    await tester.pumpAndSettle();
+    expect(cloud.signOutCalls, 0);
+    expect(find.text('Sign Out'), findsOneWidget);
+
+    await tester.tap(find.text('Sign Out'));
+    await tester.pumpAndSettle();
+    await tester.tap(
+      find.descendant(
+        of: find.byType(AlertDialog),
+        matching: find.text('Sign Out'),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(cloud.signOutCalls, 1);
+    expect(tester.takeException(), isNull);
+  });
 }
 
 class _RejectingStore extends InMemorySharedPreferencesStore {
@@ -300,5 +338,23 @@ class _FakeProjectNotifier extends ProjectNotifier {
     final failure = error;
     if (failure != null) throw failure;
     return 3;
+  }
+}
+
+class _FakeCloudNotifier extends CloudSyncNotifier {
+  _FakeCloudNotifier() {
+    state = state.copyWith(
+      isAuthenticated: true,
+      accountName: 'studio@example.com',
+      providerName: 'Google Drive',
+    );
+  }
+
+  int signOutCalls = 0;
+
+  @override
+  Future<void> signOut() async {
+    signOutCalls++;
+    state = state.copyWith(isAuthenticated: false, clearAccount: true);
   }
 }

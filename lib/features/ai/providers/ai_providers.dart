@@ -62,10 +62,18 @@ class AiConnectionsState {
   const AiConnectionsState({
     this.connections = const {},
     this.defaultProvider,
+    this.isLoading = false,
+    this.loadError,
   });
 
   final Map<AiProviderId, AiConnection> connections;
   final AiProviderId? defaultProvider;
+
+  /// True while credentials are being read from secure storage.
+  final bool isLoading;
+
+  /// User-facing message when loading failed; Retry re-runs the load.
+  final String? loadError;
 
   List<AiConnection> get list => connections.values.toList();
 
@@ -76,16 +84,22 @@ class AiConnectionsState {
     Map<AiProviderId, AiConnection>? connections,
     AiProviderId? defaultProvider,
     bool clearDefault = false,
+    bool? isLoading,
+    String? loadError,
+    bool clearLoadError = false,
   }) =>
       AiConnectionsState(
         connections: connections ?? this.connections,
         defaultProvider:
             clearDefault ? null : (defaultProvider ?? this.defaultProvider),
+        isLoading: isLoading ?? this.isLoading,
+        loadError: clearLoadError ? null : (loadError ?? this.loadError),
       );
 }
 
 class AiConnectionsNotifier extends StateNotifier<AiConnectionsState> {
-  AiConnectionsNotifier(this._store) : super(const AiConnectionsState()) {
+  AiConnectionsNotifier(this._store)
+      : super(const AiConnectionsState(isLoading: true)) {
     _load();
   }
 
@@ -94,16 +108,30 @@ class AiConnectionsNotifier extends StateNotifier<AiConnectionsState> {
 
   bool get isLoaded => _loaded;
 
+  /// Re-runs the credential load, e.g. from the screen's Retry action.
+  Future<void> reload() => _load();
+
   Future<void> _load() async {
-    final connections = await _store.loadAll();
-    final defaultProvider = await _store.readDefaultProvider();
-    _loaded = true;
-    if (!mounted) return;
-    state = AiConnectionsState(
-      connections: connections,
-      defaultProvider: defaultProvider ??
-          (connections.isEmpty ? null : connections.keys.first),
-    );
+    if (mounted) {
+      state = state.copyWith(isLoading: true, clearLoadError: true);
+    }
+    try {
+      final connections = await _store.loadAll();
+      final defaultProvider = await _store.readDefaultProvider();
+      _loaded = true;
+      if (!mounted) return;
+      state = AiConnectionsState(
+        connections: connections,
+        defaultProvider: defaultProvider ??
+            (connections.isEmpty ? null : connections.keys.first),
+      );
+    } catch (error) {
+      if (!mounted) return;
+      state = state.copyWith(
+        isLoading: false,
+        loadError: 'Could not load AI connections: $error',
+      );
+    }
   }
 
   Future<void> save(AiConnection connection, {required String apiKey}) async {

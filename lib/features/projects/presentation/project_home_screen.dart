@@ -47,6 +47,7 @@ class _ProjectHomeScreenState extends ConsumerState<ProjectHomeScreen> {
   String _query = '';
   bool _projectDialogOpen = false;
   bool _startingVideo = false;
+  bool _importing = false;
 
   /// Studio, Projects, Templates and AI are destinations in this shell.
   int _section = 0;
@@ -191,11 +192,26 @@ class _ProjectHomeScreenState extends ConsumerState<ProjectHomeScreen> {
                               child: const Text('Blank project'),
                             ),
                             TextButton.icon(
-                              onPressed: () =>
-                                  unawaited(_importProjectArchive()),
-                              icon:
-                                  const Icon(Icons.archive_outlined, size: 18),
-                              label: const Text('Import project archive'),
+                              onPressed: _importing
+                                  ? null
+                                  : () => unawaited(_importProjectArchive()),
+                              icon: _importing
+                                  ? const SizedBox(
+                                      width: 16,
+                                      height: 16,
+                                      child: CircularProgressIndicator(
+                                        strokeWidth: 2,
+                                      ),
+                                    )
+                                  : const Icon(
+                                      Icons.archive_outlined,
+                                      size: 18,
+                                    ),
+                              label: Text(
+                                _importing
+                                    ? 'Importing…'
+                                    : 'Import project archive',
+                              ),
                             ),
                           ],
                         ),
@@ -1294,26 +1310,37 @@ class _ProjectHomeScreenState extends ConsumerState<ProjectHomeScreen> {
 
   /// Pick a portable project archive zip and register it in the library.
   Future<void> _importProjectArchive() async {
-    final selection = await FilePicker.platform.pickFiles(
-      type: FileType.custom,
-      allowedExtensions: const ['zip'],
-    );
-    final path = selection == null || selection.files.isEmpty
-        ? null
-        : selection.files.first.path;
-    if (path == null || path.isEmpty) return;
-    if (!mounted) return;
-    final imported =
-        await ref.read(projectProvider.notifier).importProjectArchive(path);
-    if (!mounted) return;
-    final message = imported == null
-        ? (ref.read(projectProvider).error ??
-            'Could not import the project archive.')
-        : '"${imported.project.name}" imported.'
-            '${imported.missingAssets > 0 ? ' ${imported.missingAssets} media file(s) were missing — relink them when you open the project.' : ''}';
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(content: Text(message)),
-    );
+    if (_importing) return;
+    setState(() => _importing = true);
+    try {
+      final selection = await FilePicker.platform.pickFiles(
+        type: FileType.custom,
+        allowedExtensions: const ['zip'],
+      );
+      final path = selection == null || selection.files.isEmpty
+          ? null
+          : selection.files.first.path;
+      if (path == null || path.isEmpty) return;
+      if (!mounted) return;
+      final imported =
+          await ref.read(projectProvider.notifier).importProjectArchive(path);
+      if (!mounted) return;
+      final message = imported == null
+          ? (ref.read(projectProvider).error ??
+              'Could not import the project archive.')
+          : '"${imported.project.name}" imported.'
+              '${imported.missingAssets > 0 ? ' ${imported.missingAssets} media file(s) were missing — relink them when you open the project.' : ''}';
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(message)),
+      );
+    } catch (error) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Could not import the project archive: $error')),
+      );
+    } finally {
+      if (mounted) setState(() => _importing = false);
+    }
   }
 }
 
