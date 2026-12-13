@@ -6,7 +6,7 @@ import 'package:path_provider/path_provider.dart';
 import 'package:uuid/uuid.dart';
 
 import '../../editor/services/media_library_service.dart';
-import 'photo_edit_plan.dart';
+import 'photo_look_store.dart';
 import 'photo_recipe.dart';
 
 /// Dimensions from the engine probe, plus RAW honesty flags: for camera
@@ -208,16 +208,19 @@ class PhotoProjectRepository {
   }
 
   /// Saves independent, atomic edits and returns the project IDs to retry.
+  /// [look] is applied as a whole grade via [PhotoLook.applyTo]: its color
+  /// adjustments, curves, HSL, tone and finish replace those parts of each
+  /// selected recipe while crop, geometry, masks and retouching stay.
   Future<Set<String>> applyColorPreset(
-      Iterable<String> projectIds, PhotoEditPlan plan) async {
+      Iterable<String> projectIds, PhotoLook look) async {
     final failed = <String>{};
     for (final id in projectIds.toSet()) {
       try {
         await _serialize(id, () async {
           final recipe = (await open(id)).recipe;
-          if (plan.values.entries
-              .any((entry) => entry.key.read(recipe) != entry.value)) {
-            await _save(id, plan.apply(recipe));
+          final target = look.applyTo(recipe);
+          if (jsonEncode(target.toJson()) != jsonEncode(recipe.toJson())) {
+            await _save(id, target);
           }
         });
       } on FileSystemException {

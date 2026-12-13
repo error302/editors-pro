@@ -8,7 +8,6 @@ import '../../../core/services/gallery_picker.dart';
 import '../../../core/theme/studio_tokens.dart';
 import '../data/photo_look_store.dart';
 import '../data/photo_project_repository.dart';
-import '../data/photo_recipe.dart';
 import '../data/photo_render_service.dart';
 
 enum _LibraryFilter { all, edited, raw }
@@ -138,8 +137,8 @@ class _PhotoLabScreenState extends ConsumerState<PhotoLabScreen> {
           children: [
             const ListTile(
               title: Text('Choose a color preset'),
-              subtitle: Text(
-                  'The preset replaces its color settings on each selected photo.'),
+              subtitle: Text('The preset replaces its color grade on each '
+                  'selected photo. Crop, masks and retouching stay.'),
             ),
             for (final look in PhotoLook.builtIn)
               ListTile(
@@ -161,7 +160,7 @@ class _PhotoLabScreenState extends ConsumerState<PhotoLabScreen> {
         context: context,
         builder: (dialog) => AlertDialog(
           title: Text('Apply ${look.name}?'),
-          content: Text('Save this color preset to ${ids.length} selected '
+          content: Text('Apply this preset to ${ids.length} selected '
               '${ids.length == 1 ? 'photo project' : 'photo projects'}?'),
           actions: [
             TextButton(
@@ -174,7 +173,7 @@ class _PhotoLabScreenState extends ConsumerState<PhotoLabScreen> {
         ),
       );
       if (confirmed != true || !mounted) return;
-      final failed = await repository.applyColorPreset(ids, look.adjustments);
+      final failed = await repository.applyColorPreset(ids, look);
       if (!mounted) return;
       final refreshed = await repository.list();
       if (!mounted) return;

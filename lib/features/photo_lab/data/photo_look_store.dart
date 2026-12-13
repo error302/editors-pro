@@ -10,7 +10,7 @@ import 'photo_recipe.dart';
 
 class PhotoLook {
   const PhotoLook(this.id, this.name, this.adjustments,
-      {this.curves, this.hsl, this.tone});
+      {this.curves, this.hsl, this.tone, this.finish});
 
   final String id;
   final String name;
@@ -28,11 +28,16 @@ class PhotoLook {
   /// with every tone control neutral.
   final PhotoToneControls? tone;
 
-  PhotoRecipe applyTo(PhotoRecipe base) => (tone ?? const PhotoToneControls())
-      .applyTo(adjustments.apply(base).copyWith(
-            curves: curves ?? const PhotoCurves(),
-            hsl: hsl ?? const PhotoHsl(),
-          ));
+  /// White balance, detail, B&W mixer and grading captured with the
+  /// look, same contract again: legacy looks carry no finish.
+  final PhotoFinish? finish;
+
+  PhotoRecipe applyTo(PhotoRecipe base) => (finish ?? const PhotoFinish())
+      .applyTo((tone ?? const PhotoToneControls()).applyTo(
+          adjustments.apply(base).copyWith(
+                curves: curves ?? const PhotoCurves(),
+                hsl: hsl ?? const PhotoHsl(),
+              )));
 
   static final builtIn = List<PhotoLook>.unmodifiable([
     for (final (name, exposure, contrast, saturation, warmth) in const [
@@ -64,6 +69,7 @@ class PhotoLook {
         if (curves != null && !curves!.isIdentity) 'curves': curves!.toJson(),
         if (hsl != null && !hsl!.isNeutral) 'hsl': hsl!.toJson(),
         if (tone != null && !tone!.isNeutral) 'tone': tone!.toJson(),
+        if (finish != null && !finish!.isNeutral) 'finish': finish!.toJson(),
       };
 }
 
@@ -113,6 +119,7 @@ class PhotoLookStore {
           curves: recipe.curves,
           hsl: recipe.hsl,
           tone: PhotoToneControls.capture(recipe),
+          finish: PhotoFinish.capture(recipe),
         ),
       );
 
@@ -138,6 +145,7 @@ class PhotoLookStore {
       'curves',
       'hsl',
       'tone',
+      'finish',
     };
     if (data.length < 4 ||
         data.length > allowedKeys.length ||
@@ -162,6 +170,9 @@ class PhotoLookStore {
       hsl: data.containsKey('hsl') ? PhotoHsl.fromJson(data['hsl']) : null,
       tone: data.containsKey('tone')
           ? PhotoToneControls.fromJson(data['tone'])
+          : null,
+      finish: data.containsKey('finish')
+          ? PhotoFinish.fromJson(data['finish'])
           : null,
     );
   }

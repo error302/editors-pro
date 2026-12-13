@@ -85,6 +85,11 @@ class _PhotoWorkspaceState extends ConsumerState<_PhotoWorkspace> {
   int _curvePointIndex = 1;
   int _hslBand = 0;
 
+  /// The look applied most recently in this session, ringed in the
+  /// Presets panel. Any other edit (including undo) clears it, so the
+  /// ring never claims a preset the recipe does not represent.
+  String? _appliedLookId;
+
   /// Preset preview thumbnails keyed by `projectId:lookId`: rendered once
   /// from the saved photo, so dragging sliders never re-renders them.
   final _lookPreviews = <String, Future<Uint8List?>>{};
@@ -267,8 +272,16 @@ class _PhotoWorkspaceState extends ConsumerState<_PhotoWorkspace> {
       _status = null;
       _proposal = null;
       _proposalPreview = null;
+      _appliedLookId = null;
     });
     _requestPreview();
+  }
+
+  /// Applies [look] as one undoable edit and rings it in the Presets
+  /// panel until the next edit.
+  void _applyLook(PhotoLook look) {
+    _edit(look.applyTo(_recipe));
+    if (_recipe.isValid && !_busy) setState(() => _appliedLookId = look.id);
   }
 
   void _history({required bool undo}) {
@@ -1694,11 +1707,8 @@ class _PhotoWorkspaceState extends ConsumerState<_PhotoWorkspace> {
                   _LookCard(
                     name: look.name,
                     preview: _lookPreview(look),
-                    selected: look.adjustments.values.entries.every((entry) =>
-                            entry.key.read(_recipe) == entry.value) &&
-                        _recipe.curves.isIdentity &&
-                        _recipe.hsl.isNeutral,
-                    onTap: _busy ? null : () => _edit(look.applyTo(_recipe)),
+                    selected: _appliedLookId == look.id,
+                    onTap: _busy ? null : () => _applyLook(look),
                   ),
                 ],
               ],
@@ -1754,7 +1764,7 @@ class _PhotoWorkspaceState extends ConsumerState<_PhotoWorkspace> {
                     color: Colors.transparent,
                     child: ListTile(
                       title: Text(look.name),
-                      onTap: _busy ? null : () => _edit(look.applyTo(_recipe)),
+                      onTap: _busy ? null : () => _applyLook(look),
                       trailing: PopupMenuButton<String>(
                         tooltip: 'Options for ${look.name}',
                         enabled: !_busy,

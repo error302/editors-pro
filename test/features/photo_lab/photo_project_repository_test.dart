@@ -1,6 +1,7 @@
 import 'dart:io';
 
 import 'package:editors_pro/features/photo_lab/data/photo_edit_plan.dart';
+import 'package:editors_pro/features/photo_lab/data/photo_look_store.dart';
 import 'package:editors_pro/features/photo_lab/data/photo_project_repository.dart';
 import 'package:editors_pro/features/photo_lab/data/photo_recipe.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -166,13 +167,14 @@ void main() {
       ],
     );
     final save = repository.save(first.id, edited);
-    final look = PhotoEditPlan({PhotoAdjustment.warmth: .4});
+    final look = PhotoLook(
+        'test-look', 'Test look', PhotoEditPlan({PhotoAdjustment.warmth: .4}));
     final failures = await repository
         .applyColorPreset([first.id, missing, second.id, first.id], look);
     await save;
     expect(failures, {missing});
     final reopened = await repository.open(first.id);
-    expect(reopened.recipe.toJson(), look.apply(edited).toJson());
+    expect(reopened.recipe.toJson(), look.applyTo(edited).toJson());
     expect((await repository.open(second.id)).recipe.warmth, .4);
     expect((await repository.open(unselected.id)).recipe.warmth, 0);
     expect(await File(reopened.sourcePath).readAsBytes(), [8, 6, 7]);

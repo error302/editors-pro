@@ -121,6 +121,68 @@ void main() {
     expect(PhotoToneControls.capture(reset).isNeutral, isTrue);
   });
 
+  test('looks carry white balance, detail, B&W and grading', () async {
+    SharedPreferences.setMockInitialValues({});
+    final store = PhotoLookStore(await SharedPreferences.getInstance());
+    const finished = PhotoRecipe(
+      exposure: 0.1,
+      temp: 0.35,
+      tint: -0.2,
+      sharpenAmount: 0.8,
+      sharpenRadius: 0.4,
+      sharpenThreshold: 0.25,
+      luminanceNr: 0.3,
+      colorNr: 0.15,
+      monoEnabled: true,
+      monoWeights: [0.2, -0.1, 0.3, 0, 0, 0],
+      gradingShadows: [-0.2, 0.1, 0],
+      gradingMidtones: [0, 0.15, -0.1],
+      gradingHighlights: [0.05, 0, 0.2],
+    );
+    final saved = await store.save('Finished', finished);
+    final portable =
+        jsonDecode(store.exportPreset(saved)) as Map<String, dynamic>;
+    expect(portable['finish'], {
+      'temp': 0.35,
+      'tint': -0.2,
+      'sharpen_amount': 0.8,
+      'sharpen_radius': 0.4,
+      'sharpen_threshold': 0.25,
+      'luminance_nr': 0.3,
+      'color_nr': 0.15,
+      'mono_enabled': true,
+      'mono_weights': [0.2, -0.1, 0.3, 0, 0, 0],
+      'grading': {
+        'shadows': [-0.2, 0.1, 0],
+        'midtones': [0, 0.15, -0.1],
+        'highlights': [0.05, 0, 0.2],
+      },
+    });
+
+    final imported = await store.importPreset(jsonEncode(portable));
+    final applied =
+        imported.applyTo(const PhotoRecipe(crop: PhotoCrop(width: 0.5)));
+    expect(applied.temp, 0.35);
+    expect(applied.tint, -0.2);
+    expect(applied.sharpenAmount, 0.8);
+    expect(applied.luminanceNr, 0.3);
+    expect(applied.monoEnabled, isTrue);
+    expect(applied.monoWeights, [0.2, -0.1, 0.3, 0, 0, 0]);
+    expect(applied.gradingShadows, [-0.2, 0.1, 0]);
+    expect(applied.gradingHighlights, [0.05, 0, 0.2]);
+    expect(applied.crop.width, 0.5);
+
+    // A legacy preset without a finish still imports and resets the
+    // finishing controls to neutral (same contract as tone).
+    final legacy = {...portable}..remove('finish');
+    final legacyImported = await store.importPreset(jsonEncode(legacy));
+    expect(legacyImported.finish, isNull);
+    final reset = legacyImported.applyTo(finished);
+    expect(reset.temp, 0);
+    expect(reset.monoEnabled, isFalse);
+    expect(reset.gradingMidtones, [0, 0, 0]);
+  });
+
   test('rejects malformed and unsupported recipes without altering storage',
       () async {
     SharedPreferences.setMockInitialValues({});
@@ -148,6 +210,14 @@ void main() {
       {
         ...valid,
         'tone': {'bogus': 1}
+      },
+      {
+        ...valid,
+        'finish': {'temp': 5}
+      },
+      {
+        ...valid,
+        'finish': {'grain': 1}
       },
     ]) {
       await expectLater(

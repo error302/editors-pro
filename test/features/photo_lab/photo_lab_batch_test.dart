@@ -39,7 +39,8 @@ void main() {
     await tester.tap(find.widgetWithText(FilledButton, 'Apply preset'));
     await tester.pumpAndSettle();
     expect(repository.applied, {'First', 'Second'});
-    expect(repository.plan?.values[PhotoAdjustment.saturation], .35);
+    expect(
+        repository.look?.adjustments.values[PhotoAdjustment.saturation], .35);
     expect(find.text('Preset saved on 2 photos.'), findsOneWidget);
     expect(find.byType(CheckboxListTile), findsNothing);
   });
@@ -47,7 +48,7 @@ void main() {
 
 class _Projects extends PhotoProjectRepository {
   Set<String> applied = {};
-  PhotoEditPlan? plan;
+  PhotoLook? look;
 
   @override
   Future<List<PhotoProject>> list() async => [
@@ -65,9 +66,9 @@ class _Projects extends PhotoProjectRepository {
 
   @override
   Future<Set<String>> applyColorPreset(
-      Iterable<String> projectIds, PhotoEditPlan look) async {
+      Iterable<String> projectIds, PhotoLook look) async {
     applied = projectIds.toSet();
-    plan = look;
+    this.look = look;
     return {};
   }
 }

@@ -773,6 +773,200 @@ class PhotoToneControls {
       clarity, texture, vignette, grain);
 }
 
+/// The "finishing" part of a grade that [PhotoLook] presets capture:
+/// white balance, detail (sharpen/NR), the B&W mixer and zone grading.
+/// Same contract as [PhotoToneControls]: legacy looks have no finish
+/// and apply with every one of these neutral.
+class PhotoFinish {
+  const PhotoFinish({
+    this.temp = 0,
+    this.tint = 0,
+    this.sharpenAmount = 0,
+    this.sharpenRadius = 0,
+    this.sharpenThreshold = 0,
+    this.luminanceNr = 0,
+    this.colorNr = 0,
+    this.monoEnabled = false,
+    this.monoWeights = const [0, 0, 0, 0, 0, 0],
+    this.gradingShadows = const [0, 0, 0],
+    this.gradingMidtones = const [0, 0, 0],
+    this.gradingHighlights = const [0, 0, 0],
+  });
+
+  final double temp;
+  final double tint;
+  final double sharpenAmount;
+  final double sharpenRadius;
+  final double sharpenThreshold;
+  final double luminanceNr;
+  final double colorNr;
+  final bool monoEnabled;
+  final List<double> monoWeights;
+  final List<double> gradingShadows;
+  final List<double> gradingMidtones;
+  final List<double> gradingHighlights;
+
+  factory PhotoFinish.capture(PhotoRecipe recipe) => PhotoFinish(
+        temp: recipe.temp,
+        tint: recipe.tint,
+        sharpenAmount: recipe.sharpenAmount,
+        sharpenRadius: recipe.sharpenRadius,
+        sharpenThreshold: recipe.sharpenThreshold,
+        luminanceNr: recipe.luminanceNr,
+        colorNr: recipe.colorNr,
+        monoEnabled: recipe.monoEnabled,
+        monoWeights: recipe.monoWeights,
+        gradingShadows: recipe.gradingShadows,
+        gradingMidtones: recipe.gradingMidtones,
+        gradingHighlights: recipe.gradingHighlights,
+      );
+
+  PhotoRecipe applyTo(PhotoRecipe recipe) => recipe.copyWith(
+        temp: temp,
+        tint: tint,
+        sharpenAmount: sharpenAmount,
+        sharpenRadius: sharpenRadius,
+        sharpenThreshold: sharpenThreshold,
+        luminanceNr: luminanceNr,
+        colorNr: colorNr,
+        monoEnabled: monoEnabled,
+        monoWeights: monoWeights,
+        gradingShadows: gradingShadows,
+        gradingMidtones: gradingMidtones,
+        gradingHighlights: gradingHighlights,
+      );
+
+  bool get isNeutral =>
+      temp == 0 &&
+      tint == 0 &&
+      sharpenAmount == 0 &&
+      sharpenRadius == 0 &&
+      sharpenThreshold == 0 &&
+      luminanceNr == 0 &&
+      colorNr == 0 &&
+      !monoEnabled &&
+      monoWeights.every((value) => value == 0) &&
+      gradingShadows.every((value) => value == 0) &&
+      gradingMidtones.every((value) => value == 0) &&
+      gradingHighlights.every((value) => value == 0);
+
+  Map<String, Object> toJson() => {
+        if (temp != 0) 'temp': temp,
+        if (tint != 0) 'tint': tint,
+        if (sharpenAmount != 0) 'sharpen_amount': sharpenAmount,
+        if (sharpenRadius != 0) 'sharpen_radius': sharpenRadius,
+        if (sharpenThreshold != 0) 'sharpen_threshold': sharpenThreshold,
+        if (luminanceNr != 0) 'luminance_nr': luminanceNr,
+        if (colorNr != 0) 'color_nr': colorNr,
+        if (monoEnabled) 'mono_enabled': true,
+        if (monoWeights.any((value) => value != 0))
+          'mono_weights': monoWeights,
+        if (!_gradingIsNeutral)
+          'grading': {
+            if (gradingShadows.any((value) => value != 0))
+              'shadows': gradingShadows,
+            if (gradingMidtones.any((value) => value != 0))
+              'midtones': gradingMidtones,
+            if (gradingHighlights.any((value) => value != 0))
+              'highlights': gradingHighlights,
+          },
+      };
+
+  factory PhotoFinish.fromJson(Object? value) {
+    if (value == null) return const PhotoFinish();
+    if (value is! Map) {
+      throw const FormatException('Invalid photo finish');
+    }
+    const allowedKeys = {
+      'temp',
+      'tint',
+      'sharpen_amount',
+      'sharpen_radius',
+      'sharpen_threshold',
+      'luminance_nr',
+      'color_nr',
+      'mono_enabled',
+      'mono_weights',
+      'grading',
+    };
+    if (!value.keys.every(allowedKeys.contains)) {
+      throw const FormatException('Unknown photo finish field');
+    }
+    double scalar(String name) {
+      final entry = value[name];
+      if (entry == null) return 0;
+      if (entry is num) return entry.toDouble();
+      throw FormatException('Invalid photo finish value: $name');
+    }
+
+    List<double> vector(Object? entry, int length, String name) {
+      if (entry == null) return List<double>.filled(length, 0);
+      if (entry is! List ||
+          entry.length != length ||
+          entry.any((item) => item is! num)) {
+        throw FormatException('Invalid photo finish vector: $name');
+      }
+      return List<double>.unmodifiable(
+          entry.map((item) => (item as num).toDouble()));
+    }
+
+    final monoFlag = value['mono_enabled'];
+    if (monoFlag != null && monoFlag is! bool) {
+      throw const FormatException('Invalid photo finish mono flag');
+    }
+    final grading = value['grading'];
+    var shadows = const [0.0, 0.0, 0.0];
+    var midtones = const [0.0, 0.0, 0.0];
+    var highlights = const [0.0, 0.0, 0.0];
+    if (grading != null) {
+      if (grading is! Map ||
+          !grading.keys
+              .every({'shadows', 'midtones', 'highlights'}.contains)) {
+        throw const FormatException('Invalid photo finish grading');
+      }
+      shadows = vector(grading['shadows'], 3, 'grading.shadows');
+      midtones = vector(grading['midtones'], 3, 'grading.midtones');
+      highlights = vector(grading['highlights'], 3, 'grading.highlights');
+    }
+    final finish = PhotoFinish(
+      temp: scalar('temp'),
+      tint: scalar('tint'),
+      sharpenAmount: scalar('sharpen_amount'),
+      sharpenRadius: scalar('sharpen_radius'),
+      sharpenThreshold: scalar('sharpen_threshold'),
+      luminanceNr: scalar('luminance_nr'),
+      colorNr: scalar('color_nr'),
+      monoEnabled: monoFlag == true,
+      monoWeights: vector(value['mono_weights'], 6, 'mono_weights'),
+      gradingShadows: shadows,
+      gradingMidtones: midtones,
+      gradingHighlights: highlights,
+    );
+    if (!finish.isValid) {
+      throw const FormatException('Photo finish values are out of range');
+    }
+    return finish;
+  }
+
+  bool get isValid =>
+      [temp, tint].every((value) => value.isFinite && value.abs() <= 1) &&
+      sharpenAmount.isFinite &&
+      sharpenAmount >= 0 &&
+      sharpenAmount <= 2 &&
+      [sharpenRadius, sharpenThreshold, luminanceNr, colorNr]
+          .every((value) => value.isFinite && value >= 0 && value <= 1) &&
+      monoWeights.length == 6 &&
+      monoWeights.every((value) => value.isFinite && value.abs() <= 1) &&
+      [gradingShadows, gradingMidtones, gradingHighlights].every((zone) =>
+          zone.length == 3 &&
+          zone.every((value) => value.isFinite && value.abs() <= 1));
+
+  bool get _gradingIsNeutral =>
+      gradingShadows.every((value) => value == 0) &&
+      gradingMidtones.every((value) => value == 0) &&
+      gradingHighlights.every((value) => value == 0);
+}
+
 class PhotoRecipe {
   const PhotoRecipe({
     this.crop = const PhotoCrop(),
