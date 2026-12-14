@@ -3,6 +3,7 @@ import 'dart:ui' show ImageFilter;
 
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_animate/flutter_animate.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
@@ -934,11 +935,18 @@ class _ProjectHomeScreenState extends ConsumerState<ProjectHomeScreen> {
 
   // ─── Templates Tab ────────────────────────────────────────────
   // ─── Dialogs & Project Ops ────────────────────────────────────
+  /// Choose where a new video comes from, then open the editor with it.
+  ///
+  /// A camera capture and a gallery selection both end up in the same
+  /// project-creation path, so the editor imports either source identically.
   Future<void> _startVideo() async {
     if (_startingVideo || _projectDialogOpen) return;
     _startingVideo = true;
+    var recording = false;
     try {
-      final sources = await pickGallery();
+      final sources = await _pickVideoSources(
+        onRecording: () => recording = true,
+      );
       if (!mounted || sources.isEmpty) return;
       await ref.read(settingsProvider.notifier).ensureLoaded();
       if (!mounted) return;
@@ -957,20 +965,70 @@ class _ProjectHomeScreenState extends ConsumerState<ProjectHomeScreen> {
       if (project != null) {
         context.go('/editor/${project.id}', extra: sources);
       } else {
-        ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-          content: Text(ref.read(projectProvider).error ??
-              'Could not create the project.'),
-        ));
-      }
-    } catch (_) {
-      if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('Could not open the selected media.')),
+          SnackBar(
+            content: Text(
+              ref.read(projectProvider).error ??
+                  'Could not create the project.',
+            ),
+          ),
         );
       }
+    } catch (error) {
+      if (!mounted) return;
+      final detail = error is PlatformException && error.message != null
+          ? error.message!
+          : '$error';
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            recording
+                ? 'Could not record video: $detail'
+                : 'Could not open the selected media.',
+          ),
+        ),
+      );
     } finally {
       _startingVideo = false;
     }
+  }
+
+  /// Ask where a new video comes from and return the selected media.
+  ///
+  /// "Record video" is offered only where the system camera exists
+  /// ([mediaCaptureSupported]); the gallery choice keeps the existing
+  /// [pickGallery] flow untouched. A dismissed sheet, a cancelled camera or
+  /// a cancelled gallery all return an empty list.
+  Future<List<XFile>> _pickVideoSources({VoidCallback? onRecording}) async {
+    final canRecord = mediaCaptureSupported;
+    final choice = await showStudioActions(
+      context,
+      title: 'New video',
+      subtitle:
+          canRecord ? 'Record or choose existing media' : 'Choose existing media',
+      actions: [
+        if (canRecord)
+          const StudioAction(
+            value: 'record',
+            label: 'Record video',
+            icon: Icons.videocam_outlined,
+            primary: true,
+          ),
+        const StudioAction(
+          value: 'gallery',
+          label: 'Choose from gallery',
+          icon: Icons.photo_library_outlined,
+        ),
+      ],
+    );
+    if (!mounted) return const [];
+    if (choice == 'record') {
+      onRecording?.call();
+      final captured = await captureMedia(video: true);
+      return [if (captured != null) captured];
+    }
+    if (choice == 'gallery') return pickGallery();
+    return const [];
   }
 
   Future<void> _showCreateProjectDialog(BuildContext _) async {

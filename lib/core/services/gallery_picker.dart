@@ -1,6 +1,7 @@
 import 'dart:io';
 
 import 'package:file_picker/file_picker.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:path/path.dart' as p;
@@ -75,4 +76,57 @@ Future<List<XFile>> pickGallery({
     }
   }
   return files;
+}
+
+/// Whether the system camera can be launched from this platform.
+///
+/// True on Android and iOS only. Desktop and web have no system camera
+/// surface, so [captureMedia] returns null there and callers should fall
+/// back to [pickGallery].
+bool get mediaCaptureSupported =>
+    !kIsWeb &&
+    (defaultTargetPlatform == TargetPlatform.android ||
+        defaultTargetPlatform == TargetPlatform.iOS);
+
+/// Captures a photo (default) or video with the system camera.
+///
+/// Returns the captured [XFile], or null when the user cancels the camera or
+/// when the platform has no system camera ([mediaCaptureSupported]) so
+/// callers can fall back to [pickGallery].
+///
+/// Throws a [PlatformException] with a readable message when the camera
+/// fails (permission denied, no camera app, plugin missing). Callers that
+/// launch it should catch it and report the message.
+///
+/// The [camera] callback is injectable for tests, mirroring the gallery and
+/// documents injection of [pickGallery]: it receives `video` and defaults to
+/// `ImagePicker`'s camera source on supported platforms.
+Future<XFile?> captureMedia({
+  bool video = false,
+  Future<XFile?> Function(bool video)? camera,
+}) async {
+  if (!mediaCaptureSupported) return null;
+  try {
+    return await (camera ?? _openCamera)(video);
+  } on PlatformException catch (error) {
+    throw PlatformException(
+      code: error.code,
+      message: error.message == null || error.message!.isEmpty
+          ? 'The camera could not be opened.'
+          : 'The camera could not be opened: ${error.message}',
+      details: error.details,
+    );
+  } on MissingPluginException {
+    throw PlatformException(
+      code: 'camera_unavailable',
+      message: 'The camera is not available on this device.',
+    );
+  }
+}
+
+Future<XFile?> _openCamera(bool video) {
+  final picker = ImagePicker();
+  return video
+      ? picker.pickVideo(source: ImageSource.camera)
+      : picker.pickImage(source: ImageSource.camera);
 }
