@@ -8,6 +8,21 @@ import '../../onboarding/providers/onboarding_provider.dart';
 import 'photo_edit_plan.dart';
 import 'photo_recipe.dart';
 
+PhotoEditPlan _plan(
+        double exposure, double contrast, double saturation, double warmth,) =>
+    PhotoEditPlan({
+      PhotoAdjustment.exposure: exposure,
+      PhotoAdjustment.contrast: contrast,
+      PhotoAdjustment.saturation: saturation,
+      PhotoAdjustment.warmth: warmth,
+    });
+
+PhotoCurves _masterCurve(List<(double, double)> points) => PhotoCurves(
+      master: [
+        for (final (x, y) in points) PhotoCurvePoint(x, y),
+      ],
+    );
+
 class PhotoLook {
   const PhotoLook(this.id, this.name, this.adjustments,
       {this.curves, this.hsl, this.tone, this.finish});
@@ -56,6 +71,270 @@ class PhotoLook {
             PhotoAdjustment.saturation: saturation,
             PhotoAdjustment.warmth: warmth,
           })),
+    PhotoLook(
+      'Golden hour',
+      'Golden hour',
+      _plan(0.12, 0.05, 0.1, 0.3),
+      curves: _masterCurve([(0, 0.04), (0.5, 0.53), (1, 0.98)]),
+      tone: const PhotoToneControls(
+        highlights: -0.25,
+        shadows: 0.3,
+        whites: 0.05,
+        blacks: 0.08,
+        vibrance: 0.2,
+        clarity: 0.05,
+        grain: 0.12,
+      ),
+      finish: const PhotoFinish(
+        temp: 0.2,
+        tint: 0.05,
+        gradingHighlights: [0.12, 0.05, -0.05],
+      ),
+    ),
+    PhotoLook(
+      'Cool cinema',
+      'Cool cinema',
+      _plan(0.02, 0.12, -0.05, -0.08),
+      curves: _masterCurve([
+        (0, 0),
+        (0.25, 0.22),
+        (0.75, 0.78),
+        (1, 1),
+      ]),
+      tone: const PhotoToneControls(
+        highlights: -0.2,
+        shadows: 0.15,
+        blacks: -0.05,
+        vibrance: -0.1,
+        clarity: 0.2,
+        grain: 0.08,
+      ),
+      finish: const PhotoFinish(
+        gradingShadows: [-0.12, 0.06, 0.14],
+        gradingHighlights: [0.1, 0.03, -0.08],
+      ),
+    ),
+    PhotoLook(
+      'Faded matte',
+      'Faded matte',
+      _plan(0.05, -0.1, -0.25, 0.02),
+      curves: _masterCurve([(0, 0.12), (0.5, 0.52), (1, 0.92)]),
+      tone: const PhotoToneControls(
+        blacks: 0.06,
+        vibrance: -0.15,
+        clarity: -0.05,
+        grain: 0.18,
+      ),
+      finish: const PhotoFinish(
+        colorNr: 0.05,
+        gradingMidtones: [0.02, 0.02, 0.05],
+      ),
+    ),
+    PhotoLook(
+      'Punchy slide',
+      'Punchy slide',
+      _plan(0.02, 0.28, 0.08, 0),
+      curves: _masterCurve([
+        (0, 0),
+        (0.25, 0.18),
+        (0.75, 0.82),
+        (1, 1),
+      ]),
+      tone: const PhotoToneControls(
+        whites: 0.12,
+        blacks: -0.18,
+        vibrance: 0.3,
+        clarity: 0.15,
+      ),
+      finish: const PhotoFinish(
+        sharpenAmount: 0.3,
+        sharpenRadius: 0.3,
+        sharpenThreshold: 0.2,
+      ),
+    ),
+    PhotoLook(
+      'Moody teal',
+      'Moody teal',
+      _plan(-0.06, 0.18, -0.08, -0.12),
+      curves: _masterCurve([(0, 0), (0.5, 0.47), (1, 1)]),
+      tone: const PhotoToneControls(
+        highlights: -0.1,
+        shadows: -0.1,
+        blacks: -0.08,
+        clarity: 0.1,
+      ),
+      finish: const PhotoFinish(
+        gradingShadows: [-0.15, 0.05, 0.15],
+        gradingMidtones: [-0.03, 0.02, 0.04],
+      ),
+    ),
+    PhotoLook(
+      'Desert gold',
+      'Desert gold',
+      _plan(0.08, 0.08, 0.12, 0.25),
+      curves: _masterCurve([(0, 0.02), (0.45, 0.5), (1, 1)]),
+      tone: const PhotoToneControls(
+        highlights: -0.15,
+        shadows: 0.1,
+        vibrance: 0.15,
+        grain: 0.06,
+      ),
+      finish: const PhotoFinish(
+        temp: 0.3,
+        tint: 0.08,
+        gradingMidtones: [0.12, 0.06, -0.1],
+        gradingHighlights: [0.08, 0.04, -0.06],
+      ),
+    ),
+    PhotoLook(
+      'Silver print',
+      'Silver print',
+      _plan(0.04, 0.12, 0, 0),
+      curves: _masterCurve([
+        (0, 0),
+        (0.2, 0.16),
+        (0.5, 0.52),
+        (0.8, 0.86),
+        (1, 1),
+      ]),
+      tone: const PhotoToneControls(clarity: 0.05, grain: 0.15),
+      finish: const PhotoFinish(
+        sharpenAmount: 0.15,
+        sharpenRadius: 0.2,
+        monoEnabled: true,
+        monoWeights: [0.28, 0.62, 0.1, 0, 0, 0],
+      ),
+    ),
+    PhotoLook(
+      'High-key airy',
+      'High-key airy',
+      _plan(0.35, -0.15, -0.05, 0.05),
+      curves: _masterCurve([(0, 0.06), (0.5, 0.62), (1, 1)]),
+      tone: const PhotoToneControls(
+        highlights: -0.1,
+        shadows: 0.2,
+        whites: 0.1,
+        blacks: 0.08,
+        clarity: -0.1,
+      ),
+      finish: const PhotoFinish(colorNr: 0.05),
+    ),
+    PhotoLook(
+      'Deep noir',
+      'Deep noir',
+      _plan(-0.12, 0.3, -0.15, -0.05),
+      curves: _masterCurve([(0, 0), (0.35, 0.28), (1, 0.98)]),
+      tone: const PhotoToneControls(
+        shadows: -0.15,
+        blacks: -0.25,
+        clarity: 0.1,
+        vignette: 0.4,
+        grain: 0.2,
+      ),
+      finish: const PhotoFinish(sharpenAmount: 0.2, sharpenRadius: 0.2),
+    ),
+    PhotoLook(
+      'Sun-washed',
+      'Sun-washed',
+      _plan(0.15, -0.12, -0.1, 0.15),
+      curves: _masterCurve([(0, 0.05), (0.5, 0.54), (1, 0.9)]),
+      tone: const PhotoToneControls(
+        highlights: -0.35,
+        shadows: 0.15,
+        whites: -0.1,
+        blacks: 0.06,
+        clarity: -0.08,
+      ),
+      finish: const PhotoFinish(
+        temp: 0.12,
+        gradingHighlights: [0.06, 0.05, -0.02],
+      ),
+    ),
+    PhotoLook(
+      'Emerald forest',
+      'Emerald forest',
+      _plan(0, 0.1, 0.05, -0.05),
+      curves: _masterCurve([(0, 0), (0.5, 0.52), (1, 1)]),
+      hsl: const PhotoHsl(
+        hue: [0, 0, 0, -10, 8, 0, 0, 0],
+        saturation: [0, 0, 0.05, 0.35, 0.2, 0, 0, 0],
+        luminance: [0, 0, 0, 0.05, -0.05, 0, 0, 0],
+      ),
+      tone: const PhotoToneControls(
+        shadows: 0.1,
+        vibrance: 0.1,
+        clarity: 0.1,
+      ),
+      finish: const PhotoFinish(gradingShadows: [-0.05, 0.12, 0.02]),
+    ),
+    PhotoLook(
+      'Amber dusk',
+      'Amber dusk',
+      _plan(-0.02, 0.06, 0.05, 0.18),
+      curves: _masterCurve([
+        (0, 0.03),
+        (0.35, 0.33),
+        (0.7, 0.74),
+        (1, 0.98),
+      ]),
+      tone: const PhotoToneControls(
+        highlights: -0.1,
+        shadows: 0.12,
+        vibrance: 0.12,
+        grain: 0.05,
+      ),
+      finish: const PhotoFinish(
+        temp: 0.15,
+        tint: 0.1,
+        gradingShadows: [-0.06, 0.02, 0.08],
+        gradingHighlights: [0.14, 0.06, -0.08],
+      ),
+    ),
+    PhotoLook(
+      'Soft portrait',
+      'Soft portrait',
+      _plan(0.08, -0.05, 0.02, 0.08),
+      curves: _masterCurve([(0, 0.03), (0.5, 0.52), (1, 0.98)]),
+      tone: const PhotoToneControls(
+        highlights: -0.08,
+        shadows: 0.12,
+        vibrance: 0.08,
+        clarity: -0.25,
+        texture: -0.2,
+      ),
+      finish: const PhotoFinish(
+        temp: 0.06,
+        tint: 0.04,
+        sharpenAmount: 0.25,
+        sharpenRadius: 0.2,
+        sharpenThreshold: 0.4,
+        luminanceNr: 0.25,
+        colorNr: 0.1,
+      ),
+    ),
+    PhotoLook(
+      'Crisp landscape',
+      'Crisp landscape',
+      _plan(0.05, 0.15, 0.12, -0.04),
+      curves: _masterCurve([(0, 0), (0.5, 0.52), (1, 1)]),
+      hsl: const PhotoHsl(
+        hue: [0, 0, 0, 0, 0, -8, 0, 0],
+        saturation: [0, 0, 0, 0, 0.15, 0.25, 0, 0],
+        luminance: [0, 0, 0, 0, 0, -0.05, 0, 0],
+      ),
+      tone: const PhotoToneControls(
+        highlights: -0.15,
+        shadows: 0.1,
+        vibrance: 0.2,
+        clarity: 0.3,
+        texture: 0.2,
+      ),
+      finish: const PhotoFinish(
+        sharpenAmount: 0.5,
+        sharpenRadius: 0.35,
+        sharpenThreshold: 0.2,
+      ),
+    ),
   ]);
 
   Map<String, Object> _shareData() => {

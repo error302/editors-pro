@@ -225,4 +225,60 @@ void main() {
     }
     expect((await store.load()).single.id, saved.id);
   });
+
+  group('built-in looks', () {
+    test('include at least nineteen uniquely named looks', () {
+      final looks = PhotoLook.builtIn;
+      expect(looks.length, greaterThanOrEqualTo(19));
+      expect(looks.map((look) => look.name).toSet(), hasLength(looks.length));
+      expect(looks.map((look) => look.id).toSet(), hasLength(looks.length));
+    });
+
+    test('apply to a neutral recipe as valid, non-neutral, distinct edits', () {
+      final applied = <String, PhotoRecipe>{};
+      for (final look in PhotoLook.builtIn) {
+        final recipe = look.applyTo(const PhotoRecipe());
+        expect(recipe.isValid, isTrue, reason: look.name);
+        if (look.name == 'Reset color') {
+          expect(recipe.hasEdits, isFalse, reason: look.name);
+        } else {
+          expect(recipe.hasEdits, isTrue, reason: look.name);
+        }
+        applied[look.name] = recipe;
+      }
+      final encoded = {
+        for (final entry in applied.entries)
+          entry.key: jsonEncode(entry.value.toJson()),
+      };
+      expect(encoded.values.toSet(), hasLength(encoded.length));
+    });
+
+    test('authored looks carry their intended grade', () {
+      PhotoRecipe apply(String name) => PhotoLook.builtIn
+          .firstWhere((look) => look.name == name)
+          .applyTo(const PhotoRecipe());
+
+      expect(apply('Silver print').monoEnabled, isTrue);
+      final golden = apply('Golden hour');
+      expect(golden.temp, greaterThan(0));
+      expect(golden.highlights, lessThan(0));
+      final landscape = apply('Crisp landscape');
+      expect(landscape.clarity, greaterThan(0));
+      expect(landscape.sharpenAmount, greaterThan(0));
+    });
+
+    test('export and import preserve a built-in finish and curves', () async {
+      SharedPreferences.setMockInitialValues({});
+      final store = PhotoLookStore(await SharedPreferences.getInstance());
+      final original =
+          PhotoLook.builtIn.firstWhere((look) => look.name == 'Silver print');
+      final imported = await store.importPreset(store.exportPreset(original));
+      expect(imported.name, original.name);
+      expect(imported.finish?.monoEnabled, isTrue);
+      expect(imported.curves?.master, original.curves?.master);
+      final applied = imported.applyTo(const PhotoRecipe());
+      expect(applied.monoEnabled, isTrue);
+      expect(applied.curves.master, original.curves!.master);
+    });
+  });
 }
