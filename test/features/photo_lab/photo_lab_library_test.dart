@@ -16,6 +16,24 @@ final _onePixelPng = base64Decode(
 );
 
 void main() {
+  group('libraryRelativeTime', () {
+    final now = DateTime(2026, 1, 10, 12);
+    String ago(Duration elapsed) => libraryRelativeTime(
+        now.subtract(elapsed).millisecondsSinceEpoch,
+        now: now);
+
+    test('stays short and human across the common ranges', () {
+      expect(ago(const Duration(seconds: 20)), 'just now');
+      expect(ago(const Duration(minutes: 5)), '5 min ago');
+      expect(ago(const Duration(hours: 2)), '2 h ago');
+      expect(ago(const Duration(days: 3)), '3 d ago');
+    });
+
+    test('a future timestamp from clock skew reads as just now', () {
+      expect(ago(const Duration(minutes: -5)), 'just now');
+    });
+  });
+
   Future<void> pumpLibrary(
     WidgetTester tester,
     PhotoProjectRepository repository,
@@ -55,6 +73,9 @@ void main() {
           _project('Canyon raw', raw: true),
         ]));
     expect(find.byType(GridView), findsOneWidget);
+    expect(find.text('PROJECTS'), findsOneWidget);
+    // The dashed new-item tile leads the grid but is not a project image.
+    expect(find.text('New photo'), findsOneWidget);
     expect(find.text('Sunset'), findsOneWidget);
     expect(find.text('Portrait'), findsOneWidget);
     expect(find.text('Canyon raw'), findsOneWidget);
@@ -70,6 +91,22 @@ void main() {
       findsOneWidget,
     );
     expect(find.textContaining('1600 × 1200'), findsNWidgets(3));
+    // The metadata line carries dimensions, relative time and edit state.
+    expect(find.textContaining('· Edited'), findsOneWidget);
+  });
+
+  testWidgets('project cards pair dimensions with relative time and edits',
+      (tester) async {
+    final updatedAt = DateTime.now()
+        .subtract(const Duration(minutes: 5))
+        .millisecondsSinceEpoch;
+    await pumpLibrary(
+        tester,
+        _Projects([
+          _project('Recent',
+              recipe: const PhotoRecipe(exposure: 0.4), updatedAt: updatedAt),
+        ]));
+    expect(find.text('1600 × 1200 · 5 min ago · Edited'), findsOneWidget);
   });
 
   testWidgets('search and filter chips narrow the library', (tester) async {
@@ -117,6 +154,7 @@ void main() {
     await tester.tap(find.byTooltip('Show as list'));
     await tester.pumpAndSettle();
     expect(find.byType(GridView), findsNothing);
+    expect(find.text('New photo'), findsNothing);
     expect(find.byType(ListTile), findsNWidgets(2));
     await tester.tap(find.byTooltip('Show as grid'));
     await tester.pumpAndSettle();
@@ -160,14 +198,16 @@ void main() {
 }
 
 PhotoProject _project(String name,
-        {PhotoRecipe recipe = const PhotoRecipe(), bool raw = false}) =>
+        {PhotoRecipe recipe = const PhotoRecipe(),
+        bool raw = false,
+        int updatedAt = 1}) =>
     PhotoProject(
       id: name,
       name: name,
       sourcePath: '$name.png',
       width: 1600,
       height: 1200,
-      updatedAt: 1,
+      updatedAt: updatedAt,
       recipe: recipe,
       isRawPreview: raw,
       rawFormat: raw ? 'CR3' : null,

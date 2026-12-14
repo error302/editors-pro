@@ -1,3 +1,4 @@
+import 'dart:math' as math;
 import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
@@ -11,6 +12,23 @@ import '../data/photo_project_repository.dart';
 import '../data/photo_render_service.dart';
 
 enum _LibraryFilter { all, edited, raw }
+
+/// Short, human relative time for library cards: "just now", "5 min ago",
+/// "2 h ago", "3 d ago", then weeks/months/years for older projects.
+///
+/// Pure so the card metadata is unit-testable with a fixed [now]. A timestamp
+/// in the future (clock skew) reads as "just now" instead of a negative age.
+String libraryRelativeTime(int updatedAt, {DateTime? now}) {
+  final updated = DateTime.fromMillisecondsSinceEpoch(updatedAt);
+  final elapsed = (now ?? DateTime.now()).difference(updated);
+  if (elapsed.inSeconds < 60) return 'just now';
+  if (elapsed.inMinutes < 60) return '${elapsed.inMinutes} min ago';
+  if (elapsed.inHours < 24) return '${elapsed.inHours} h ago';
+  if (elapsed.inDays < 7) return '${elapsed.inDays} d ago';
+  if (elapsed.inDays < 30) return '${elapsed.inDays ~/ 7} w ago';
+  if (elapsed.inDays < 365) return '${elapsed.inDays ~/ 30} mo ago';
+  return '${elapsed.inDays ~/ 365} y ago';
+}
 
 class PhotoLabScreen extends ConsumerStatefulWidget {
   const PhotoLabScreen({super.key});
@@ -444,38 +462,51 @@ class _PhotoLabScreenState extends ConsumerState<PhotoLabScreen> {
                     return const Center(child: CircularProgressIndicator());
                   if (projects.isEmpty) return _emptyLibrary();
                   final visible = _filtered(projects);
-                  if (visible.isEmpty) {
-                    return Center(
-                      child: Padding(
-                        padding: const EdgeInsets.all(24),
-                        child: Column(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            const Icon(Icons.filter_alt_off_outlined,
-                                size: 30, color: StudioColors.textTertiary),
-                            const SizedBox(height: StudioSpace.x3),
-                            const Text('No photos match',
-                                style: TextStyle(
-                                    fontSize: 14.5,
-                                    fontWeight: FontWeight.w600,
-                                    color: StudioColors.textPrimary)),
-                            const SizedBox(height: StudioSpace.x1),
-                            TextButton(
-                              onPressed: () {
-                                _search.clear();
-                                setState(() {
-                                  _query = '';
-                                  _filter = _LibraryFilter.all;
-                                });
-                              },
-                              child: const Text('Clear search and filters'),
-                            ),
-                          ],
-                        ),
+                  return Column(
+                    children: [
+                      if (selected == null)
+                        _projectsHeader(
+                            shown: visible.length, total: projects.length),
+                      Expanded(
+                        child: visible.isEmpty
+                            ? Center(
+                                child: Padding(
+                                  padding: const EdgeInsets.all(24),
+                                  child: Column(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      const Icon(Icons.filter_alt_off_outlined,
+                                          size: 30,
+                                          color: StudioColors.textTertiary),
+                                      const SizedBox(height: StudioSpace.x3),
+                                      const Text('No photos match',
+                                          style: TextStyle(
+                                              fontSize: 14.5,
+                                              fontWeight: FontWeight.w600,
+                                              color:
+                                                  StudioColors.textPrimary)),
+                                      const SizedBox(height: StudioSpace.x1),
+                                      TextButton(
+                                        onPressed: () {
+                                          _search.clear();
+                                          setState(() {
+                                            _query = '';
+                                            _filter = _LibraryFilter.all;
+                                          });
+                                        },
+                                        child: const Text(
+                                            'Clear search and filters'),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                              )
+                            : _grid
+                                ? _gridView(visible)
+                                : _listView(visible),
                       ),
-                    );
-                  }
-                  return _grid ? _gridView(visible) : _listView(visible);
+                    ],
+                  );
                 },
               ),
             ),
@@ -551,54 +582,79 @@ class _PhotoLabScreenState extends ConsumerState<PhotoLabScreen> {
                 ),
               ),
             ),
-            Row(
-              children: [
-                Expanded(
-                  child: SingleChildScrollView(
-                    scrollDirection: Axis.horizontal,
-                    child: Row(
-                      children: [
-                        for (final (filter, label, icon) in [
-                          (
-                            _LibraryFilter.all,
-                            'All',
-                            Icons.photo_library_outlined
-                          ),
-                          (
-                            _LibraryFilter.edited,
-                            'Edited',
-                            Icons.auto_fix_high
-                          ),
-                          (_LibraryFilter.raw, 'RAW', Icons.camera_outlined),
-                        ]) ...[
-                          if (filter != _LibraryFilter.all)
-                            const SizedBox(width: 6),
-                          FilterChip(
-                            showCheckmark: false,
-                            avatar: Icon(icon,
-                                size: 15,
-                                color: _filter == filter
-                                    ? StudioColors.control
-                                    : StudioColors.textSecondary),
-                            label: Text(label),
-                            selected: _filter == filter,
-                            onSelected: (_) => setState(() => _filter = filter),
-                          ),
-                        ],
-                      ],
+            const SizedBox(height: StudioSpace.x2),
+            SingleChildScrollView(
+              scrollDirection: Axis.horizontal,
+              child: Row(
+                children: [
+                  for (final (filter, label, icon) in [
+                    (_LibraryFilter.all, 'All', Icons.photo_library_outlined),
+                    (_LibraryFilter.edited, 'Edited', Icons.auto_fix_high),
+                    (_LibraryFilter.raw, 'RAW', Icons.camera_outlined),
+                  ]) ...[
+                    if (filter != _LibraryFilter.all) const SizedBox(width: 6),
+                    FilterChip(
+                      showCheckmark: false,
+                      avatar: Icon(icon,
+                          size: 15,
+                          color: _filter == filter
+                              ? StudioColors.control
+                              : StudioColors.textSecondary),
+                      label: Text(label),
+                      selected: _filter == filter,
+                      onSelected: (_) => setState(() => _filter = filter),
                     ),
-                  ),
+                  ],
+                ],
+              ),
+            ),
+          ],
+        ),
+      );
+
+  /// Editorial section header over the library: uppercase label, count of
+  /// what is shown, and the grid/list toggle as a hairline pill.
+  Widget _projectsHeader({required int shown, required int total}) => Padding(
+        padding: const EdgeInsets.fromLTRB(14, 10, 8, 2),
+        child: Row(
+          children: [
+            const Text(
+              'PROJECTS',
+              style: TextStyle(
+                fontSize: 11,
+                fontWeight: FontWeight.w700,
+                letterSpacing: 1.8,
+                color: StudioColors.textSecondary,
+              ),
+            ),
+            const SizedBox(width: StudioSpace.x2),
+            Text(
+              shown == total ? '$total' : '$shown / $total',
+              style: const TextStyle(
+                fontSize: 11,
+                fontWeight: FontWeight.w600,
+                color: StudioColors.textTertiary,
+                fontFeatures: StudioText.tabular,
+              ),
+            ),
+            const Spacer(),
+            Material(
+              color: StudioColors.surface,
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(StudioRadius.capsule),
+                side: const BorderSide(color: StudioColors.hairline),
+              ),
+              clipBehavior: Clip.antiAlias,
+              child: IconButton(
+                tooltip: _grid ? 'Show as list' : 'Show as grid',
+                visualDensity: VisualDensity.compact,
+                onPressed: () => setState(() => _grid = !_grid),
+                icon: Icon(
+                  _grid ? Icons.view_list_outlined : Icons.grid_view_outlined,
+                  size: 20,
+                  color: StudioColors.textSecondary,
                 ),
-                IconButton(
-                  tooltip: _grid ? 'Show as list' : 'Show as grid',
-                  onPressed: () => setState(() => _grid = !_grid),
-                  icon: Icon(
-                      _grid
-                          ? Icons.view_list_outlined
-                          : Icons.grid_view_outlined,
-                      color: StudioColors.textSecondary),
-                ),
-              ],
+              ),
             ),
           ],
         ),
@@ -663,9 +719,15 @@ class _PhotoLabScreenState extends ConsumerState<PhotoLabScreen> {
             crossAxisSpacing: 10,
             childAspectRatio: 0.78,
           ),
-          itemCount: projects.length,
+          itemCount: projects.length + 1,
           itemBuilder: (_, index) {
-            final project = projects[index];
+            if (index == 0) {
+              return _NewPhotoTile(
+                enabled: !_busy && _selected == null,
+                onTap: _import,
+              );
+            }
+            final project = projects[index - 1];
             return _PhotoTile(
               project: project,
               thumbnail: _thumbnail(project),
@@ -866,7 +928,8 @@ class _PhotoTile extends StatelessWidget {
                     const SizedBox(height: 2),
                     Text(
                       '${project.width} × ${project.height}'
-                      '${project.isRawPreview ? ' · ${project.rawFormat ?? 'RAW'}' : ''}',
+                      ' · ${libraryRelativeTime(project.updatedAt)}'
+                      '${project.recipe.hasEdits ? ' · Edited' : ''}',
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                       style: const TextStyle(
@@ -976,4 +1039,108 @@ class _ListThumbnail extends StatelessWidget {
           ),
         ),
       );
+}
+
+/// The prominent "new item" affordance that leads the library grid: a
+/// dashed-outline tile with a dashed circle and a plus, mirroring the
+/// "NEW PROJECT" card from the reference. It shares the import flow with
+/// the floating action button and is disabled while the library is busy
+/// or a selection is in progress.
+class _NewPhotoTile extends StatelessWidget {
+  const _NewPhotoTile({required this.enabled, required this.onTap});
+
+  final bool enabled;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    return Opacity(
+      opacity: enabled ? 1 : 0.45,
+      child: Material(
+        color: StudioColors.surface.withValues(alpha: 0.4),
+        borderRadius: BorderRadius.circular(StudioRadius.card),
+        clipBehavior: Clip.antiAlias,
+        child: InkWell(
+          onTap: enabled ? onTap : null,
+          child: const CustomPaint(
+            painter: _DashedBorderPainter(color: StudioColors.hairline),
+            child: Column(
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: [
+                SizedBox(
+                  width: 46,
+                  height: 46,
+                  child: CustomPaint(
+                    painter: _DashedBorderPainter(
+                      color: StudioColors.controlBorder,
+                      circle: true,
+                      dash: 4,
+                      gap: 3,
+                    ),
+                    child:
+                        Icon(Icons.add, size: 22, color: StudioColors.control),
+                  ),
+                ),
+                SizedBox(height: StudioSpace.x2),
+                Text(
+                  'New photo',
+                  style: TextStyle(
+                    fontSize: 12,
+                    fontWeight: FontWeight.w600,
+                    color: StudioColors.textSecondary,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// Hairline dashed outline for the new-item tile and its circle. Flutter
+/// has no dashed border, so the path is walked and alternating segments
+/// are stroked.
+class _DashedBorderPainter extends CustomPainter {
+  const _DashedBorderPainter({
+    required this.color,
+    this.circle = false,
+    this.dash = 6,
+    this.gap = 4,
+  });
+
+  final Color color;
+  final bool circle;
+  final double dash;
+  final double gap;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final rect = Offset.zero & size;
+    final path = circle
+        ? (Path()..addOval(rect))
+        : (Path()
+          ..addRRect(RRect.fromRectAndRadius(
+              rect, const Radius.circular(StudioRadius.card))));
+    final paint = Paint()
+      ..color = color
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 1;
+    for (final metric in path.computeMetrics()) {
+      var distance = 0.0;
+      while (distance < metric.length) {
+        final end = math.min(distance + dash, metric.length);
+        canvas.drawPath(metric.extractPath(distance, end), paint);
+        distance = end + gap;
+      }
+    }
+  }
+
+  @override
+  bool shouldRepaint(_DashedBorderPainter oldDelegate) =>
+      oldDelegate.color != color ||
+      oldDelegate.circle != circle ||
+      oldDelegate.dash != dash ||
+      oldDelegate.gap != gap;
 }
