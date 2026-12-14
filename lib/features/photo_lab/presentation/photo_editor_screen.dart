@@ -61,6 +61,10 @@ class _PhotoEditorScreenState extends ConsumerState<PhotoEditorScreen> {
 
 enum _PhotoPanel { adjust, presets, masks, crop, retouch, suggest }
 
+/// Tools inside the Adjust panel. Only the active tool's controls are
+/// built, so the panel shows one focused card instead of a slider wall.
+enum _AdjustTool { tone, color, curves, hsl, detail, mono, grade }
+
 class _PhotoWorkspace extends ConsumerStatefulWidget {
   const _PhotoWorkspace({required this.project});
 
@@ -76,6 +80,7 @@ class _PhotoWorkspaceState extends ConsumerState<_PhotoWorkspace> {
   final _undo = <PhotoRecipe>[];
   final _redo = <PhotoRecipe>[];
   _PhotoPanel _panel = _PhotoPanel.adjust;
+  _AdjustTool _adjustTool = _AdjustTool.tone;
   int _maskSelection = 0;
   Offset? _cloneSource;
   double _cloneRadius = 0.025;
@@ -251,8 +256,7 @@ class _PhotoWorkspaceState extends ConsumerState<_PhotoWorkspace> {
       return;
     }
     _edit(tone.applyTo(_recipe));
-    _message(
-        'Auto tone applied · ${tone.exposure >= 0 ? '+' : ''}'
+    _message('Auto tone applied Â· ${tone.exposure >= 0 ? '+' : ''}'
         '${tone.exposure.toStringAsFixed(2)} EV');
   }
 
@@ -330,7 +334,7 @@ class _PhotoWorkspaceState extends ConsumerState<_PhotoWorkspace> {
             format,
           );
       if (mounted)
-        _message('Saved ${format.label} to Gallery · $width × $height');
+        _message('Saved ${format.label} to Gallery Â· $width Ã— $height');
     } catch (_) {
       if (mounted) _message('Could not save the image to Gallery.');
     } finally {
@@ -564,18 +568,18 @@ class _PhotoWorkspaceState extends ConsumerState<_PhotoWorkspace> {
                                             activeMask.copyWith(
                                                 centerX: point.dx,
                                                 centerY: point.dy))))
-                                : InteractiveViewer(
-                                    child: Image.memory(
-                                      pixels,
-                                      fit: BoxFit.contain,
-                                      gaplessPlayback: true,
-                                      semanticLabel: _compare
-                                          ? 'Original photo'
-                                          : _proposalPreview != null
-                                              ? 'Proposed photo edit'
-                                              : 'Edited photo',
-                                    ),
-                                  )
+                                    : InteractiveViewer(
+                                        child: Image.memory(
+                                          pixels,
+                                          fit: BoxFit.contain,
+                                          gaplessPlayback: true,
+                                          semanticLabel: _compare
+                                              ? 'Original photo'
+                                              : _proposalPreview != null
+                                                  ? 'Proposed photo edit'
+                                                  : 'Edited photo',
+                                        ),
+                                      )
                         : _previewError != null
                             ? TextButton(
                                 onPressed: _requestPreview,
@@ -776,50 +780,48 @@ class _PhotoWorkspaceState extends ConsumerState<_PhotoWorkspace> {
                 onPointerMove: onStrokePoint == null
                     ? null
                     : (event) => onStrokePoint(toOriginal(event.localPosition)),
-                onPointerUp: onStrokeEnd == null
-                    ? null
-                    : (_) => onStrokeEnd(),
-                onPointerCancel: onStrokeEnd == null
-                    ? null
-                    : (_) => onStrokeEnd(),
+                onPointerUp: onStrokeEnd == null ? null : (_) => onStrokeEnd(),
+                onPointerCancel:
+                    onStrokeEnd == null ? null : (_) => onStrokeEnd(),
                 child: Stack(fit: StackFit.expand, children: [
-                Image.memory(pixels,
-                    fit: BoxFit.contain,
-                    gaplessPlayback: true,
-                    semanticLabel: 'Edited photo'),
-                if (brushOverlays != null && brushOverlays.isNotEmpty)
-                  IgnorePointer(
-                    child: CustomPaint(
-                      painter: _BrushStrokePainter(brushOverlays, markerRadius),
-                      child: const SizedBox.expand(),
+                  Image.memory(pixels,
+                      fit: BoxFit.contain,
+                      gaplessPlayback: true,
+                      semanticLabel: 'Edited photo'),
+                  if (brushOverlays != null && brushOverlays.isNotEmpty)
+                    IgnorePointer(
+                      child: CustomPaint(
+                        painter:
+                            _BrushStrokePainter(brushOverlays, markerRadius),
+                        child: const SizedBox.expand(),
+                      ),
                     ),
-                  ),
-                if (sourcePin != null &&
-                    pin.dx >= 0 &&
-                    pin.dx <= 1 &&
-                    pin.dy >= 0 &&
-                    pin.dy <= 1)
-                  Positioned(
-                    left: size.width * pin.dx - markerRadius,
-                    top: size.height * pin.dy - markerRadius,
-                    child: IgnorePointer(
-                      child: radius == null
-                          ? const Icon(Icons.adjust,
-                              color: Colors.white,
-                              size: 20,
-                              shadows: [
-                                  Shadow(color: Colors.black, blurRadius: 4),
-                                ])
-                          : Container(
-                              width: markerRadius * 2,
-                              height: markerRadius * 2,
-                              decoration: BoxDecoration(
-                                shape: BoxShape.circle,
-                                border: Border.all(color: Colors.white),
+                  if (sourcePin != null &&
+                      pin.dx >= 0 &&
+                      pin.dx <= 1 &&
+                      pin.dy >= 0 &&
+                      pin.dy <= 1)
+                    Positioned(
+                      left: size.width * pin.dx - markerRadius,
+                      top: size.height * pin.dy - markerRadius,
+                      child: IgnorePointer(
+                        child: radius == null
+                            ? const Icon(Icons.adjust,
+                                color: Colors.white,
+                                size: 20,
+                                shadows: [
+                                    Shadow(color: Colors.black, blurRadius: 4),
+                                  ])
+                            : Container(
+                                width: markerRadius * 2,
+                                height: markerRadius * 2,
+                                decoration: BoxDecoration(
+                                  shape: BoxShape.circle,
+                                  border: Border.all(color: Colors.white),
+                                ),
                               ),
-                            ),
+                      ),
                     ),
-                  ),
                 ]),
               ),
             ),
@@ -870,110 +872,151 @@ class _PhotoWorkspaceState extends ConsumerState<_PhotoWorkspace> {
                   padding: const EdgeInsets.fromLTRB(12, 12, 12, 20),
                   children: switch (_panel) {
                     _PhotoPanel.adjust => [
-                        _sectionCard(
-                          icon: Icons.tune_rounded,
-                          title: 'Tone',
-                          children: [
-                            Align(
-                              alignment: Alignment.centerLeft,
-                              child: OutlinedButton.icon(
-                                onPressed: _busy ? null : _autoTone,
-                                icon: const Icon(Icons.auto_fix_high,
-                                    size: 18),
-                                label: const Text('Auto tone'),
+                        _adjustToolCarousel(),
+                        const SizedBox(height: StudioSpace.x3),
+                        if (_adjustTool == _AdjustTool.tone)
+                          _sectionCard(
+                            icon: Icons.tune_rounded,
+                            title: 'Tone',
+                            children: [
+                              Align(
+                                alignment: Alignment.centerLeft,
+                                child: OutlinedButton.icon(
+                                  onPressed: _busy ? null : _autoTone,
+                                  icon:
+                                      const Icon(Icons.auto_fix_high, size: 18),
+                                  label: const Text('Auto tone'),
+                                ),
                               ),
-                            ),
-                            const SizedBox(height: StudioSpace.x2),
-                            _slider('Exposure', _recipe.exposure, -3, 3,
-                                (value) => _recipe.copyWith(exposure: value)),
-                            _slider('Contrast', _recipe.contrast, -1, 1,
-                                (value) => _recipe.copyWith(contrast: value)),
-                            _slider('Saturation', _recipe.saturation, -1, 1,
-                                (value) => _recipe.copyWith(saturation: value)),
-                            _slider('Warmth', _recipe.warmth, -1, 1,
-                                (value) => _recipe.copyWith(warmth: value)),
-                            _slider('Temp', _recipe.temp * 100, -100, 100,
-                                (value) =>
-                                    _recipe.copyWith(temp: value / 100)),
-                            _slider('Tint', _recipe.tint * 100, -100, 100,
-                                (value) =>
-                                    _recipe.copyWith(tint: value / 100)),
-                            // --- Tone controls (highlights..grain) ---
-                            _slider('Highlights', _recipe.highlights, -1, 1,
-                                (value) => _recipe.copyWith(highlights: value)),
-                            _slider('Shadows', _recipe.shadows, -1, 1,
-                                (value) => _recipe.copyWith(shadows: value)),
-                            _slider('Whites', _recipe.whites, -1, 1,
-                                (value) => _recipe.copyWith(whites: value)),
-                            _slider('Blacks', _recipe.blacks, -1, 1,
-                                (value) => _recipe.copyWith(blacks: value)),
-                            _slider('Vibrance', _recipe.vibrance, -1, 1,
-                                (value) => _recipe.copyWith(vibrance: value)),
-                            _slider('Clarity', _recipe.clarity, -1, 1,
-                                (value) => _recipe.copyWith(clarity: value)),
-                            _slider('Texture', _recipe.texture, -1, 1,
-                                (value) => _recipe.copyWith(texture: value)),
-                            _slider('Vignette', _recipe.vignette, -1, 1,
-                                (value) => _recipe.copyWith(vignette: value)),
-                            _slider('Grain', _recipe.grain, 0, 1,
-                                (value) => _recipe.copyWith(grain: value)),
-                            // --- End tone controls ---
-                          ],
-                        ),
+                              const SizedBox(height: StudioSpace.x2),
+                              _slider('Exposure', _recipe.exposure, -3, 3,
+                                  (value) => _recipe.copyWith(exposure: value)),
+                              _slider('Contrast', _recipe.contrast, -1, 1,
+                                  (value) => _recipe.copyWith(contrast: value)),
+                              // --- Tone controls (highlights..grain) ---
+                              _slider(
+                                  'Highlights',
+                                  _recipe.highlights,
+                                  -1,
+                                  1,
+                                  (value) =>
+                                      _recipe.copyWith(highlights: value)),
+                              _slider('Shadows', _recipe.shadows, -1, 1,
+                                  (value) => _recipe.copyWith(shadows: value)),
+                              _slider('Whites', _recipe.whites, -1, 1,
+                                  (value) => _recipe.copyWith(whites: value)),
+                              _slider('Blacks', _recipe.blacks, -1, 1,
+                                  (value) => _recipe.copyWith(blacks: value)),
+                              _slider('Vignette', _recipe.vignette, -1, 1,
+                                  (value) => _recipe.copyWith(vignette: value)),
+                              _slider('Grain', _recipe.grain, 0, 1,
+                                  (value) => _recipe.copyWith(grain: value)),
+                              // --- End tone controls ---
+                            ],
+                          ),
                         const SizedBox(height: StudioSpace.x3),
-                        _sectionCard(
-                          icon: Icons.show_chart_rounded,
-                          title: 'Curves',
-                          children: _curveTools(),
-                        ),
+                        if (_adjustTool == _AdjustTool.color)
+                          _sectionCard(
+                            icon: Icons.palette_outlined,
+                            title: 'Color',
+                            children: [
+                              _slider(
+                                  'Saturation',
+                                  _recipe.saturation,
+                                  -1,
+                                  1,
+                                  (value) =>
+                                      _recipe.copyWith(saturation: value)),
+                              _slider('Vibrance', _recipe.vibrance, -1, 1,
+                                  (value) => _recipe.copyWith(vibrance: value)),
+                              _slider('Warmth', _recipe.warmth, -1, 1,
+                                  (value) => _recipe.copyWith(warmth: value)),
+                              _slider(
+                                  'Temp',
+                                  _recipe.temp * 100,
+                                  -100,
+                                  100,
+                                  (value) =>
+                                      _recipe.copyWith(temp: value / 100)),
+                              _slider(
+                                  'Tint',
+                                  _recipe.tint * 100,
+                                  -100,
+                                  100,
+                                  (value) =>
+                                      _recipe.copyWith(tint: value / 100)),
+                            ],
+                          ),
                         const SizedBox(height: StudioSpace.x3),
-                        _sectionCard(
-                          icon: Icons.palette_outlined,
-                          title: 'HSL mixer',
-                          children: _hslTools(),
-                        ),
+                        if (_adjustTool == _AdjustTool.curves)
+                          _sectionCard(
+                            icon: Icons.show_chart_rounded,
+                            title: 'Curves',
+                            children: _curveTools(),
+                          ),
                         const SizedBox(height: StudioSpace.x3),
-                        _sectionCard(
-                          icon: Icons.details_outlined,
-                          title: 'Detail',
-                          children: [
-                            _slider('Sharpen', _recipe.sharpenAmount, 0, 2,
-                                (value) => _recipe.copyWith(
-                                    sharpenAmount: value)),
-                            _slider(
-                                'Sharpen radius',
-                                _recipe.sharpenRadius,
-                                0,
-                                1,
-                                (value) => _recipe.copyWith(
-                                    sharpenRadius: value)),
-                            _slider(
-                                'Sharpen threshold',
-                                _recipe.sharpenThreshold,
-                                0,
-                                1,
-                                (value) => _recipe.copyWith(
-                                    sharpenThreshold: value)),
-                            _slider('Luminance NR', _recipe.luminanceNr, 0, 1,
-                                (value) =>
-                                    _recipe.copyWith(luminanceNr: value)),
-                            _slider('Color NR', _recipe.colorNr, 0, 1,
-                                (value) =>
-                                    _recipe.copyWith(colorNr: value)),
-                          ],
-                        ),
+                        if (_adjustTool == _AdjustTool.hsl)
+                          _sectionCard(
+                            icon: Icons.palette_outlined,
+                            title: 'HSL mixer',
+                            children: _hslTools(),
+                          ),
                         const SizedBox(height: StudioSpace.x3),
-                        _sectionCard(
-                          icon: Icons.contrast_outlined,
-                          title: 'Black & white',
-                          children: _monoTools(),
-                        ),
+                        if (_adjustTool == _AdjustTool.detail)
+                          _sectionCard(
+                            icon: Icons.details_outlined,
+                            title: 'Detail',
+                            children: [
+                              _slider('Clarity', _recipe.clarity, -1, 1,
+                                  (value) => _recipe.copyWith(clarity: value)),
+                              _slider('Texture', _recipe.texture, -1, 1,
+                                  (value) => _recipe.copyWith(texture: value)),
+                              _slider(
+                                  'Sharpen',
+                                  _recipe.sharpenAmount,
+                                  0,
+                                  2,
+                                  (value) =>
+                                      _recipe.copyWith(sharpenAmount: value)),
+                              _slider(
+                                  'Sharpen radius',
+                                  _recipe.sharpenRadius,
+                                  0,
+                                  1,
+                                  (value) =>
+                                      _recipe.copyWith(sharpenRadius: value)),
+                              _slider(
+                                  'Sharpen threshold',
+                                  _recipe.sharpenThreshold,
+                                  0,
+                                  1,
+                                  (value) => _recipe.copyWith(
+                                      sharpenThreshold: value)),
+                              _slider(
+                                  'Luminance NR',
+                                  _recipe.luminanceNr,
+                                  0,
+                                  1,
+                                  (value) =>
+                                      _recipe.copyWith(luminanceNr: value)),
+                              _slider('Color NR', _recipe.colorNr, 0, 1,
+                                  (value) => _recipe.copyWith(colorNr: value)),
+                            ],
+                          ),
                         const SizedBox(height: StudioSpace.x3),
-                        _sectionCard(
-                          icon: Icons.color_lens_outlined,
-                          title: 'Color grading',
-                          children: _gradingTools(),
-                        ),
+                        if (_adjustTool == _AdjustTool.mono)
+                          _sectionCard(
+                            icon: Icons.contrast_outlined,
+                            title: 'Black & white',
+                            children: _monoTools(),
+                          ),
+                        const SizedBox(height: StudioSpace.x3),
+                        if (_adjustTool == _AdjustTool.grade)
+                          _sectionCard(
+                            icon: Icons.color_lens_outlined,
+                            title: 'Color grading',
+                            children: _gradingTools(),
+                          ),
                       ],
                     _PhotoPanel.presets => _presetTools(),
                     _PhotoPanel.masks => _maskTools(),
@@ -1038,8 +1081,8 @@ class _PhotoWorkspaceState extends ConsumerState<_PhotoWorkspace> {
     if (_activeBrushStroke.isNotEmpty) {
       final minDistance = math.max(0.004, mask.size * 0.25);
       if ((point - _activeBrushStroke.last).distance < minDistance) return;
-      final committed =
-          mask.strokes.fold<int>(0, (sum, stroke) => sum + stroke.points.length);
+      final committed = mask.strokes
+          .fold<int>(0, (sum, stroke) => sum + stroke.points.length);
       if (committed + _activeBrushStroke.length >= PhotoMask.maxBrushPoints) {
         return;
       }
@@ -1057,9 +1100,8 @@ class _PhotoWorkspaceState extends ConsumerState<_PhotoWorkspace> {
       ...mask.strokes,
       PhotoBrushStroke(
         erase: _brushErase,
-        points: points
-            .map((point) => PhotoBrushPoint(point.dx, point.dy))
-            .toList(),
+        points:
+            points.map((point) => PhotoBrushPoint(point.dx, point.dy)).toList(),
       ),
     ])));
   }
@@ -1249,18 +1291,21 @@ class _PhotoWorkspaceState extends ConsumerState<_PhotoWorkspace> {
                 width: 36,
                 height: 28,
                 decoration: BoxDecoration(
-                  color: selected ? StudioColors.controlSoft : Colors.transparent,
+                  color:
+                      selected ? StudioColors.controlSoft : Colors.transparent,
                   borderRadius: BorderRadius.circular(9),
                   border: Border.all(
-                    color:
-                        selected ? StudioColors.controlBorder : Colors.transparent,
+                    color: selected
+                        ? StudioColors.controlBorder
+                        : Colors.transparent,
                   ),
                 ),
                 child: Icon(
                   icon,
                   size: 19,
-                  color:
-                      selected ? StudioColors.control : StudioColors.textSecondary,
+                  color: selected
+                      ? StudioColors.control
+                      : StudioColors.textSecondary,
                 ),
               ),
               const SizedBox(height: 3),
@@ -1271,6 +1316,88 @@ class _PhotoWorkspaceState extends ConsumerState<_PhotoWorkspace> {
                 style: TextStyle(
                   fontSize: 10.5,
                   height: 1.1,
+                  fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
+                  color: selected
+                      ? StudioColors.textPrimary
+                      : StudioColors.textSecondary,
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  /// The Adjust panel's tool rail: every tool as an icon+label item with
+  /// exactly one highlighted, matching the reference designs' "one active
+  /// tool" pattern. Only the selected tool's card is built below.
+  Widget _adjustToolCarousel() {
+    const tools = <(_AdjustTool, IconData, String)>[
+      (_AdjustTool.tone, Icons.tune_rounded, 'Tone'),
+      (_AdjustTool.color, Icons.palette_outlined, 'Color'),
+      (_AdjustTool.curves, Icons.show_chart_rounded, 'Curves'),
+      (_AdjustTool.hsl, Icons.colorize, 'HSL'),
+      (_AdjustTool.detail, Icons.details_outlined, 'Detail'),
+      (_AdjustTool.mono, Icons.contrast_outlined, 'B&W'),
+      (_AdjustTool.grade, Icons.color_lens_outlined, 'Grade'),
+    ];
+    return SingleChildScrollView(
+      scrollDirection: Axis.horizontal,
+      child: Row(
+        children: [
+          for (final (index, (tool, icon, label)) in tools.indexed) ...[
+            if (index > 0) const SizedBox(width: 6),
+            _adjustToolItem(tool, icon, label),
+          ],
+        ],
+      ),
+    );
+  }
+
+  Widget _adjustToolItem(_AdjustTool tool, IconData icon, String label) {
+    final selected = _adjustTool == tool;
+    final reduce = StudioMotion.reduced(context);
+    return Semantics(
+      selected: selected,
+      button: true,
+      label: '$label tool',
+      child: StudioPressable(
+        onTap: () => setState(() => _adjustTool = tool),
+        child: SizedBox(
+          width: 60,
+          child: Column(
+            children: [
+              AnimatedContainer(
+                duration: reduce ? Duration.zero : StudioMotion.fast,
+                curve: StudioMotion.snappy,
+                width: 40,
+                height: 30,
+                decoration: BoxDecoration(
+                  color:
+                      selected ? StudioColors.controlSoft : Colors.transparent,
+                  borderRadius: BorderRadius.circular(9),
+                  border: Border.all(
+                    color: selected
+                        ? StudioColors.controlBorder
+                        : Colors.transparent,
+                  ),
+                ),
+                child: Icon(
+                  icon,
+                  size: 18,
+                  color: selected
+                      ? StudioColors.control
+                      : StudioColors.textSecondary,
+                ),
+              ),
+              const SizedBox(height: 2),
+              Text(
+                label,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  fontSize: 10,
                   fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
                   color: selected
                       ? StudioColors.textPrimary
@@ -1489,14 +1616,13 @@ class _PhotoWorkspaceState extends ConsumerState<_PhotoWorkspace> {
             recipes.monoWeights[i] * 100,
             -100,
             100,
-            (value) =>
-                recipes.copyWith(monoWeights: withWeight(i, value)),
+            (value) => recipes.copyWith(monoWeights: withWeight(i, value)),
           ),
     ];
   }
 
   /// Colour-grading zone tints as grouped sliders (v1 in place of
-  /// 2D wheels): three zones × R/G/B, presented as -100..100 and
+  /// 2D wheels): three zones Ã— R/G/B, presented as -100..100 and
   /// stored as -1..1 offsets applied by tonal zone weight.
   List<Widget> _gradingTools() {
     final recipes = _recipe;
@@ -1517,15 +1643,11 @@ class _PhotoWorkspaceState extends ConsumerState<_PhotoWorkspace> {
             -100,
             100,
             (value) {
-              final updated =
-                  withZone(values, c, value);
+              final updated = withZone(values, c, value);
               return switch (zoneName) {
-                'Shadows' =>
-                  recipes.copyWith(gradingShadows: updated),
-                'Midtones' =>
-                  recipes.copyWith(gradingMidtones: updated),
-                'Highlights' =>
-                  recipes.copyWith(gradingHighlights: updated),
+                'Shadows' => recipes.copyWith(gradingShadows: updated),
+                'Midtones' => recipes.copyWith(gradingMidtones: updated),
+                'Highlights' => recipes.copyWith(gradingHighlights: updated),
                 _ => recipes,
               };
             },
@@ -1565,8 +1687,11 @@ class _PhotoWorkspaceState extends ConsumerState<_PhotoWorkspace> {
           children: [
             for (final (index, layer) in _recipe.masks.indexed)
               ChoiceChip(
-                label: Text(
-                    '${switch (layer.shape) { PhotoMaskShape.radial => 'Radial', PhotoMaskShape.linear => 'Linear', PhotoMaskShape.brush => 'Brush' }} ${index + 1}'),
+                label: Text('${switch (layer.shape) {
+                  PhotoMaskShape.radial => 'Radial',
+                  PhotoMaskShape.linear => 'Linear',
+                  PhotoMaskShape.brush => 'Brush'
+                }} ${index + 1}'),
                 selected: index == _activeMaskIndex,
                 onSelected: _busy
                     ? null
@@ -1617,7 +1742,7 @@ class _PhotoWorkspaceState extends ConsumerState<_PhotoWorkspace> {
           ),
           Text(
             '${mask.strokes.length} brush '
-            '${mask.strokes.length == 1 ? 'stroke' : 'strokes'} · '
+            '${mask.strokes.length == 1 ? 'stroke' : 'strokes'} Â· '
             '${mask.strokes.fold<int>(0, (sum, stroke) => sum + stroke.points.length)} points',
             style: Theme.of(context).textTheme.bodySmall,
           ),
@@ -1625,15 +1750,15 @@ class _PhotoWorkspaceState extends ConsumerState<_PhotoWorkspace> {
             OutlinedButton(
               onPressed: _busy || mask.strokes.isEmpty
                   ? null
-                  : () => _edit(_replaceActiveMask(mask.copyWith(
-                      strokes: [...mask.strokes]..removeLast()))),
+                  : () => _edit(_replaceActiveMask(
+                      mask.copyWith(strokes: [...mask.strokes]..removeLast()))),
               child: const Text('Undo brush stroke'),
             ),
             OutlinedButton(
               onPressed: _busy || mask.strokes.isEmpty
                   ? null
-                  : () => _edit(_replaceActiveMask(
-                      mask.copyWith(strokes: const []))),
+                  : () => _edit(
+                      _replaceActiveMask(mask.copyWith(strokes: const []))),
               child: const Text('Clear brush'),
             ),
           ]),
@@ -1698,21 +1823,20 @@ class _PhotoWorkspaceState extends ConsumerState<_PhotoWorkspace> {
         ),
         SizedBox(
           height: 108,
-          child: SingleChildScrollView(
+          child: ListView.separated(
+            key: const ValueKey('photo-look-strip'),
             scrollDirection: Axis.horizontal,
-            child: Row(
-              children: [
-                for (final (index, look) in PhotoLook.builtIn.indexed) ...[
-                  if (index > 0) const SizedBox(width: 8),
-                  _LookCard(
-                    name: look.name,
-                    preview: _lookPreview(look),
-                    selected: _appliedLookId == look.id,
-                    onTap: _busy ? null : () => _applyLook(look),
-                  ),
-                ],
-              ],
-            ),
+            itemCount: PhotoLook.builtIn.length,
+            separatorBuilder: (_, __) => const SizedBox(width: 8),
+            itemBuilder: (_, index) {
+              final look = PhotoLook.builtIn[index];
+              return _LookCard(
+                name: look.name,
+                preview: _lookPreview(look),
+                selected: _appliedLookId == look.id,
+                onTap: _busy ? null : () => _applyLook(look),
+              );
+            },
           ),
         ),
         const Divider(),
@@ -1953,7 +2077,7 @@ class _PhotoWorkspaceState extends ConsumerState<_PhotoWorkspace> {
       Row(children: [
         IconButton(
           icon: const Icon(Icons.rotate_right),
-          tooltip: 'Rotate 90° clockwise',
+          tooltip: 'Rotate 90Â° clockwise',
           onPressed: _busy
               ? null
               : () => _edit(_recipe.copyWith(
@@ -1984,33 +2108,19 @@ class _PhotoWorkspaceState extends ConsumerState<_PhotoWorkspace> {
       const Divider(height: 32),
       _slider('Straighten', _recipe.fineRotate, -45, 45,
           (value) => _recipe.copyWith(fineRotate: value)),
-      _slider(
-          'Perspective vertical',
-          _recipe.perspectiveVertical * 100,
-          -100,
-          100,
-          (value) =>
-              _recipe.copyWith(perspectiveVertical: value / 100)),
+      _slider('Perspective vertical', _recipe.perspectiveVertical * 100, -100,
+          100, (value) => _recipe.copyWith(perspectiveVertical: value / 100)),
       _slider(
           'Perspective horizontal',
           _recipe.perspectiveHorizontal * 100,
           -100,
           100,
-          (value) =>
-              _recipe.copyWith(perspectiveHorizontal: value / 100)),
+          (value) => _recipe.copyWith(perspectiveHorizontal: value / 100)),
       const Divider(height: 32),
       const Text('Lens correction'),
-      _slider(
-          'Lens distortion',
-          _recipe.lensDistortion * 100,
-          -100,
-          100,
+      _slider('Lens distortion', _recipe.lensDistortion * 100, -100, 100,
           (value) => _recipe.copyWith(lensDistortion: value / 100)),
-      _slider(
-          'Chromatic aberration',
-          _recipe.lensCa * 100,
-          0,
-          100,
+      _slider('Chromatic aberration', _recipe.lensCa * 100, 0, 100,
           (value) => _recipe.copyWith(lensCa: value / 100)),
       const Divider(height: 32),
       const Text('Freeform size'),
@@ -2134,17 +2244,34 @@ class _PhotoWorkspaceState extends ConsumerState<_PhotoWorkspace> {
               thumbShape: const RoundSliderThumbShape(enabledThumbRadius: 7),
               overlayShape: const RoundSliderOverlayShape(overlayRadius: 16),
             ),
-            child: Slider(
-              value: value.clamp(min, max),
-              min: min,
-              max: max,
-              divisions: 120,
-              label: value.toStringAsFixed(2),
-              onChangeStart: _busy ? null : (_) => _sliderStart = _recipe,
-              onChanged: _busy
-                  ? null
-                  : (value) => _edit(recipe(value), remember: false),
-              onChangeEnd: _busy ? null : (_) => _finishSliderGesture(),
+            child: SizedBox(
+              height: 40,
+              child: Stack(
+                alignment: Alignment.center,
+                children: [
+                  Positioned.fill(
+                    child: IgnorePointer(
+                      child: CustomPaint(
+                        painter: _TickMarksPainter(
+                          bipolar: min < 0 && max > 0,
+                        ),
+                      ),
+                    ),
+                  ),
+                  Slider(
+                    value: value.clamp(min, max),
+                    min: min,
+                    max: max,
+                    divisions: 120,
+                    label: value.toStringAsFixed(2),
+                    onChangeStart: _busy ? null : (_) => _sliderStart = _recipe,
+                    onChanged: _busy
+                        ? null
+                        : (value) => _edit(recipe(value), remember: false),
+                    onChangeEnd: _busy ? null : (_) => _finishSliderGesture(),
+                  ),
+                ],
+              ),
             ),
           ),
         ),
@@ -2284,8 +2411,7 @@ class _LookCard extends StatelessWidget {
                   child: Container(
                     clipBehavior: Clip.antiAlias,
                     decoration: BoxDecoration(
-                      borderRadius:
-                          BorderRadius.circular(StudioRadius.control),
+                      borderRadius: BorderRadius.circular(StudioRadius.control),
                       border: Border.all(
                         color: selected
                             ? StudioColors.control
@@ -2302,8 +2428,7 @@ class _LookCard extends StatelessWidget {
                             color: StudioColors.elevated,
                             child: Center(
                               child: Icon(Icons.palette_outlined,
-                                  size: 20,
-                                  color: StudioColors.textTertiary),
+                                  size: 20, color: StudioColors.textTertiary),
                             ),
                           );
                         }
@@ -2321,8 +2446,7 @@ class _LookCard extends StatelessWidget {
                   textAlign: TextAlign.center,
                   style: TextStyle(
                     fontSize: 10.5,
-                    fontWeight:
-                        selected ? FontWeight.w700 : FontWeight.w500,
+                    fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
                     color: selected
                         ? StudioColors.textPrimary
                         : StudioColors.textSecondary,
@@ -2333,4 +2457,43 @@ class _LookCard extends StatelessWidget {
           ),
         ),
       );
+}
+
+/// Faint ruler ticks behind a slider track (the ruler motif from the
+/// reference design): a minor tick every 1/20, taller every fifth, and a
+/// full-height centre tick on bipolar controls. Purely decorative; the
+/// Slider above stays the accessible, testable control.
+class _TickMarksPainter extends CustomPainter {
+  const _TickMarksPainter({required this.bipolar});
+
+  final bool bipolar;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    const count = 20;
+    const inset = 24.0;
+    final span = size.width - inset * 2;
+    if (span <= 0) return;
+    final centerY = size.height / 2;
+    final minor = Paint()
+      ..color = StudioColors.hairline
+      ..strokeWidth = 1;
+    final major = Paint()
+      ..color = StudioColors.textTertiary.withValues(alpha: 0.5)
+      ..strokeWidth = 1;
+    for (var i = 0; i <= count; i++) {
+      final x = inset + span * i / count;
+      final isCenter = bipolar && i == count ~/ 2;
+      final height = isCenter ? 7.0 : (i % 5 == 0 ? 5.0 : 3.0);
+      canvas.drawLine(
+        Offset(x, centerY - height),
+        Offset(x, centerY + height),
+        isCenter || i % 5 == 0 ? major : minor,
+      );
+    }
+  }
+
+  @override
+  bool shouldRepaint(_TickMarksPainter oldDelegate) =>
+      oldDelegate.bipolar != bipolar;
 }

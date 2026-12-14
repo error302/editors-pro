@@ -142,6 +142,9 @@ void main() {
     await tester.scrollUntilVisible(find.text('Curves'), 40,
         scrollable: scrollable);
     await tester.pumpAndSettle();
+    // One active tool at a time: select Curves before its controls exist.
+    await tester.tap(find.text('Curves').hitTestable());
+    await tester.pumpAndSettle();
 
     // Add a point with the accessible button.
     final addPoint = find.text('Add point');
@@ -169,7 +172,12 @@ void main() {
     await tester.pumpAndSettle();
     expect(renderer.previewedRecipe!.curves.master[1].x, greaterThan(before));
 
-    // HSL: shift the red band hue with its slider.
+    // HSL: shift the red band hue with its slider. The tool rail is at
+    // the top of the panel, so return there before switching tools.
+    tester.state<ScrollableState>(scrollable).position.jumpTo(0);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('HSL').hitTestable());
+    await tester.pumpAndSettle();
     await tester.scrollUntilVisible(find.text('Red hue'), 40,
         scrollable: scrollable);
     await tester.pumpAndSettle();
@@ -333,6 +341,9 @@ void main() {
     await tester.scrollUntilVisible(find.text('Curves'), 40,
         scrollable: scrollable);
     await tester.pumpAndSettle();
+    // One active tool at a time: select Curves before its controls exist.
+    await tester.tap(find.text('Curves').hitTestable());
+    await tester.pumpAndSettle();
     final addPoint = find.text('Add point');
     await tester.scrollUntilVisible(addPoint, 40, scrollable: scrollable);
     await tester.pumpAndSettle();
@@ -383,6 +394,11 @@ void main() {
     expect(masterJson[1][1], closeTo(0.85, 0.01));
 
     // HSL band slider → recipe → JSON shape the engine deserializes.
+    // One active tool at a time: the band sliders live in the HSL tool.
+    tester.state<ScrollableState>(scrollable).position.jumpTo(0);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('HSL').hitTestable());
+    await tester.pumpAndSettle();
     await tester.scrollUntilVisible(find.text('Red saturation'), 40,
         scrollable: scrollable);
     await tester.pumpAndSettle();
@@ -402,6 +418,9 @@ void main() {
     // built at all, and the only built "Green" chip is the HSL band
     // chip further down the panel.
     tester.state<ScrollableState>(scrollable).position.jumpTo(0);
+    await tester.pumpAndSettle();
+    // Back to Curves: its channel chips are what this part edits.
+    await tester.tap(find.text('Curves').hitTestable());
     await tester.pumpAndSettle();
     final greenChip = find.widgetWithText(ChoiceChip, 'Green');
     await tester.scrollUntilVisible(greenChip, 40, scrollable: scrollable);

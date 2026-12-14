@@ -63,10 +63,19 @@ void main() {
           isFalse);
       await tester.tap(find.text('Presets').hitTestable());
       await tester.pumpAndSettle();
-      final monochrome = find.text('Black & white');
-      await tester.ensureVisible(monochrome);
+      // The look strip is a lazy horizontal list: scroll it until the
+      // requested look card is built.
+      final strip = find.byKey(const ValueKey('photo-look-strip'));
+      await tester.scrollUntilVisible(
+        find.text('Black & white'),
+        80,
+        scrollable: find.descendant(
+          of: strip,
+          matching: find.byType(Scrollable),
+        ),
+      );
       await tester.pumpAndSettle();
-      await tester.tap(monochrome.hitTestable());
+      await tester.tap(find.text('Black & white').hitTestable());
       await tester.pump(const Duration(milliseconds: 150));
       await tester.pumpAndSettle();
       expect(renderer.previewedRecipe?.saturation, -1);
@@ -402,11 +411,21 @@ void main() {
     // The crop is stored in original orientation and rotated afterwards,
     // so after a 90-degree turn the same chip stores a 2:3 pixel crop
     // that displays and exports as 3:2.
-    await tester.tap(find.byTooltip('Rotate 90° clockwise'));
+    // The crop panel scrolled down to reach the chip; the rotate row is
+    // above it. Tap the icon itself (always built with the row) rather
+    // than depending on its tooltip wrapper.
+    await tester.scrollUntilVisible(
+      find.byIcon(Icons.rotate_right),
+      -60,
+      scrollable: find.byType(Scrollable).first,
+    );
     await tester.pumpAndSettle();
+    await tester.tap(find.byIcon(Icons.rotate_right));
+    await tester.pumpAndSettle();
+    // The rotate row sits above the ratio chips; scroll back up to them.
     await tester.scrollUntilVisible(
       chip,
-      40,
+      -40,
       scrollable: find.byType(Scrollable).first,
     );
     await tester.pumpAndSettle();

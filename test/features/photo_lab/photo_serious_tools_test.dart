@@ -294,6 +294,9 @@ void main() {
     // Detail sliders in Adjust write sharpen/NR fields.
     await tester.tap(find.text('Adjust').hitTestable());
     await tester.pumpAndSettle();
+    // One active tool at a time: Detail holds the sharpen/NR sliders.
+    await tester.tap(find.text('Detail').hitTestable());
+    await tester.pumpAndSettle();
     final scrollable = find.byType(Scrollable).first;
     await tester.scrollUntilVisible(find.text('Sharpen'), 60,
         scrollable: scrollable);
