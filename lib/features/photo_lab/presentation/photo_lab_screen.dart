@@ -2,8 +2,10 @@ import 'dart:math' as math;
 import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
+import 'package:image_picker/image_picker.dart' show XFile;
 
 import '../../../core/services/gallery_picker.dart';
 import '../../../core/theme/studio_tokens.dart';
@@ -340,9 +342,51 @@ class _PhotoLabScreenState extends ConsumerState<PhotoLabScreen> {
 
   Future<void> _import() async {
     if (_busy) return;
+    XFile? captured;
+    if (mediaCaptureSupported) {
+      final choice = await showModalBottomSheet<String>(
+        context: context,
+        showDragHandle: true,
+        useSafeArea: true,
+        builder: (sheet) => Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            ListTile(
+              leading: const Icon(Icons.photo_camera_outlined),
+              title: const Text('Take photo'),
+              subtitle: const Text('Opens the camera, then edits the shot'),
+              onTap: () => Navigator.pop(sheet, 'camera'),
+            ),
+            ListTile(
+              leading: const Icon(Icons.photo_library_outlined),
+              title: const Text('Choose from gallery'),
+              onTap: () => Navigator.pop(sheet, 'gallery'),
+            ),
+          ],
+        ),
+      );
+      if (!mounted || choice == null) return;
+      if (choice == 'camera') {
+        setState(() => _importing = true);
+        try {
+          captured = await captureMedia();
+        } on PlatformException catch (error) {
+          if (mounted) {
+            ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+              content: Text(error.message ?? 'Could not open the camera.'),
+            ));
+          }
+          return;
+        } finally {
+          if (mounted) setState(() => _importing = false);
+        }
+        if (!mounted || captured == null) return;
+      }
+    }
     setState(() => _importing = true);
     try {
-      final picked = (await pickGallery(photosOnly: true)).singleOrNull;
+      final picked =
+          captured ?? (await pickGallery(photosOnly: true)).singleOrNull;
       if (!mounted || picked == null) return;
       final project = await ref.read(photoProjectsProvider).create(
             fileName: picked.name,
